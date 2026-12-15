@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <meta name="theme-color" content="#36c8d8" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%231b2447'/%3E%3Ccircle cx='32' cy='32' r='19' fill='%23090c1d' stroke='%23ff4f93' stroke-width='6'/%3E%3Ccircle cx='38' cy='26' r='5' fill='%2320d7ea'/%3E%3C/svg%3E" />
+    <title>黑洞大冒险</title>
+  </head>
+  <body>
+    <div id="app">
+      <canvas id="game" aria-label="黑洞大冒险游戏场景"></canvas>
+
+      <div id="hud" class="hud is-hidden" aria-live="off">
+        <div class="hud-top">
+          <div class="hud-left">
+            <div class="score-card glass">
+              <div class="score-label">分数</div>
+              <div class="score-line">
+                <span id="hud-score">0</span>
+                <span id="hud-mult" class="mult-tag is-hidden">×2</span>
+              </div>
+              <div class="score-sub">本地最佳 <b id="hud-best">--</b></div>
+            </div>
+            <div class="growth-card glass">
+              <div class="growth-head">
+                <span class="growth-label">体型</span>
+                <span id="hud-level" class="level-chip">Lv.1 小不点</span>
+              </div>
+              <div class="growth-bar"><span id="hud-growth-fill"></span><span class="growth-ticks"></span></div>
+              <div class="growth-foot">
+                <span id="hud-radius">0.9</span>
+                <span id="hud-next">下一阶 · 街角新星</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="hud-center">
+            <div class="timer-wrap" id="timer-wrap">
+              <div class="timer-ring" id="timer-ring"></div>
+              <div class="timer-inner">
+                <span id="hud-timer">02:00</span>
+                <span class="timer-cap">倒计时</span>
+              </div>
+            </div>
+            <div id="hud-objective" class="objective-pill is-hidden"></div>
+            <div id="hud-events" class="event-row"></div>
+          </div>
+
+          <div class="hud-right">
+            <div class="top-actions">
+              <button id="btn-mute" class="icon-btn glass" type="button" aria-label="静音" title="声音">
+                <svg class="ic-sound-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.2L12 5.4v13.2l-4.8-4.1H4z" fill="currentColor"/><path d="M15.3 8.6a4.8 4.8 0 0 1 0 6.8M17.9 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                <svg class="ic-sound-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.2L12 5.4v13.2l-4.8-4.1H4z" fill="currentColor"/><path d="M15.5 9.2l5 5.6M20.5 9.2l-5 5.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+              </button>
+              <button id="btn-pause" class="icon-btn glass" type="button" aria-label="暂停" title="暂停">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="5" width="4" height="14" rx="1.4" fill="currentColor"/><rect x="13.5" y="5" width="4" height="14" rx="1.4" fill="currentColor"/></svg>
+              </button>
+            </div>
+            <div class="leaderboard glass" id="leaderboard">
+              <div class="lb-mini"><span>排名</span><b id="hud-rank-mini">第 1 名</b></div>
+              <div class="lb-rows" id="lb-rows"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="hud-bottom">
+          <div class="hud-hint"><span class="keycap">WASD</span><span>拖动 / 方向键</span></div>
+          <div id="powerups" class="powerups"></div>
+          <div class="hud-hint-space"></div>
+        </div>
+
+        <div id="landmark-pointers" class="landmark-pointers" aria-hidden="true"></div>
+
+        <div id="respawn-banner" class="respawn-banner is-hidden">
+          <span class="respawn-ring" aria-hidden="true"></span>
+          <span id="respawn-text">重生中</span>
+        </div>
+      </div>
+
+      <div id="joystick" class="joystick is-hidden" aria-hidden="true">
+        <div class="joy-base" id="joy-base"><div class="joy-knob" id="joy-knob"></div></div>
+      </div>
+
+      <div id="fx-layer" class="fx-layer" aria-hidden="true"></div>
+      <div id="toast" class="toast is-hidden" role="status"></div>
+
+      <section id="screen-menu" class="overlay screen-menu">
+        <div class="menu-scrim"></div>
+        <div class="menu-content">
+          <div class="menu-brand"><span class="brand-dot"></span><span>玩具湾 · 吞噬派对</span></div>
+          <h1 class="title" aria-label="黑洞大冒险">
+            <span class="title-top">黑洞</span>
+            <span class="title-bottom">大冒险</span>
+          </h1>
+
+          <div class="mode-switch" role="tablist" aria-label="模式选择">
+            <button class="mode-btn is-active" data-mode="race" type="button" role="tab" aria-selected="true">
+              <span class="mode-icon">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4h10v3.2c0 2.6-1.9 4.6-4.2 5V15h3v2.2H8.2V15h3v-2.8C8.9 11.8 7 9.8 7 7.2z" fill="currentColor"/><rect x="7.5" y="18.3" width="9" height="2.2" rx="1" fill="currentColor"/></svg>
+              </span>
+              <span class="mode-text"><b>争霸赛</b><em>120 秒 · 分数第一</em></span>
+              <span class="mode-check"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.2 4.2L19 7" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+            </button>
+            <button class="mode-btn" data-mode="landmark" type="button" role="tab" aria-selected="false">
+              <span class="mode-icon">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.8l2.7 5.7 6.2.8-4.5 4.3 1.1 6.2L12 17l-5.5 2.8 1.1-6.2L3.1 9.3l6.2-.8z" fill="currentColor"/></svg>
+              </span>
+              <span class="mode-text"><b>地标挑战</b><em>110 秒 · 吞掉 3 座地标</em></span>
+              <span class="mode-check"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.5l4.2 4.2L19 7" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+            </button>
+          </div>
+
+          <div class="menu-actions">
+            <button id="btn-start" class="btn btn-primary btn-hero" type="button">
+              <span>开始吞噬</span>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h13M13 6.5l5.5 5.5-5.5 5.5" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </button>
+            <button id="btn-menu-mute" class="btn-round glass" type="button" aria-label="静音" title="声音">
+              <svg class="ic-sound-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.2L12 5.4v13.2l-4.8-4.1H4z" fill="currentColor"/><path d="M15.3 8.6a4.8 4.8 0 0 1 0 6.8M17.9 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+              <svg class="ic-sound-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.2L12 5.4v13.2l-4.8-4.1H4z" fill="currentColor"/><path d="M15.5 9.2l5 5.6M20.5 9.2l-5 5.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+
+          <div class="menu-record">
+            <span class="record-star"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2.5 5.4 5.9.7-4.4 4.1 1.2 5.8L12 16.1 6.8 19l1.2-5.8L3.6 9.1l5.9-.7z" fill="currentColor"/></svg></span>
+            <span id="menu-best">本地最佳 --</span>
+            <span class="record-sep"></span>
+            <span id="menu-wins">冠军 0 次</span>
+            <span id="menu-fastest" class="record-fastest is-hidden"></span>
+          </div>
+
+          <div class="menu-hint">
+            <span class="hint-desktop"><span class="keycap">WASD</span><span>方向键 / 拖动</span><span class="hint-sep"></span><span>松手即停</span></span>
+            <span class="hint-touch"><span class="drag-dot"></span><span>按住拖动 · 松手即停</span></span>
+          </div>
+        </div>
+      </section>
+
+      <section id="screen-pause" class="overlay screen-pause is-hidden" role="dialog" aria-modal="true" aria-label="暂停">
+        <div class="panel pause-panel">
+          <div class="panel-eyebrow">暂停中</div>
+          <h2 class="panel-title">困住时间</h2>
+          <div class="pause-stats">
+            <div><span>当前分数</span><b id="pause-score">0</b></div>
+            <div><span>剩余时间</span><b id="pause-time">00:00</b></div>
+          </div>
+          <button id="btn-resume" class="btn btn-primary btn-wide" type="button">继续游戏</button>
+          <div class="pause-row">
+            <button id="btn-pause-replay" class="btn btn-soft" type="button">重开本局</button>
+            <button id="btn-pause-home" class="btn btn-soft" type="button">主界面</button>
+          </div>
+          <button id="btn-pause-mute" class="btn-pause-mute" type="button" aria-label="静音">
+            <svg class="ic-sound-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.2L12 5.4v13.2l-4.8-4.1H4z" fill="currentColor"/><path d="M15.3 8.6a4.8 4.8 0 0 1 0 6.8M17.9 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            <svg class="ic-sound-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9.5h3.2L12 5.4v13.2l-4.8-4.1H4z" fill="currentColor"/><path d="M15.5 9.2l5 5.6M20.5 9.2l-5 5.6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+            <span id="pause-mute-label">声音开启</span>
+          </button>
+        </div>
+      </section>
+
+      <section id="screen-result" class="overlay screen-result is-hidden" role="dialog" aria-modal="true" aria-label="结算">
+        <div class="panel result-panel" id="result-panel">
+          <div class="result-burst" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i></div>
+          <div class="panel-eyebrow" id="result-eyebrow">争霸赛 · 120 秒</div>
+          <h2 class="result-title" id="result-title">全城第一！</h2>
+          <div class="result-sub" id="result-sub"></div>
+          <div class="result-main">
+            <div class="result-score-block">
+              <span>本局得分</span>
+              <b id="result-score">0</b>
+              <span id="result-newbest" class="new-best is-hidden">新纪录</span>
+            </div>
+            <div class="result-best-block">
+              <span>本地最佳</span>
+              <b id="result-best">0</b>
+            </div>
+          </div>
+          <div class="result-ranking" id="result-ranking"></div>
+          <div class="result-actions">
+            <button id="btn-again" class="btn btn-primary" type="button">再来一局</button>
+            <button id="btn-result-home" class="btn btn-soft" type="button">返回主界面</button>
+          </div>
+        </div>
+      </section>
+
+      <div id="fatal" class="fatal is-hidden" role="alert">
+        <div class="fatal-card">
+          <div class="fatal-swirl" aria-hidden="true"></div>
+          <h2>画面未能启动</h2>
+          <p>请开启浏览器的 WebGL 或硬件加速后重试</p>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
