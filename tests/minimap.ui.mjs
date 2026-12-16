@@ -847,6 +847,8 @@ try {
   let onlineDesktopFiles = [];
   {
     const { context, page, errors } = await openPage({ width: 1280, height: 800 }, 1);
+    // Keep the gold fixture reproducible, including the spot at (-13, -26).
+    await page.evaluate(() => window.__game.sim.reset('race', 'menu', { mapSeed: 42, rngSeed: 1 }));
     await installOnlineHarness(page);
     // Record the minimap's visibility at the exact moment nearby marker layout runs.
     await page.evaluate(() => {
@@ -1021,7 +1023,12 @@ try {
       const goldIds = await page.evaluate(() => window.__game.sim.layout.goldIds.slice());
       const goldCount = goldIds.length;
       const cfg0 = eightPlayerCfg({ roundId: 'mm-gold-real' });
-      const tinySeats = cfg0.seats.map((s) => (s.id === 'p1' ? { ...s, r: 0.92 } : s));
+      // Players paint over heat. Move p5 off the (-13, -26) crate for the pixel probes.
+      const tinySeats = cfg0.seats.map((s) => {
+        if (s.id === 'p1') return { ...s, r: 0.92 };
+        if (s.id === 'p5') return { ...s, x: -58, z: -44 };
+        return s;
+      });
       const baseGoldCfg = { ...cfg0, seats: tinySeats, bounds: V3 };
 
       // Frame 1700: goldPreview non-null, goldActive/lateSpawned false, entities inactive.
