@@ -30,7 +30,7 @@ async function waitFor(page, fn, arg, timeout = 5000) {
 // Strategies: nearest (0.4s nearest edible), value (0.4s value/distance), local8 (0.8s local vision + 8-way steering).
 // All share the same survival reflex and stuck/progress recovery; none gets extra speed, growth or score bonuses.
 function runScriptInPage(args) {
-  const { mode, mapSeed, strategy } = args;
+  const { mode, mapSeed, strategy, park } = args;
   const g = window.__game;
   const sim = g.sim;
   const DT = 1 / 60;
@@ -46,6 +46,11 @@ function runScriptInPage(args) {
   let lastTarget = null, lastThinkX = 0, lastThinkZ = 0, blockedId = null, blockedUntil = 0;
   const log = { eats: {}, houseAt: null, buildingAt: null, levelTimes: {}, maxLevel: 0, deaths: 0, latePlayerBld: 0, latePlayerCargo: 0, latePlayerDrop: 0, lateAiCargo: 0, lateAiDrop: 0, pickupsBy: {}, rank90: null };
   let ended = false;
+  let parking = false;
+  let parkSwitchedAt = null;
+  let path = 0;
+  let pickupDetourId = null;
+  let pickupDetourDone = false;
   const quantize8 = (dx, dz) => {
     const l = Math.hypot(dx, dz);
     if (l < 1e-5) return [0, 0];
@@ -84,54 +89,108 @@ function runScriptInPage(args) {
     const s = sim.state;
     const p = s.holes.find((h) => h.isHuman);
     const now = s.now;
+    const prevPX = p.x, prevPZ = p.z;
+    if (park && !parking && p.alive && (s.landmarksEaten >= park.afterLandmarks || now >= park.latestSeconds)) {
+      parking = true;
+      parkSwitchedAt = +now.toFixed(2);
+      targetId = null;
+      lastTarget = null;
+      dirX = 0;
+      dirZ = 0;
+      avoidUntil = 0;
+    }
     const thinkEvery = strategy === 'local8' ? 0.8 : 0.4;
-    if (now >= nextThink) {
+    if (!parking && now >= nextThink) {
       const prevThinkX = lastThinkX, prevThinkZ = lastThinkZ;
       nextThink = now + thinkEvery;
-      let justBlocked = false;
-      if (lastTarget && p.alive) {
-        const st0 = s.entities[lastTarget], d0 = defs[lastTarget];
-        if (st0 && st0.active && d0.size <= p.r * 1.0) {
-          const before = Math.hypot(prevThinkX - st0.x, prevThinkZ - st0.z);
-          const after = Math.hypot(p.x - st0.x, p.z - st0.z);
-          if (before - after < thinkEvery * 1.6) { blockedId = lastTarget; blockedUntil = now + 2.2; justBlocked = true; }
+      // Normal value play first; after the late-objective window opens, make one real steering
+      // detour to the nearest available pickup using the same joystick/move inputs as gameplay.
+      if (strategy === 'value' && !pickupDetourDone && now >= 100) {
+        if (pickupDetourId && !(s.pickups[pickupDetourId] && s.pickups[pickupDetourId].active)) {
+          pickupDetourId = null;
+          pickupDetourDone = true;
+        }
+        if (!pickupDetourId) {
+          let best = null, bd = Infinity;
+          for (const pd of L.pickups) {
+            const ps = s.pickups[pd.id];
+            if (!ps || !ps.active) continue;
+            const dist = Math.hypot(pd.x - p.x, pd.z - p.z);
+            if (dist < bd) { bd = dist; best = pd; }
+          }
+          if (best) pickupDetourId = best.id;
         }
       }
-      let next = p.alive ? chooseTarget(p, now, s, true) : null;
-      if (!next && p.alive) next = chooseTarget(p, now, s, false);
-      targetId = next; lastTarget = next; lastThinkX = p.x; lastThinkZ = p.z;
-      if (justBlocked) {
-        const l0 = Math.hypot(dirX, dirZ);
-        if (l0 > 1e-3) {
-          avoidSign = -avoidSign;
-          const a = avoidSign * 1.3, c = Math.cos(a), sn = Math.sin(a);
-          avoidX = (dirX / l0) * c - (dirZ / l0) * sn;
-          avoidZ = (dirX / l0) * sn + (dirZ / l0) * c;
-          avoidUntil = now + 0.55;
+      if (pickupDetourId) {
+        const pd = L.pickups.find((q) => q.id === pickupDetourId);
+        if (pd && s.pickups[pd.id] && s.pickups[pd.id].active) {
+          const pdx = pd.x - p.x, pdz = pd.z - p.z;
+          const pdl = Math.hypot(pdx, pdz) || 1;
+          targetId = null;
+          lastTarget = null;
+          lastThinkX = p.x;
+          lastThinkZ = p.z;
+          dirX = pdx / pdl;
+          dirZ = pdz / pdl;
+          if (strategy === 'local8') [dirX, dirZ] = quantize8(dirX, dirZ);
+        } else {
+          pickupDetourId = null;
+          pickupDetourDone = true;
         }
       }
-      let dx = 0, dz = 0;
-      if (targetId) { const st = s.entities[targetId]; dx = st.x - p.x; dz = st.z - p.z; }
-      else if (mode === 'landmark' && p.alive) {
-        let bd = Infinity;
-        for (const id of L.landmarkIds) {
-          const st = s.entities[id];
-          if (!st.active) continue;
-          const d = Math.hypot(st.x - p.x, st.z - p.z);
-          if (d < bd) { bd = d; dx = st.x - p.x; dz = st.z - p.z; }
+      if (!pickupDetourId) {
+        let justBlocked = false;
+        if (lastTarget && p.alive) {
+          const st0 = s.entities[lastTarget], d0 = defs[lastTarget];
+          if (st0 && st0.active && d0.size <= p.r * 1.0) {
+            const before = Math.hypot(prevThinkX - st0.x, prevThinkZ - st0.z);
+            const after = Math.hypot(p.x - st0.x, p.z - st0.z);
+            if (before - after < thinkEvery * 1.6) { blockedId = lastTarget; blockedUntil = now + 2.2; justBlocked = true; }
+          }
         }
+        let next = p.alive ? chooseTarget(p, now, s, true) : null;
+        if (!next && p.alive) next = chooseTarget(p, now, s, false);
+        targetId = next; lastTarget = next; lastThinkX = p.x; lastThinkZ = p.z;
+        if (justBlocked) {
+          const l0 = Math.hypot(dirX, dirZ);
+          if (l0 > 1e-3) {
+            avoidSign = -avoidSign;
+            const a = avoidSign * 1.3, c = Math.cos(a), sn = Math.sin(a);
+            avoidX = (dirX / l0) * c - (dirZ / l0) * sn;
+            avoidZ = (dirX / l0) * sn + (dirZ / l0) * c;
+            avoidUntil = now + 0.55;
+          }
+        }
+        let dx = 0, dz = 0;
+        if (targetId) { const st = s.entities[targetId]; dx = st.x - p.x; dz = st.z - p.z; }
+        else if (mode === 'landmark' && p.alive) {
+          let bd = Infinity;
+          for (const id of L.landmarkIds) {
+            const st = s.entities[id];
+            if (!st.active) continue;
+            const d = Math.hypot(st.x - p.x, st.z - p.z);
+            if (d < bd) { bd = d; dx = st.x - p.x; dz = st.z - p.z; }
+          }
+        }
+        const l = Math.hypot(dx, dz) || 1;
+        dx /= l; dz /= l;
+        if (strategy === 'local8' && (dx !== 0 || dz !== 0)) [dx, dz] = quantize8(dx, dz);
+        dirX = dx; dirZ = dz;
       }
-      const l = Math.hypot(dx, dz) || 1;
-      dx /= l; dz /= l;
-      if (strategy === 'local8' && (dx !== 0 || dz !== 0)) [dx, dz] = quantize8(dx, dz);
-      dirX = dx; dirZ = dz;
     }
-    if (targetId) {
+    if (!parking && targetId) {
       const st = s.entities[targetId], d = defs[targetId];
       if (!st || !st.active || d.size > p.r * 1.0) { dirX = 0; dirZ = 0; targetId = null; }
     }
     let mx = dirX, mz = dirZ;
-    if (now < avoidUntil) { mx = avoidX; mz = avoidZ; }
+    if (parking) {
+      mx = 0; mz = 0;
+      if (p.alive) {
+        const tx = park.x - p.x, tz = park.z - p.z;
+        const dl = Math.hypot(tx, tz);
+        if (dl > 0.4) { mx = tx / dl; mz = tz / dl; }
+      }
+    } else if (now < avoidUntil) { mx = avoidX; mz = avoidZ; }
     else if (p.alive && now >= p.shieldUntil) {
       let threat = null, td = Infinity;
       for (const o of s.holes) {
@@ -152,7 +211,8 @@ function runScriptInPage(args) {
     const events = sim.step(DT, { player: { seq: step + 1, moveX: mx, moveZ: mz } });
     const nowT = sim.state.now;
     const p2 = sim.state.holes.find((h) => h.isHuman);
-    if (p2.alive && (mx !== 0 || mz !== 0)) {
+    if (p.alive && p2.alive) path += Math.hypot(p2.x - prevPX, p2.z - prevPZ);
+    if (!parking && p2.alive && (mx !== 0 || mz !== 0)) {
       if (Math.hypot(p2.vx, p2.vz) < 1.2) {
         stuck += DT;
         if (stuck > 0.35) {
@@ -187,7 +247,13 @@ function runScriptInPage(args) {
         log.levelTimes[ev.level] = +nowT.toFixed(2);
         log.maxLevel = Math.max(log.maxLevel, ev.level);
       } else if (ev.type === 'playerDeath') log.deaths += 1;
-      else if (ev.type === 'pickup') log.pickupsBy[ev.holeId] = (log.pickupsBy[ev.holeId] || 0) + 1;
+      else if (ev.type === 'pickup') {
+        log.pickupsBy[ev.holeId] = (log.pickupsBy[ev.holeId] || 0) + 1;
+        if (ev.holeId === 'player' && strategy === 'value') {
+          pickupDetourId = null;
+          pickupDetourDone = true;
+        }
+      }
       else if (ev.type === 'roundEnd') ended = true;
     }
   }
@@ -195,8 +261,18 @@ function runScriptInPage(args) {
   const p = s.holes.find((h) => h.isHuman);
   const holes = s.holes.map((h) => ({ id: h.id, r: +h.r.toFixed(2), score: Math.round(h.score), eaten: h.eaten }));
   const topAI = holes.filter((h) => h.id !== 'player').sort((a, b) => b.score - a.score)[0];
+  const landmarkDistEnd = Math.min(...L.landmarkIds.map((id) => {
+    const st = s.entities[id];
+    return Math.hypot(p.x - st.x, p.z - st.z);
+  }));
   return {
     mode, strategy, seed: L.mapSeed, ended, elapsed: +s.now.toFixed(2),
+    timeLeft: +s.timeLeft.toFixed(3), phase: s.phase, landmarksEaten: s.landmarksEaten,
+    path: +path.toFixed(1), landmarkDistEnd: +landmarkDistEnd.toFixed(2),
+    parkState: park ? {
+      parking, switchedAt: parkSwitchedAt, target: { x: park.x, z: park.z },
+      endX: +p.x.toFixed(2), endZ: +p.z.toFixed(2), endDist: +Math.hypot(p.x - park.x, p.z - park.z).toFixed(2),
+    } : null,
     result: s.result ? { outcome: s.result.outcome, reason: s.result.reason, rank: s.result.playerRank, elapsed: +s.result.elapsed.toFixed(2) } : null,
     won: s.result ? s.result.outcome === 'win' : false, finalRank: s.result ? s.result.playerRank : 0,
     playerScore: Math.round(p.score), topAIScore: topAI.score, margin: Math.round(p.score - topAI.score),
@@ -809,6 +885,11 @@ async function desktopFlow() {
     // Keep the gold-rush measurement deterministic: freeze everything except the gold crates themselves.
     for (const [id, st] of Object.entries(s.entities)) {
       if (!id.startsWith('gold_')) { st.active = false; st.respawnAt = 99999; }
+    }
+    // Deactivate pickup pads too: teleporting to a random gold crate must not collect a nearby double pickup.
+    for (const ps of Object.values(s.pickups)) {
+      ps.active = false;
+      ps.respawnAt = 99999;
     }
     g.debug.setHole('player', { vx: 0, vz: 0, combo: 0, comboUntil: 0, magnetUntil: 0, boostUntil: 0, doubleUntil: 0 });
     s.goldRushStart = s.now + 0.08;
@@ -1549,15 +1630,40 @@ async function rulesFlow() {
   const raceWin = await page.evaluate(runScriptInPage, { mode: 'race', mapSeed: 4024384143, strategy: 'value' });
   const raceLoss = await page.evaluate(runScriptInPage, { mode: 'race', mapSeed: 4024384143, strategy: 'nearest' });
   const lmWin = await page.evaluate(runScriptInPage, { mode: 'landmark', mapSeed: 4024384143, strategy: 'value' });
-  const lmLoss = await page.evaluate(runScriptInPage, { mode: 'landmark', mapSeed: 2144502216, strategy: 'nearest' });
+  const lmLoss = await page.evaluate(runScriptInPage, {
+    mode: 'landmark', mapSeed: 2144502216, strategy: 'value',
+    park: { afterLandmarks: 2, latestSeconds: 95, x: 35, z: -35 },
+  });
   ok(raceWin.ended && raceWin.finite && raceWin.won && raceWin.finalRank === 1, 'value script wins a reproducible race seed (seed 4024384143)', { rank: raceWin.finalRank, score: raceWin.playerScore, ai: raceWin.topAIScore });
   ok(raceWin.houseAt !== null && raceWin.houseAt >= 15 && raceWin.houseAt <= 45 && raceWin.levelTimes['4'] !== null && raceWin.levelTimes['4'] >= 30 && raceWin.levelTimes['4'] <= 95, 'skilled script reaches its first house and top tier inside the intended broad windows', { houseAt: raceWin.houseAt, lv4: raceWin.levelTimes['4'], buildingAt: raceWin.buildingAt });
-  ok(raceWin.eats.building + raceWin.eats.tall >= 3 && raceWin.pickupsBy.player >= 1, 'skilled script actually swallows buildings and picks up at least one power-up', raceWin.eats);
+  ok((raceWin.eats.building ?? 0) + (raceWin.eats.tall ?? 0) >= 3 && raceWin.pickupsBy.player >= 1, 'skilled script actually swallows buildings and picks up at least one power-up', raceWin.eats);
   ok(raceLoss.ended && raceLoss.finite && !raceLoss.won && raceLoss.finalRank > 1 && raceLoss.margin < 0, 'nearest-only script reproducibly loses the same seed while still playing a full round (loss path covered)', { rank: raceLoss.finalRank, score: raceLoss.playerScore, ai: raceLoss.topAIScore, margin: raceLoss.margin });
-  ok(raceLoss.eats.house + raceLoss.eats.building + raceLoss.eats.tall >= 3 && raceLoss.playerR >= 2.3, 'the losing script still grows and eats buildings (not an idle/no-op loss)', { eats: raceLoss.eats, r: raceLoss.playerR });
+  ok((raceLoss.eats.house ?? 0) + (raceLoss.eats.building ?? 0) + (raceLoss.eats.tall ?? 0) >= 3 && raceLoss.playerR >= 2.3, 'the losing script still grows and eats buildings (not an idle/no-op loss)', { eats: raceLoss.eats, r: raceLoss.playerR });
   ok(lmWin.ended && lmWin.finite && lmWin.won && lmWin.result && lmWin.result.reason === 'landmarks' && lmWin.eats.landmark === 3 && lmWin.elapsed < 110, 'value script clears all 3 landmarks on a reproducible seed', { elapsed: lmWin.elapsed, landmarks: lmWin.eats.landmark });
   ok(lmWin.levelTimes['4'] !== null && lmWin.houseAt !== null, 'landmark win comes after real growth (house + top tier reached)', { houseAt: lmWin.houseAt, lv4: lmWin.levelTimes['4'] });
-  ok(lmLoss.ended && lmLoss.finite && !lmLoss.won && lmLoss.result && lmLoss.result.reason === 'timeout' && (lmLoss.eats.landmark || 0) < 3, 'landmark mode keeps a reproducible timeout loss (nearest-only script on seed 2144502216)', { elapsed: lmLoss.elapsed, landmarks: lmLoss.eats.landmark || 0, rank: lmLoss.finalRank });
+  const lmEats = Object.values(lmLoss.eats).reduce((a, b) => a + b, 0);
+  ok(lmLoss.ended && lmLoss.finite && !lmLoss.won && lmLoss.result && lmLoss.result.reason === 'timeout' && (lmLoss.eats.landmark || 0) < 3, 'landmark mode keeps a reproducible timeout loss (value play to 2 landmarks then parked away on seed 2144502216)', { elapsed: lmLoss.elapsed, landmarks: lmLoss.eats.landmark || 0, rank: lmLoss.finalRank });
+  ok(
+    lmLoss.phase === 'ended' && Math.abs(lmLoss.elapsed - 110) <= 0.01 && lmLoss.timeLeft === 0
+      && lmLoss.result && Math.abs(lmLoss.result.elapsed - 110) <= 0.01,
+    'landmark timeout loss runs the real full 110s duration to timeout',
+    { elapsed: lmLoss.elapsed, timeLeft: lmLoss.timeLeft, phase: lmLoss.phase, result: lmLoss.result },
+  );
+  ok(
+    lmEats >= 50 && lmLoss.path >= 200 && lmLoss.playerR >= 4.1
+      && lmLoss.landmarksEaten === (lmLoss.eats.landmark || 0)
+      && lmLoss.landmarksEaten >= 2 && lmLoss.landmarksEaten < 3,
+    'timeout script really played: moved, ate many items/grew, and reached 2 of 3 landmarks before parking',
+    { totalEats: lmEats, path: lmLoss.path, r: lmLoss.playerR, landmarks: lmLoss.landmarksEaten, eats: lmLoss.eats },
+  );
+  ok(
+    lmLoss.parkState && lmLoss.parkState.parking
+      && lmLoss.parkState.switchedAt > 0 && lmLoss.parkState.switchedAt <= 95.05
+      && lmLoss.parkState.endDist <= 2
+      && lmLoss.landmarkDistEnd >= 25,
+    'script then parked in the fixed region far from every landmark until timeout',
+    lmLoss.parkState,
+  );
   // late-event data on the scripted race run
   ok(raceWin.rank90 === 1 && raceWin.finalRank === 1, 'value script is already leading at the 90s late-event check', { rank90: raceWin.rank90 });
   ok(raceWin.latePlayerCargo + raceWin.latePlayerDrop >= 1 && raceWin.lateAiCargo + raceWin.lateAiDrop >= 1, 'both the script and the AIs actually contest the late drops in live play', { playerCargo: raceWin.latePlayerCargo, playerDrop: raceWin.latePlayerDrop, aiCargo: raceWin.lateAiCargo, aiDrop: raceWin.lateAiDrop });

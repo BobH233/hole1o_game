@@ -493,12 +493,12 @@ try {
   ok(a0.self.x === b0.holes.find((h) => h.id === a0.selfId).x && a0.self.z === b0.holes.find((h) => h.id === a0.selfId).z, 'remote client receives the same authoritative position for the other player');
   const mapA = await A.page.evaluate(() => ({ seed: window.__game.debug.onlineInfo().mapSeed, version: window.__game.debug.onlineInfo().mapVersion, layout: window.__game.debug.onlineRenderLayoutSeed(), audit: window.__game.renderer.getDebugAudit(), layoutCount: window.__game.online.getAuthoritativeView().layout.entities.length }));
   const mapB = await B.page.evaluate(() => ({ seed: window.__game.debug.onlineInfo().mapSeed, version: window.__game.debug.onlineInfo().mapVersion, layout: window.__game.debug.onlineRenderLayoutSeed(), audit: window.__game.renderer.getDebugAudit() }));
-  ok(mapA.seed === mapB.seed && mapA.seed > 0 && mapA.version === 2 && mapB.version === 2, 'both renderers use the same server map seed + mapVersion v2', { seed: mapA.seed, a: mapA.version, b: mapB.version });
+  ok(mapA.seed === mapB.seed && mapA.seed > 0 && mapA.version === 3 && mapB.version === 3, 'both renderers use the same server map seed + mapVersion v3', { seed: mapA.seed, a: mapA.version, b: mapB.version });
   ok(mapA.layout.entities === mapA.layoutCount && mapA.audit.viewIds.length === mapA.layoutCount && mapB.audit.viewIds.length === mapA.layoutCount, 'online renderer built exactly one view per server layout entity', { server: mapA.layoutCount, viewsA: mapA.audit.viewIds.length, viewsB: mapB.audit.viewIds.length });
   ok(JSON.stringify(mapA.layout.goldIds) === JSON.stringify(['gold_01', 'gold_02', 'gold_03']) && mapA.audit.viewIds.includes('gold_01') && mapA.audit.viewIds.includes('gold_02') && mapA.audit.viewIds.includes('gold_03') && !mapA.audit.viewIds.some((id) => id.startsWith('cargo_') || id.startsWith('drop_')), 'online scene uses the server 3-gold set and contains no single-player cargo/drop entities');
   ok(mapA.audit.lateMarkers === 0 && mapB.audit.lateMarkers === 0, 'single-player late-drop cargo markers are not created in online rounds');
   ok(hudA0.bestLabel === '房间' && hudA0.best === roomCode && hudB0.bestLabel === '房间' && hudB0.best === roomCode, 'online score card shows the room code instead of local best records on both clients', { a: [hudA0.bestLabel, hudA0.best], b: [hudB0.bestLabel, hudB0.best] });
-  ok(!hudA0.onlineText.includes(roomCode) && !hudB0.onlineText.includes(roomCode) && /\d+\s*ms/.test(hudA0.onlineText) && /\d+\s*ms/.test(hudB0.onlineText) && hudA0.onlineDisplay !== 'none' && hudB0.onlineDisplay !== 'none', 'bottom-left network chip keeps only lamp + latency (room code is not repeated)', { a: hudA0.onlineText, b: hudB0.onlineText });
+  ok(!hudA0.onlineText.includes(roomCode) && !hudB0.onlineText.includes(roomCode) && /\d+\s*ms/.test(hudA0.onlineText) && /\d+\s*ms/.test(hudB0.onlineText) && hudA0.onlineDisplay !== 'none' && hudB0.onlineDisplay !== 'none', 'network chip right below the ranking card keeps only lamp + latency (room code is not repeated)', { a: hudA0.onlineText, b: hudB0.onlineText });
   ok(hudA0.hintDisplay === 'none' && hudB0.hintDisplay === 'none' && hudA0.appClass.includes('is-online'), 'online HUD replaces the offline key hint and marks the app as online');
   ok(hudA0.rankMini === '第 1 名' && hudB0.lbMini === '第 1 名' && hudA0.lbRows.length === 2 && hudB0.lbRows.length === 2, 'at 0-0 kickoff both clients show 第 1 名 and two leaderboard rows', { aMini: hudA0.rankMini, bMini: hudB0.lbMini, aScores: a0.holes.map((h) => h.score), bScores: b0.holes.map((h) => h.score), aRows: hudA0.lbRows, bRows: hudB0.lbRows });
   ok(hudA0.lbRows.every((r) => r.rank === '1' && r.rankText === '1' && r.score === '0') && hudB0.lbRows.every((r) => r.rank === '1' && r.rankText === '1' && r.score === '0'), 'all tied 0-point players share rank 1 on both clients (competition ranking)', { a: hudA0.lbRows, b: hudB0.lbRows });
@@ -616,7 +616,7 @@ try {
   await A.page.evaluate(() => { window.__e2eBot.release(); });
   await killPromise.catch(() => {});
   const revivedUi = await hud(B);
-  ok(!revivedUi.onlineText.includes('房间') && /ms/.test(revivedUi.onlineText), 'after reconnect the bottom-left chip still shows only connection/latency', revivedUi.onlineText);
+  ok(!revivedUi.onlineText.includes('房间') && /ms/.test(revivedUi.onlineText), 'after reconnect the chip right below the ranking card still shows only connection/latency', revivedUi.onlineText);
 
   // =========================================================================
   console.log('\n[E6] both grow to building scale and race for the same house (one disappearance, one award)');
@@ -1199,15 +1199,7 @@ function installBotInPage(pointerType) {
     const nx = Math.floor((b.maxX - b.minX) / step) + 1;
     const nz = Math.floor((b.maxZ - b.minZ) / step) + 1;
     const blockers = [];
-    for (const def of v.layout.entities) {
-      if (!def.solidR || def.routeId) continue;
-      if (def.kind === 'gold') continue;
-      if (def.size <= radius * 1.0 + 1e-6) continue;
-      const st = v.entities[def.id];
-      if (!st || !st.active) continue;
-      blockers.push({ x: st.x, z: st.z, r: def.solidR + radius * 0.38 + 0.3 });
-    }
-    // Route around other live players (never steer through a hole that could swallow us or be swallowed).
+    // Scene buildings/props never block hole movement; only route around live opponent holes.
     for (const o of Object.values(v.holes || {})) {
       if (!o || o.id === v.you.playerId || !o.alive) continue;
       blockers.push({ x: o.x, z: o.z, r: o.r + radius * 1.25 + 1.1 });

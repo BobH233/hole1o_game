@@ -363,6 +363,249 @@ test('主动退出对局直接交给 AI，清除凭据；大厅离开释放席�
   }
 });
 
+test('对局中主动 leave 后立即关闭 socket：下一权威帧仍生效（AI 接管、凭据失效、房主转交、最后真人离房回收）', async () => {
+  const h = await createHarness();
+  try {
+    const [host, guest, third] = await openRoom(h, [{ name: '房主' }, { name: '客人' }, { name: '第三人' }]);
+    await readyAll(h, [host, guest, third]);
+    await startToFull(h, host, [host, guest, third]);
+    const room = h.server.getRoom(host.roomId!)!;
+    const matchId = host.full!.matchId;
+    await advanceDrained(h, 3);
+    const seatHost = room.match!.seats.find((s) => s.playerId === host.playerId)!;
+    place(room.match!, seatHost.index, 0, 30, { r: 1.4, score: 180 });
+    await advanceDrained(h, 1);
+    const beforeTick = room.match!.tick;
+    // 模拟真实前端：session.leaveRoom() 发送 leave 后立刻 resetToEntry 关闭底层 WS
+    host.send({ type: 'leave', roomId: host.roomId!, matchId });
+    host.ws.close();
+    await host.waitClose(2000);
+    await waitUntil(
+      () =>
+        room.frameControls.length === 1 &&
+        room.pendingDisconnects.includes(seatHost.index) &&
+        room.humans.find((m) => m.playerId === host.playerId)?.conn === null,
+    );
+    // 下一权威帧必须按主动退出生效，而不是普通断线
+    await advanceDrained(h, 1);
+    assert.equal(room.match!.tick, beforeTick + 1);
+    const seatAfter = room.match!.seats[seatHost.index];
+    assert.equal(seatAfter.aiControlled, true, '主动退出在下一帧立即交给 AI');
+    assert.equal(seatAfter.takenOverAtFrame, beforeTick + 1);
+    assert.equal(seatAfter.isHuman, true);
+    assert.equal(seatAfter.score, 180);
+    assert.equal(seatAfter.r, 1.4);
+    assert.equal(seatAfter.offline, false);
+    assert.equal(seatAfter.disconnectFrame, null);
+    assert.equal(room.humans.some((m) => m.playerId === host.playerId), false, '退出者离开成员列表');
+    assert.equal(room.hostId, guest.playerId, '房主转交给最早加入的在线真人');
+    assert.equal(room.pendingDisconnects.length, 0);
+    // 退出者凭据失效：不能凭旧 token 重连
+    const hostAgain = await h.connect();
+    await sendExpectError(
+      hostAgain,
+      {
+        type: 'reconnect',
+        roomId: room.code,
+        matchId,
+        playerId: host.playerId!,
+        reconnectToken: host.token!,
+      },
+      'INVALID_TOKEN',
+    );
+
+    // 最后一名真人（其余席位已交给 AI）主动退出并立即关 socket → 下一帧回收无人房间
+    const [lastA, lastB] = await openRoom(h, [{ name: '最后A' }, { name: '最后B' }]);
+    await readyAll(h, [lastA, lastB]);
+    await startToFull(h, lastA, [lastA, lastB]);
+    const room2 = h.server.getRoom(lastA.roomId!)!;
+    const matchId2 = lastA.full!.matchId;
+    await advanceDrained(h, 2);
+    const seatB = room2.match!.seats.find((s) => s.playerId === lastB.playerId)!;
+    const leftB = lastB.waitForNew((m) => m.type === 'left' && m.roomId === room2.code);
+    lastB.send({ type: 'leave', roomId: room2.code, matchId: matchId2 });
+    await flush(4);
+    await advanceDrained(h, 1);
+    await leftB;
+    await flush();
+    assert.equal(room2.match!.seats[seatB.index].aiControlled, true);
+    assert.equal(h.server.getRoom(room2.code), room2, '仍有一名在线真人时保留房间');
+    const seatA = room2.match!.seats.find((s) => s.playerId === lastA.playerId)!;
+    lastA.send({ type: 'leave', roomId: room2.code, matchId: matchId2 });
+    lastA.ws.close();
+    await lastA.waitClose(2000);
+    await waitUntil(
+      () =>
+        room2.frameControls.length === 1 &&
+        room2.pendingDisconnects.includes(seatA.index) &&
+        room2.humans.find((m) => m.playerId === lastA.playerId)?.conn === null,
+    );
+    await advanceDrained(h, 1);
+    assert.equal(room2.match!.seats[seatA.index].aiControlled, true, '回收前最后席位仍按主动退出交给 AI');
+    assert.equal(room2.deleted, true, '最后一名真人主动退出（socket 已关）下一帧立即回收房间');
+    assert.equal(h.server.getRoom(room2.code), undefined);
+    void third;
+  } finally {
+    await h.close();
+  }
+});
+
+test('普通断线反例：未发送 leave 仍只标记离线并保留 15 秒重连宽限，不提前 AI 接管', async () => {
+  const h = await createHarness();
+  try {
+    const [a, b] = await openRoom(h, [{ name: 'A' }, { name: 'B' }]);
+    await readyAll(h, [a, b]);
+    await startToFull(h, a, [a, b]);
+    const room = h.server.getRoom(a.roomId!)!;
+    const matchId = a.full!.matchId;
+    await advanceDrained(h, 3);
+    const seatB = room.match!.seats.find((s) => s.playerId === b.playerId)!;
+    const memberB = room.humans.find((m) => m.playerId === b.playerId)!;
+    place(room.match!, seatB.index, 0, 30, { r: 1.2, score: 120 });
+    const beforeTick = room.match!.tick;
+    await b.close(); // 仅关闭 socket，不发送 leave
+    await waitUntil(() => memberB.conn === null && room.pendingDisconnects.includes(seatB.index));
+    assert.equal(room.frameControls.length, 0, '普通断线不产生 leave 控制项');
+    await advanceDrained(h, 1);
+    const D = beforeTick + 1;
+    assert.equal(room.match!.tick, D);
+    assert.equal(room.match!.seats[seatB.index].offline, true, '普通断线按帧初断线处理');
+    assert.equal(room.match!.seats[seatB.index].disconnectFrame, D);
+    assert.equal(room.match!.seats[seatB.index].aiControlled, false, '普通断线不立即交给 AI');
+    assert.equal(room.match!.seats[seatB.index].score, 120);
+    assert.equal(room.humans.some((m) => m.playerId === b.playerId), true, '保留成员席位与重连凭据');
+    await advanceDrained(h, 20, 10);
+    assert.equal(room.match!.seats[seatB.index].offline, true);
+    assert.equal(room.match!.seats[seatB.index].aiControlled, false, '宽限期内不自动 AI 接管');
+    assert.equal(room.humans.some((m) => m.playerId === b.playerId), true);
+    // 宽限内仍可凭原 token 重连恢复控制
+    const b2 = await h.connect();
+    const fp = b2.waitFor((m) => m.type === 'full' && m.matchId === matchId);
+    b2.send({
+      type: 'reconnect',
+      roomId: room.code,
+      matchId,
+      playerId: b.playerId!,
+      reconnectToken: b.token!,
+    });
+    await flush(4);
+    await advanceDrained(h, 1);
+    const full = (await fp) as FullSnapshot;
+    await flush();
+    assert.equal(full.you.playerId, b.playerId);
+    assert.equal(full.you.spectator, false);
+    assert.equal(room.match!.seats[seatB.index].offline, false);
+    assert.equal(room.match!.seats[seatB.index].disconnectFrame, null);
+    assert.equal(room.match!.seats[seatB.index].aiControlled, false);
+    assert.equal(room.humans.find((m) => m.playerId === b.playerId)!.conn !== null, true);
+  } finally {
+    await h.close();
+  }
+});
+
+test('leave/重连接管竞态：旧连接迟到 leave 不误伤接管后的新页；leave 先受理时同帧 reconnect 凭据失效', async () => {
+  const h = await createHarness();
+  try {
+    // 1) 重连先入帧队列，旧连接随后发送 leave 并立即关闭：新页先接管，旧 leave 必须被忽略
+    const [a, b] = await openRoom(h, [{ name: 'A' }, { name: 'B' }]);
+    await readyAll(h, [a, b]);
+    await startToFull(h, a, [a, b]);
+    const room = h.server.getRoom(a.roomId!)!;
+    const matchId = a.full!.matchId;
+    await advanceDrained(h, 2);
+    const seatB = room.match!.seats.find((s) => s.playerId === b.playerId)!;
+    place(room.match!, seatB.index, 0, 30, { r: 1.1, score: 90 });
+    const b2 = await h.connect();
+    const fullP = b2.waitFor((m) => m.type === 'full' && m.matchId === matchId);
+    b2.send({
+      type: 'reconnect',
+      roomId: room.code,
+      matchId,
+      playerId: b.playerId!,
+      reconnectToken: b.token!,
+    });
+    await waitUntil(() => room.frameControls.some((c) => c.kind === 'reconnect'));
+    // 旧连接迟到的 leave（受理早于帧，却晚于重连请求）并立刻关 socket
+    b.send({ type: 'leave', roomId: room.code, matchId });
+    b.ws.close();
+    await b.waitClose(2000);
+    await waitUntil(
+      () =>
+        room.frameControls.some((c) => c.kind === 'leave') &&
+        room.pendingDisconnects.includes(seatB.index) &&
+        room.humans.find((m) => m.playerId === b.playerId)?.conn === null,
+    );
+    await advanceDrained(h, 1);
+    const full = (await fullP) as FullSnapshot;
+    await flush();
+    assert.equal(full.you.playerId, b.playerId);
+    assert.equal(full.you.spectator, false, '新页面在接管帧恢复控制');
+    assert.equal(room.match!.seats[seatB.index].offline, false);
+    assert.equal(room.match!.seats[seatB.index].aiControlled, false, '旧连接迟到 leave 不得把新页面交给 AI');
+    assert.equal(room.humans.some((m) => m.playerId === b.playerId), true, '新页面仍在成员列表');
+    assert.equal(room.match!.seats[seatB.index].score, 90);
+    // 新页面下一帧可正常提交输入（旧 leave 未移除/降级为观战）
+    b2.send({ type: 'input', roomId: room.code, matchId, seq: 1, moveX: 1, moveZ: 0 });
+    await flush(4);
+    await advanceDrained(h, 1);
+    assert.equal(room.acks[b.playerId!], 1, '接管后的新连接继续控制席位');
+    assert.equal(room.match!.seats[seatB.index].aiControlled, false);
+
+    // 2) leave 先受理（socket 随后关闭），同帧晚到的 reconnect 不得复活凭据/夺回席位
+    const [c, d] = await openRoom(h, [{ name: 'C' }, { name: 'D' }]);
+    await readyAll(h, [c, d]);
+    await startToFull(h, c, [c, d]);
+    const room2 = h.server.getRoom(c.roomId!)!;
+    const matchId2 = c.full!.matchId;
+    await advanceDrained(h, 2);
+    const seatD = room2.match!.seats.find((s) => s.playerId === d.playerId)!;
+    const beforeTick = room2.match!.tick;
+    d.send({ type: 'leave', roomId: room2.code, matchId: matchId2 });
+    d.ws.close();
+    await d.waitClose(2000);
+    await waitUntil(
+      () =>
+        room2.frameControls.some((ctrl) => ctrl.kind === 'leave') &&
+        room2.pendingDisconnects.includes(seatD.index) &&
+        room2.humans.find((m) => m.playerId === d.playerId)?.conn === null,
+    );
+    // 成员尚未被删除，凭据此时仍通过受理校验并进入同帧队列；但帧内顺序在 leave 之后
+    const d2 = await h.connect();
+    const invalidP = d2.waitForNew((m) => m.type === 'error' && m.code === 'INVALID_TOKEN');
+    d2.send({
+      type: 'reconnect',
+      roomId: room2.code,
+      matchId: matchId2,
+      playerId: d.playerId!,
+      reconnectToken: d.token!,
+    });
+    await waitUntil(() => room2.frameControls.filter((ctrl) => ctrl.kind === 'reconnect').length === 1);
+    await advanceDrained(h, 1);
+    await invalidP;
+    await flush();
+    assert.equal(room2.match!.tick, beforeTick + 1);
+    assert.equal(room2.match!.seats[seatD.index].aiControlled, true, '受理顺序：leave 先于同帧 reconnect 生效');
+    assert.equal(room2.match!.seats[seatD.index].takenOverAtFrame, beforeTick + 1);
+    assert.equal(room2.humans.some((m) => m.playerId === d.playerId), false, '退出者已离开成员列表');
+    assert.equal(d2.full, null, '迟到重连不获得全量/席位');
+    // 凭据确实失效：另开连接重连直接 INVALID_TOKEN
+    const d3 = await h.connect();
+    await sendExpectError(
+      d3,
+      {
+        type: 'reconnect',
+        roomId: room2.code,
+        matchId: matchId2,
+        playerId: d.playerId!,
+        reconnectToken: d.token!,
+      },
+      'INVALID_TOKEN',
+    );
+  } finally {
+    await h.close();
+  }
+});
+
 test('满 8 名真人 WS 整局：真实连接从建房到结算、重连、重复结算幂等、原房再来一局（新局 ID/种子）', async () => {
   const h = await createHarness();
   try {

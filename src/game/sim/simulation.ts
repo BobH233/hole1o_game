@@ -46,6 +46,7 @@ import {
   surfaceY,
 } from './layout';
 import { generateMap } from './mapgen';
+import { RenewalSystem } from './renewal';
 import type {
   AIState,
   EntityDef,
@@ -205,6 +206,8 @@ export class Simulation {
   private holeDefMap = new Map<string, HoleDef>();
   private pedTraits = new Map<string, PedTraits>();
   private pedObstacles: PedObstacle[] = [];
+  /** Single-player-only renewal of swallowed low-value street props. */
+  private renewal!: RenewalSystem;
 
   constructor(mode: GameMode = 'race', phase: SimPhase = 'playing', opts?: RoundOptions) {
     this.state = this.makeRound(mode, phase, opts);
@@ -323,6 +326,10 @@ export class Simulation {
     }));
     const pickups: SimState['pickups'] = {};
     for (const p of L.pickups) pickups[p.id] = { id: p.id, active: true, respawnAt: 0 };
+    this.renewal = new RenewalSystem(
+      L,
+      (mapSeed ^ (mode === 'race' ? 0x51ed270b : 0x2f9c4d13)) >>> 0,
+    );
     return {
       roundId: `local-${this.roundCounter}`,
       mode,
@@ -502,16 +509,20 @@ export class Simulation {
     for (const h of s.holes) {
       if (h.ai) this.updateAI(h, dt, now);
     }
+    // Holes only move freely through the city; scene props never block or push them.
     for (const h of s.holes) {
       if (!h.alive) continue;
       h.x += h.vx * dt;
       h.z += h.vz * dt;
-    }
-    for (const h of s.holes) {
-      if (!h.alive) continue;
-      this.resolveEntityCollisions(h, now, events);
+      h.x = clamp(h.x, PLAY_BOUNDS.minX, PLAY_BOUNDS.maxX);
+      h.z = clamp(h.z, PLAY_BOUNDS.minZ, PLAY_BOUNDS.maxZ);
     }
     this.resolveHoleSeparation(now);
+    for (const h of s.holes) {
+      if (!h.alive) continue;
+      h.x = clamp(h.x, PLAY_BOUNDS.minX, PLAY_BOUNDS.maxX);
+      h.z = clamp(h.z, PLAY_BOUNDS.minZ, PLAY_BOUNDS.maxZ);
+    }
     this.checkAIStuck(now);
     // Pedestrians react after the holes have moved this tick, then the magnet may pull them.
     this.updatePedestrians(dt, now, false);
@@ -525,6 +536,8 @@ export class Simulation {
     }
     this.resolveHoleEating(now, events);
     this.collectPickups(now, events);
+    // --- single-player resource renewal (throttled, deterministic) ---------
+    this.renewal.step(now, s);
 
     // --- clock & finish ----------------------------------------------------
     const sec = Math.ceil(s.timeLeft);
@@ -1198,62 +1211,59 @@ export class Simulation {
         hasDir = true;
       }
     }
-    ai.pushing = hasDir;
     if (hasDir) {
       // A little steering noise keeps the opponents from looking robotic.
       const wob = Math.sin(now * 2.1 + h.x * 0.23) * 0.08;
       const nx = dx - dz * wob;
       const nz = dz + dx * wob;
-      approach(h, nx * speed, nz * speed, 34 * dt);
+      const steer = this.steerAIBoundary(h, nx, nz);
+      ai.pushing = steer.hasDir;
+      if (steer.hasDir) approach(h, steer.dx * speed, steer.dz * speed, 34 * dt);
+      else approach(h, 0, 0, 40 * dt);
     } else {
+      ai.pushing = false;
       approach(h, 0, 0, 40 * dt);
     }
   }
 
-  private resolveEntityCollisions(h: HoleState, now: number, events: SimEvent[]): void {
-    const s = this.state;
-    h.x = clamp(h.x, PLAY_BOUNDS.minX, PLAY_BOUNDS.maxX);
-    h.z = clamp(h.z, PLAY_BOUNDS.minZ, PLAY_BOUNDS.maxZ);
-    for (let iter = 0; iter < 2; iter++) {
-      for (let i = 0; i < this.layout.entityIds.length; i++) {
-        const id = this.layout.entityIds[i];
-        const def = this.layout.entityMap[id];
-        if (!def.solidR) continue;
-        const edible = def.size <= h.r * EAT_RATIO && !(def.kind === 'landmark' && !h.isHuman && s.mode === 'landmark');
-        if (edible) continue;
-        const st = s.entities[id];
-        if (!st.active) continue;
-        const dx = h.x - st.x;
-        const dz = h.z - st.z;
-        const minDist = def.solidR + h.r * 0.38;
-        const d2 = dx * dx + dz * dz;
-        if (d2 >= minDist * minDist) continue;
-        const d = Math.sqrt(d2);
-        let nx: number;
-        let nz: number;
-        if (d < 1e-4) {
-          nx = 1;
-          nz = 0;
-        } else {
-          nx = dx / d;
-          nz = dz / d;
-        }
-        const push = minDist - d;
-        h.x += nx * push;
-        h.z += nz * push;
-        const vn = h.vx * nx + h.vz * nz;
-        if (vn < 0) {
-          h.vx -= vn * nx;
-          h.vz -= vn * nz;
-        }
-        if (h.isHuman && now >= st.bumpAt) {
-          st.bumpAt = now + 1.25;
-          events.push({ type: 'tooBig', entityId: id, x: st.x, z: st.z });
-        }
+  /**
+   * Keep an AI heading from grinding into the play boundary: remove the outward component
+   * near a wall and slide along the tangent (or turn inward at a corner).
+   */
+  private steerAIBoundary(h: HoleState, dx: number, dz: number): { dx: number; dz: number; hasDir: boolean } {
+    const b = PLAY_BOUNDS;
+    const margin = 0.85;
+    const nearMinX = h.x <= b.minX + margin;
+    const nearMaxX = h.x >= b.maxX - margin;
+    const nearMinZ = h.z <= b.minZ + margin;
+    const nearMaxZ = h.z >= b.maxZ - margin;
+    let x = dx;
+    let z = dz;
+    if (nearMinX && x < 0) x = 0;
+    if (nearMaxX && x > 0) x = 0;
+    if (nearMinZ && z < 0) z = 0;
+    if (nearMaxZ && z > 0) z = 0;
+    const len = Math.hypot(x, z);
+    if (len < 0.05) {
+      const atX = nearMinX || nearMaxX;
+      const atZ = nearMinZ || nearMaxZ;
+      if (atX && atZ) {
+        const cx = (b.minX + b.maxX) * 0.5 - h.x;
+        const cz = (b.minZ + b.maxZ) * 0.5 - h.z;
+        const cl = Math.hypot(cx, cz) || 1;
+        return { dx: cx / cl, dz: cz / cl, hasDir: true };
       }
-      h.x = clamp(h.x, PLAY_BOUNDS.minX, PLAY_BOUNDS.maxX);
-      h.z = clamp(h.z, PLAY_BOUNDS.minZ, PLAY_BOUNDS.maxZ);
+      if (atX) {
+        const sz = Math.abs(dz) > 0.05 ? Math.sign(dz) : Math.sin(h.z * 0.37 + h.x * 0.11) >= 0 ? 1 : -1;
+        return { dx: 0, dz: sz, hasDir: true };
+      }
+      if (atZ) {
+        const sx = Math.abs(dx) > 0.05 ? Math.sign(dx) : Math.sin(h.x * 0.29 + h.z * 0.13) >= 0 ? 1 : -1;
+        return { dx: sx, dz: 0, hasDir: true };
+      }
+      return { dx: 0, dz: 0, hasDir: false };
     }
+    return { dx: x / len, dz: z / len, hasDir: true };
   }
 
   private canEatHole(eater: HoleState, victim: HoleState, now: number): boolean {
@@ -1307,46 +1317,41 @@ export class Simulation {
 
   private checkAIStuck(now: number): void {
     const s = this.state;
+    const dt = 1 / 60;
     for (const h of s.holes) {
       if (!h.ai || !h.alive) continue;
       const ai = h.ai;
-      const actual = Math.hypot(h.vx, h.vz);
-      const wanted = ai.pushing ? 1 : 0;
-      if (wanted && actual < 1.1) ai.stuckTime += 1 / 60;
-      else ai.stuckTime = Math.max(0, ai.stuckTime - 1 / 30);
+      const moved = Math.hypot(h.x - ai.lastX, h.z - ai.lastZ);
+      ai.lastX = h.x;
+      ai.lastZ = h.z;
+      const speed = Math.hypot(h.vx, h.vz);
+      // Detect real lack of progress (e.g. grinding a wall) rather than trusting velocity alone.
+      if (ai.pushing && moved < Math.max(0.004, speed * dt * 0.25)) ai.stuckTime += dt;
+      else ai.stuckTime = Math.max(0, ai.stuckTime - dt * 2);
       if (ai.stuckTime < 0.55) continue;
-      // Slide sideways around the obstacle instead of grinding against it.
-      let nx = 0;
-      let nz = 0;
-      let nearest = Infinity;
-      for (const id of this.layout.entityIds) {
-        const def = this.layout.entityMap[id];
-        if (!def.solidR) continue;
-        const edible = def.size <= h.r * EAT_RATIO && !(def.kind === 'landmark' && !h.isHuman && s.mode === 'landmark');
-        if (edible) continue;
-        const st = s.entities[id];
-        if (!st.active) continue;
-        const dx = h.x - st.x;
-        const dz = h.z - st.z;
-        const d = Math.hypot(dx, dz);
-        if (d < def.solidR + h.r * 0.38 + 1.2 && d < nearest) {
-          nearest = d;
-          nx = dx / (d || 1);
-          nz = dz / (d || 1);
-        }
+      // Choose a fresh escape heading: near a wall, steer inward with a tangential offset.
+      const b = PLAY_BOUNDS;
+      let inwardX = 0;
+      let inwardZ = 0;
+      if (h.x < b.minX + 1.5) inwardX += 1;
+      if (h.x > b.maxX - 1.5) inwardX -= 1;
+      if (h.z < b.minZ + 1.5) inwardZ += 1;
+      if (h.z > b.maxZ - 1.5) inwardZ -= 1;
+      let ang: number;
+      if (inwardX !== 0 || inwardZ !== 0) {
+        const base = Math.atan2(inwardZ, inwardX);
+        const side = this.rand() < 0.5 ? 1 : -1;
+        ang = base + side * 0.95;
+      } else {
+        ang = this.rand() * Math.PI * 2;
       }
-      if (nearest === Infinity) {
-        const ang = this.rand() * Math.PI * 2;
-        nx = Math.cos(ang);
-        nz = Math.sin(ang);
-      }
-      const side = this.rand() < 0.5 ? 1 : -1;
-      const tx = -nz * side;
-      const tz = nx * side;
-      ai.wanderX = clamp(h.x + tx * 11, PLAY_BOUNDS.minX + 2, PLAY_BOUNDS.maxX - 2);
-      ai.wanderZ = clamp(h.z + tz * 11, PLAY_BOUNDS.minZ + 2, PLAY_BOUNDS.maxZ - 2);
+      const tx = Math.cos(ang);
+      const tz = Math.sin(ang);
+      ai.wanderX = clamp(h.x + tx * 11, b.minX + 2, b.maxX - 2);
+      ai.wanderZ = clamp(h.z + tz * 11, b.minZ + 2, b.maxZ - 2);
       ai.targetId = null;
       ai.chaseId = null;
+      ai.pickupId = null;
       ai.thinkAt = now + 0.3;
       ai.stuckTime = 0;
       h.vx = tx * 3.5;
@@ -1467,6 +1472,7 @@ export class Simulation {
       st.respawnAt = now + delay;
     } else {
       st.respawnAt = Infinity;
+      if (def.kind === 'prop') this.renewal.onPropEaten(def, now);
     }
 
     const basePoints = def.score;
@@ -1647,6 +1653,31 @@ export class Simulation {
   // Respawn & results
   // -------------------------------------------------------------------------
 
+  /** Count active edible resources around a respawn candidate (bounded bonus; safety stays dominant). */
+  private respawnFoodBonus(h: HoleState, x: number, z: number): number {
+    const s = this.state;
+    const L = this.layout;
+    const radius = Math.max(8, h.r * 3.5 + 4);
+    const r2 = radius * radius;
+    const eatLimit = h.r * EAT_RATIO + 1e-9;
+    let count = 0;
+    let scoreSum = 0;
+    for (let i = 0; i < L.entityIds.length; i++) {
+      const id = L.entityIds[i];
+      const def = L.entityMap[id];
+      if (def.size > eatLimit) continue;
+      const st = s.entities[id];
+      if (!st?.active) continue;
+      const dx = st.x - x;
+      const dz = st.z - z;
+      if (dx * dx + dz * dz > r2) continue;
+      count += 1;
+      scoreSum += Math.min(def.score, 40);
+    }
+    if (count === 0) return 0;
+    return Math.min(8, count * 2.4 + Math.min(scoreSum, 200) / 200);
+  }
+
   private chooseSpawn(h: HoleState): { x: number; z: number } {
     const s = this.state;
     const points = h.isHuman ? this.layout.playerSpawns : this.layout.aiSpawns;
@@ -1664,6 +1695,8 @@ export class Simulation {
         // Extra safety margin from bigger holes so a fresh respawn is not chain-eaten.
         if (dangerous && d < 10 + o.r * 0.8) score -= 190;
       }
+      // Among equally safe spots, prefer a spawn with edible resources nearby.
+      score += this.respawnFoodBonus(h, p.x, p.z);
       if (score > bestScore) {
         bestScore = score;
         best = p;

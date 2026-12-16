@@ -55,6 +55,8 @@ export interface HumanMember {
   reconnectToken: string;
   joinSeq: number;
   conn: ClientConnection | null;
+  /** 连接绑定代次：每次绑定/重连新连接递增；连接关闭不变，用于拒绝被接管后的旧连接离开请求。 */
+  connEpoch: number;
   seatIndex: number | null;
   ready: boolean;
   offlineSinceMs: number | null;
@@ -80,7 +82,17 @@ export interface ClientConnection {
 
 export type FrameControl =
   | { kind: 'reconnect'; conn: ClientConnection; msg: ReconnectMessage }
-  | { kind: 'leave'; conn: ClientConnection; msg: LeaveMessage };
+  | {
+      kind: 'leave';
+      conn: ClientConnection;
+      msg: LeaveMessage;
+      /** 受理时绑定的已验证成员身份/席位/连接代次，防止关闭后被当作丢弃或被重连接管误伤。 */
+      member: HumanMember;
+      playerId: string;
+      seatIndex: number | null;
+      connEpoch: number;
+      matchId: string | null;
+    };
 
 export interface LayoutPrepJob {
   id: number;
@@ -676,6 +688,7 @@ export class GameServer {
       reconnectToken: this.randomBytesFn(16).toString('hex'),
       joinSeq: ++room.joinCounter,
       conn: null,
+      connEpoch: 0,
       seatIndex: null,
       ready: false,
       offlineSinceMs: null,
@@ -811,6 +824,7 @@ export class GameServer {
     const member = this.addHuman(room, name, msg.color);
     this.bindConnection(conn, room, member.playerId);
     member.conn = conn;
+    member.connEpoch += 1;
     const welcome: WelcomeMessage = {
       type: 'welcome',
       protocolVersion: PROTOCOL_VERSION,
@@ -853,6 +867,7 @@ export class GameServer {
     const member = this.addHuman(room, name, msg.color);
     this.bindConnection(conn, room, member.playerId);
     member.conn = conn;
+    member.connEpoch += 1;
     this.touch(room);
     const welcome: WelcomeMessage = {
       type: 'welcome',
@@ -1323,6 +1338,7 @@ export class GameServer {
         }
         const outcome = match.applyReconnect(member.seatIndex, f);
         member.conn = conn;
+        member.connEpoch += 1;
         member.offlineSinceMs = null;
         conn.room = room;
         conn.playerId = member.playerId;
@@ -1337,13 +1353,17 @@ export class GameServer {
         if (room.hostId === null) room.hostId = member.playerId;
         this.touch(room);
       } else {
-        const conn = ctrl.conn;
-        const msg = ctrl.msg;
-        if (conn.closed || conn.room !== room || !conn.playerId) continue;
+        const { conn, msg, member: boundMember, playerId, seatIndex, connEpoch, matchId } = ctrl;
+        // 受理 leave 时已验证身份/房间/局；这里只校验它仍绑定同一成员、同一席位、
+        // 同一局且未被重连接管。连接在帧前关闭（onSocketClosed 仅置 conn=null，不改代次）
+        // 不影响主动退出；若连接已被新页面替换则代次/持有连接已变，必须忽略旧 leave。
+        if (match.matchId !== matchId) continue; // 旧局 leave 不影响新局
         if (msg.roomId !== room.code) continue;
-        if (typeof msg.matchId === 'string' && msg.matchId !== match.matchId) continue; // 旧局 leave 不影响新局
-        const member = this.findMember(room, conn.playerId);
-        if (!member) continue;
+        const member = room.humans.find((h) => h.playerId === playerId) ?? null;
+        if (!member || member !== boundMember) continue;
+        if (member.connEpoch !== connEpoch) continue;
+        if (member.conn !== null && member.conn !== conn) continue;
+        if (member.seatIndex !== seatIndex) continue;
         if (member.seatIndex !== null) match.applyVoluntaryLeave(member.seatIndex, f);
         room.humans = room.humans.filter((h) => h !== member);
         this.detachConnection(conn);
@@ -1553,6 +1573,7 @@ export class GameServer {
     }
     const seat = match.seats[member.seatIndex];
     member.conn = conn;
+    member.connEpoch += 1;
     member.offlineSinceMs = null;
     conn.room = room;
     conn.playerId = member.playerId;
@@ -1567,7 +1588,7 @@ export class GameServer {
   private handleLeave(conn: ClientConnection, msg: LeaveMessage): void {
     const room = conn.room;
     const member = this.findMember(room, conn.playerId);
-    if (!room || !member) {
+    if (!room || !member || member.conn !== conn) {
       this.sendError(conn, 'NOT_IN_ROOM', '尚未加入房间');
       return;
     }
@@ -1584,7 +1605,16 @@ export class GameServer {
         this.sendError(conn, 'BUSY', '请求过多，请稍后重试');
         return;
       }
-      room.frameControls.push({ kind: 'leave', conn, msg });
+      room.frameControls.push({
+        kind: 'leave',
+        conn,
+        msg,
+        member,
+        playerId: member.playerId,
+        seatIndex: member.seatIndex,
+        connEpoch: member.connEpoch,
+        matchId: room.match?.matchId ?? null,
+      });
       return;
     }
     if (room.phase === 'ended' && room.match && typeof msg.matchId === 'string' && msg.matchId !== room.match.matchId) {

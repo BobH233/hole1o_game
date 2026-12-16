@@ -1,8 +1,11 @@
 import { chromium } from 'playwright-core';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const URL = process.env.URL || 'http://127.0.0.1:5173/?quality=high';
 const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const OUT = process.env.OUT || 'tests/screens';
@@ -20,6 +23,20 @@ function ok(cond, message, detail) {
 
 async function waitFor(page, fn, arg, timeout = 6000) {
   await page.waitForFunction(fn, arg, { timeout });
+}
+
+/** Load pure layout TS constants through the server's existing tsx (works with prod dist preview). */
+function loadLayoutConstants() {
+  const code = [
+    "import { PLAY_BOUNDS, PED_ROUTE_PLAN } from '../src/game/sim/layout.ts';",
+    'process.stdout.write(JSON.stringify({ PLAY_BOUNDS, PED_ROUTE_PLAN }));',
+  ].join('\n');
+  const raw = execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', code], {
+    cwd: path.join(ROOT, 'server'),
+    encoding: 'utf8',
+    timeout: 20000,
+  });
+  return JSON.parse(raw);
 }
 
 const browser = await chromium.launch({
@@ -55,8 +72,9 @@ async function streetRulesFlow() {
   await page.goto(URL, { waitUntil: 'networkidle' });
   await waitFor(page, () => window.__game?.appPhase === 'menu');
   await page.waitForTimeout(450);
+  const layoutConstants = loadLayoutConstants();
 
-  const report = await page.evaluate(() => {
+  const report = await page.evaluate(({ PLAY_BOUNDS, PED_ROUTE_PLAN }) => {
     const g = window.__game;
     const sim = g.sim;
     const DT = 1 / 60;
@@ -68,7 +86,34 @@ async function streetRulesFlow() {
     const world = g.debug.world();
     const PED_IDS = Object.keys(defs).filter((id) => defs[id].kind === 'ped');
     const BUILDINGS = Object.keys(defs).filter((id) => ['house', 'building', 'tall'].includes(defs[id].kind));
-    const BOUNDS = { minX: -57, maxX: 76, minZ: -47.8, maxZ: 47.8 };
+    const BOUNDS = PLAY_BOUNDS;
+    const pedRouteCounts = {};
+    const pedMissingRoutes = [];
+    for (const id of PED_IDS) {
+      const rid = defs[id].routeId;
+      if (!rid || !world.routes[rid]) pedMissingRoutes.push(id);
+      if (rid) pedRouteCounts[rid] = (pedRouteCounts[rid] || 0) + 1;
+    }
+    const pedPlanCounts = {};
+    let pedPlanTotal = 0;
+    for (const plan of PED_ROUTE_PLAN) {
+      pedPlanCounts[plan.routeId] = (pedPlanCounts[plan.routeId] || 0) + plan.count;
+      pedPlanTotal += plan.count;
+    }
+    const pedRouteMismatches = [];
+    for (const rid of new Set([...Object.keys(pedRouteCounts), ...Object.keys(pedPlanCounts)])) {
+      if ((pedRouteCounts[rid] || 0) !== (pedPlanCounts[rid] || 0)) {
+        pedRouteMismatches.push({ routeId: rid, actual: pedRouteCounts[rid] || 0, plan: pedPlanCounts[rid] || 0 });
+      }
+    }
+    const pedCoverage = {
+      total: PED_IDS.length,
+      planTotal: pedPlanTotal,
+      routeCounts: pedRouteCounts,
+      planCounts: pedPlanCounts,
+      missingRoutes: pedMissingRoutes,
+      routeMismatches: pedRouteMismatches,
+    };
     const TAU = Math.PI * 2;
     const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
     const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
@@ -152,6 +197,7 @@ async function streetRulesFlow() {
         if (st.pedMode !== 'walk') walkBad += 1;
       }
     }
+    out.pedCoverage = pedCoverage;
     out.calmWalk = {
       pedCount: peds.length,
       walkBad,
@@ -466,14 +512,109 @@ async function streetRulesFlow() {
       }
     }
     out.natural25 = {
+      count: natural.length,
       modesBad: natModesBad,
       clearanceBad: natClearBad,
       slowestRatio: round(Math.min(...natural.map((r) => r.path / (r.def.speed * 25))), 3),
       maxStep: round(Math.max(...natural.map((r) => r.maxStep)), 3),
       minClearance: round(Math.min(...natural.map((r) => r.minClear)), 2),
+      boardwalkExpected: pedRouteCounts.ped_loop_boardwalk || 0,
       boardwalk: natural.filter((r) => r.def.routeId === 'ped_loop_boardwalk').map((r) => ({ id: r.id, path: round(r.path, 1), speed: r.def.speed, minTruckDist: round(r.minTruck), minClear: round(r.minClear, 2), maxStep: round(r.maxStep, 3) })),
       truckSolidR: truckDef.solidR,
     };
+
+    // Deterministic boardwalk truck detour: start a real boardwalk pedestrian just before the
+    // parked truck on its actual route and confirm it walks past with clearance and no clipping.
+    p = setupControlled();
+    p.alive = false;
+    const bwRouteId = 'ped_loop_boardwalk';
+    const bwProbeIds = PED_IDS.filter((id) => defs[id].routeId === bwRouteId);
+    let truckProbe = null;
+    if (bwProbeIds.length > 0 && world.routes[bwRouteId]) {
+      const sT = sim.state;
+      const probePedId = bwProbeIds[0];
+      for (const [eid, st] of Object.entries(sT.entities)) {
+        if (eid === probePedId || eid === 'truck_01') { st.active = true; st.respawnAt = 0; st.grabbed = false; }
+        else { st.active = false; st.respawnAt = 999; }
+      }
+      for (const pad of Object.values(sT.pickups)) pad.active = false;
+      const probePedSt = sT.entities[probePedId];
+      const probeTruck = sT.entities.truck_01;
+      const route = world.routes[bwRouteId];
+      const pts = route.points;
+      const segs = [];
+      let total = 0;
+      const segCount = route.closed ? pts.length : pts.length - 1;
+      for (let i = 0; i < segCount; i++) {
+        const a = pts[i];
+        const b = pts[(i + 1) % pts.length];
+        const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+        segs.push({ a, b, len, start: total });
+        total += len;
+      }
+      const sampleAt = (d) => {
+        let dd = ((d % total) + total) % total;
+        for (const sg of segs) {
+          if (dd <= sg.len + 1e-9) {
+            const t = sg.len > 1e-9 ? dd / sg.len : 0;
+            return {
+              x: sg.a[0] + (sg.b[0] - sg.a[0]) * t,
+              z: sg.a[1] + (sg.b[1] - sg.a[1]) * t,
+              dx: (sg.b[0] - sg.a[0]) / (sg.len || 1),
+              dz: (sg.b[1] - sg.a[1]) / (sg.len || 1),
+            };
+          }
+          dd -= sg.len;
+        }
+        return { x: pts[0][0], z: pts[0][1], dx: 1, dz: 0 };
+      };
+      let bestD = 0;
+      let bestDist = Infinity;
+      for (let d = 0; d < total; d += 0.05) {
+        const q = sampleAt(d);
+        const dd = Math.hypot(q.x - probeTruck.x, q.z - probeTruck.z);
+        if (dd < bestDist) { bestDist = dd; bestD = d; }
+      }
+      const startD = (bestD - 3 + total) % total;
+      const pose = sampleAt(startD);
+      const walkSpeed = defs[probePedId].speed ?? 1.3;
+      probePedSt.active = true;
+      probePedSt.pedMode = 'walk';
+      probePedSt.reactUntil = 0;
+      probePedSt.alertX = undefined;
+      probePedSt.alertZ = undefined;
+      probePedSt.threatHoleId = null;
+      probePedSt.grabbed = false;
+      probePedSt.x = pose.x;
+      probePedSt.z = pose.z;
+      probePedSt.rotY = Math.atan2(pose.dx, pose.dz);
+      probePedSt.dist = startD;
+      probePedSt.vx = pose.dx * walkSpeed;
+      probePedSt.vz = pose.dz * walkSpeed;
+      probePedSt.fleeDirX = pose.dx;
+      probePedSt.fleeDirZ = pose.dz;
+      probePedSt.avoidSide = (parseInt(probePedId.replace(/\D+/g, ''), 10) % 2 === 0) ? 1 : -1;
+      let probePath = 0;
+      let probeMaxStep = 0;
+      let probeMinClear = Infinity;
+      let probeMinTruck = Infinity;
+      let probePrev = { x: probePedSt.x, z: probePedSt.z };
+      for (let i = 0; i < 360; i++) {
+        sim.step(DT, {});
+        const step = Math.hypot(probePedSt.x - probePrev.x, probePedSt.z - probePrev.z);
+        probePath += step;
+        probeMaxStep = Math.max(probeMaxStep, step);
+        probeMinClear = Math.min(probeMinClear, pedClearance(probePedSt.x, probePedSt.z));
+        probeMinTruck = Math.min(probeMinTruck, Math.hypot(probePedSt.x - probeTruck.x, probePedSt.z - probeTruck.z));
+        probePrev = { x: probePedSt.x, z: probePedSt.z };
+      }
+      truckProbe = {
+        id: probePedId, path: round(probePath, 1), maxStep: round(probeMaxStep, 3),
+        minClear: round(probeMinClear, 3), minTruckDist: round(probeMinTruck, 2),
+        start: { x: round(pose.x, 2), z: round(pose.z, 2) }, mode: probePedSt.pedMode,
+      };
+    }
+    out.truckProbe = truckProbe;
 
     // ---- I. magnet pull, release without teleport, death while grabbing -----
     p = setupControlled();
@@ -725,13 +866,134 @@ async function streetRulesFlow() {
       truck: { id: defs.truck_01?.id, variant: defs.truck_01?.variant, label: defs.truck_01?.label, x: defs.truck_01?.x, z: defs.truck_01?.z, routeId: defs.truck_01?.routeId ?? null, kind: defs.truck_01?.kind },
     };
 
-    // ---- L. edibility: too-small blocked; parked, moving, truck all swallowable
-    // too small next to parked_01
+    // ---- L. free movement & edibility -------------------------------------
+    // A too-small hole really traverses unedible scene props (no push-out, no accidental eat,
+    // no deletion/score, no tooBig spam); a grown hole can still swallow each one for full points.
+    const hasRoom = (d, span) => (d.x >= BOUNDS.minX + span && d.x <= BOUNDS.maxX - span) || (d.z >= BOUNDS.minZ + span && d.z <= BOUNDS.maxZ - span);
+    const findId = (pred) => Object.keys(defs).find((id) => pred(defs[id], id) && hasRoom(defs[id], 2.8));
+    const throughCases = [
+      { key: 'parked', id: 'parked_01' },
+      { key: 'truck', id: 'truck_01' },
+      { key: 'tree', id: findId((d) => d.kind === 'tree' && d.size > 0.95) },
+      { key: 'building', id: findId((d) => ['house', 'building', 'tall'].includes(d.kind) && d.size > 1.1) },
+      { key: 'ferris', id: findId((d) => d.kind === 'landmark' && d.variant === 'landmark_ferris') },
+    ];
+    const through = {};
+    for (const spec of throughCases) {
+      const id = spec.id;
+      const d = id ? defs[id] : null;
+      if (!d) { through[spec.key] = { id: null, ok: false }; continue; }
+      const axis = d.x >= BOUNDS.minX + 2.8 && d.x <= BOUNDS.maxX - 2.8 ? 'x' : 'z';
+      const span = 2.8;
+      const dir = axis === 'x'
+        ? (d.x <= (BOUNDS.minX + BOUNDS.maxX) / 2 ? 1 : -1)
+        : (d.z <= (BOUNDS.minZ + BOUNDS.maxZ) / 2 ? 1 : -1);
+      const isolate = () => {
+        p = setupControlled();
+        const s = sim.state;
+        for (const [eid, st] of Object.entries(s.entities)) {
+          if (eid === id) { st.active = true; st.respawnAt = 0; st.grabbed = false; }
+          else { st.active = false; st.respawnAt = 999; }
+        }
+        for (const pad of Object.values(s.pickups)) pad.active = false;
+        return s.entities[id];
+      };
+      let tgt = isolate();
+      const t0 = { x: tgt.x, z: tgt.z, rotY: tgt.rotY };
+      const startX = axis === 'x' ? d.x - dir * span : d.x;
+      const startZ = axis === 'z' ? d.z - dir * span : d.z;
+      Object.assign(p, {
+        alive: true, x: startX, z: startZ, r: 0.92, score: 0, respawnAt: 0, shieldUntil: 0, vx: 0, vz: 0,
+        combo: 0, comboUntil: 0, magnetUntil: 0, boostUntil: 0, doubleUntil: 0,
+      });
+      let minDist = Infinity;
+      let maxProj = -Infinity;
+      let prevProj = -span;
+      let pushedBack = false;
+      let eatCount = 0;
+      let tooBigCount = 0;
+      let targetChanged = false;
+      let ticks = 0;
+      for (let i = 0; i < 90; i++) {
+        const evs = sim.step(DT, { player: { seq: i + 1, moveX: axis === 'x' ? dir : 0, moveZ: axis === 'z' ? dir : 0 } });
+        ticks += 1;
+        const proj = axis === 'x' ? (p.x - d.x) * dir : (p.z - d.z) * dir;
+        if (proj < prevProj - 1e-5) pushedBack = true;
+        prevProj = proj;
+        maxProj = Math.max(maxProj, proj);
+        minDist = Math.min(minDist, Math.hypot(p.x - tgt.x, p.z - tgt.z));
+        for (const e of evs) {
+          if (e.type === 'tooBig') tooBigCount += 1;
+          if (e.type === 'eat' && e.entityId === id) eatCount += 1;
+        }
+        if (!tgt.active || tgt.x !== t0.x || tgt.z !== t0.z || tgt.rotY !== t0.rotY) targetChanged = true;
+        if (proj >= span - 1e-3) break;
+      }
+      const passed = maxProj >= span - 1e-3 && ticks < 90;
+      const report = {
+        id, kind: d.kind, variant: d.variant, size: d.size, score: d.score, axis, dir: round(dir),
+        passed, minDist: round(minDist, 3), maxProj: round(maxProj, 2), ticks,
+        pushedBack, eatCount, tooBigCount, targetActive: tgt.active, targetChanged,
+        holeScore: p.score, holeR: round(p.r, 3), holeX: round(p.x, 2), holeZ: round(p.z, 2),
+      };
+
+      // Grown to the object's size: it can be swallowed and pays/grows normally.
+      tgt = isolate();
+      Object.assign(p, {
+        alive: true, x: tgt.x, z: tgt.z, r: d.size, score: 0, respawnAt: 0, shieldUntil: 0, vx: 0, vz: 0,
+        combo: 0, comboUntil: 0, magnetUntil: 0, boostUntil: 0, doubleUntil: 0,
+      });
+      let grownEv = null;
+      for (let i = 0; i < 4; i++) {
+        for (const e of sim.step(DT, {})) {
+          if (e.type === 'eat' && e.entityId === id) grownEv = { points: e.points, base: e.basePoints, kind: e.kind };
+        }
+      }
+      report.grown = {
+        eaten: Boolean(grownEv), active: tgt.active, event: grownEv,
+        score: p.score, r: round(p.r, 3), rBefore: d.size,
+      };
+      report.ok = report.passed && report.minDist < 0.3 && !report.pushedBack && report.eatCount === 0
+        && report.tooBigCount === 0 && report.targetActive && !report.targetChanged
+        && report.holeScore === 0 && Math.abs(report.holeR - 0.92) < 1e-6
+        && report.grown.eaten && report.grown.active === false && report.grown.event
+        && report.grown.event.base === d.score && report.grown.event.points === d.score
+        && report.grown.score === d.score && report.grown.r > d.size;
+      through[spec.key] = report;
+    }
+
+    // small stationary hole in a moving car's lane: the car drives through it without
+    // eating, pushing or deleting it, and the hole keeps its position/score/size.
     p = setupControlled();
-    p.alive = true; p.r = 0.92; p.score = 0; p.x = defs.parked_01.x - 2.2; p.z = defs.parked_01.z;
-    let smallEatEvents = 0;
-    for (let i = 0; i < 20; i++) for (const e of sim.step(DT, {})) if (e.type === 'eat' && e.entityId === 'parked_01') smallEatEvents += 1;
-    const smallBlocked = sim.state.entities.parked_01.active && smallEatEvents === 0;
+    const sSmallMv = sim.state;
+    for (const [eid, st] of Object.entries(sSmallMv.entities)) {
+      if (eid === 'car_002') { st.active = true; st.respawnAt = 0; }
+      else { st.active = false; st.respawnAt = 999; }
+    }
+    for (const pad of Object.values(sSmallMv.pickups)) pad.active = false;
+    const smallCar = sSmallMv.entities.car_002;
+    const scStart = { x: smallCar.x, z: smallCar.z };
+    Object.assign(p, {
+      alive: true, x: scStart.x, z: scStart.z, r: 0.92, score: 0, respawnAt: 0, shieldUntil: 0, vx: 0, vz: 0,
+      combo: 0, comboUntil: 0, magnetUntil: 0, boostUntil: 0, doubleUntil: 0,
+    });
+    let scMinDist = Infinity;
+    let scEat = 0;
+    let scTooBig = 0;
+    for (let i = 0; i < 60; i++) {
+      for (const e of sim.step(DT, {})) {
+        if (e.type === 'eat' && e.entityId === 'car_002') scEat += 1;
+        if (e.type === 'tooBig') scTooBig += 1;
+      }
+      scMinDist = Math.min(scMinDist, Math.hypot(p.x - smallCar.x, p.z - smallCar.z));
+    }
+    const smallMoving = {
+      holeX: round(p.x, 3), holeZ: round(p.z, 3), startX: round(scStart.x, 3), startZ: round(scStart.z, 3),
+      carActive: smallCar.active, carMoved: round(Math.hypot(smallCar.x - scStart.x, smallCar.z - scStart.z), 2),
+      minDist: round(scMinDist, 3), eatCount: scEat, tooBigCount: scTooBig,
+      score: p.score, r: round(p.r, 3), holeUnmoved: Math.abs(p.x - scStart.x) < 1e-9 && Math.abs(p.z - scStart.z) < 1e-9,
+    };
+
     // big enough for parked_01
     p = setupControlled();
     Object.assign(p, { alive: true, r: 2.0, score: 0, x: defs.parked_01.x, z: defs.parked_01.z, respawnAt: 0, shieldUntil: 0, vx: 0, vz: 0, combo: 0, comboUntil: 0 });
@@ -773,20 +1035,100 @@ async function streetRulesFlow() {
     let truckEat = null;
     for (let i = 0; i < 8; i++) for (const e of sim.step(DT, {})) if (e.type === 'eat' && e.entityId === 'truck_01') truckEat = { base: e.basePoints, kind: e.kind };
     out.edibility = {
-      tooSmallBlocked: smallBlocked,
+      tooSmallBlocked: Boolean(through.parked && through.parked.ok),
+      through,
+      smallMoving,
       parked: parkedEaten,
       moving: { eaten: movingAteTick >= 0, tick: movingAteTick, event: movingEatEvent ? { base: movingEatEvent.basePoints, kind: movingEatEvent.kind } : null, respawnSeen, activeAtEnd: mvSt.active, respawnPos: out._mvRespawnPos || null },
       truck: { inactive: !sim.state.entities.truck_01.active, event: truckEat },
     };
     delete out._mvRespawnPos;
 
+    // ---- M. single-player AI: free through buildings, slides off bounds -------
+    sim.reset('race', 'playing', { mapSeed: MAP_SEED, rngSeed: RNG_SEED });
+    const aiS = sim.state;
+    const playerH = aiS.holes.find((h) => h.isHuman);
+    const aiH = aiS.holes.find((h) => h.id === 'ai_pink');
+    playerH.alive = false; playerH.respawnAt = 9999; playerH.vx = 0; playerH.vz = 0;
+    for (const h of aiS.holes) if (h !== aiH) { h.alive = false; h.respawnAt = 9999; h.vx = 0; h.vz = 0; }
+    const aiBuildingId = findId((d) => ['house', 'building', 'tall'].includes(d.kind) && d.size > 1.1)
+      || Object.keys(defs).find((id) => ['house', 'building', 'tall'].includes(defs[id].kind) && defs[id].size > 1.1)
+      || Object.keys(defs).find((id) => defs[id].kind === 'landmark');
+    const aiBuildingDef = defs[aiBuildingId];
+    Object.assign(aiH, {
+      alive: true, x: aiBuildingDef.x, z: aiBuildingDef.z, vx: 0, vz: 0, r: 0.92,
+      respawnAt: 0, shieldUntil: aiS.now + 1000, score: 0, eaten: 0,
+    });
+    Object.assign(aiH.ai, { targetId: null, chaseId: null, threatId: null, pickupId: null, thinkAt: 0, stuckTime: 0, lastX: aiH.x, lastZ: aiH.z });
+    const aiStart = { x: aiH.x, z: aiH.z };
+    let aiPath = 0;
+    let aiPrev = { x: aiH.x, z: aiH.z };
+    let aiEats = 0;
+    for (let i = 0; i < 180; i++) {
+      for (const e of sim.step(DT, {})) if (e.type === 'eat' && e.holeId === 'ai_pink') aiEats += 1;
+      aiPath += Math.hypot(aiH.x - aiPrev.x, aiH.z - aiPrev.z);
+      aiPrev = { x: aiH.x, z: aiH.z };
+    }
+    const aiScene = {
+      moved: round(aiPath, 2), displacement: round(Math.hypot(aiH.x - aiStart.x, aiH.z - aiStart.z), 2),
+      eats: aiEats, stuck: round(aiH.ai.stuckTime, 2), finite: [aiH.x, aiH.z, aiH.vx, aiH.vz].every(Number.isFinite),
+    };
+
+    sim.reset('race', 'playing', { mapSeed: MAP_SEED, rngSeed: RNG_SEED });
+    const edgeS = sim.state;
+    const edgePlayer = edgeS.holes.find((h) => h.isHuman);
+    const edgeH = edgeS.holes.find((h) => h.id === 'ai_pink');
+    edgePlayer.alive = false; edgePlayer.respawnAt = 9999; edgePlayer.vx = 0; edgePlayer.vz = 0;
+    for (const h of edgeS.holes) if (h !== edgeH) { h.alive = false; h.respawnAt = 9999; h.vx = 0; h.vz = 0; }
+    for (const st of Object.values(edgeS.entities)) { st.active = false; st.respawnAt = 999; }
+    Object.assign(edgeH, { alive: true, x: BOUNDS.maxX - 0.2, z: 0, vx: 0, vz: 0, r: 0.92, respawnAt: 0, shieldUntil: edgeS.now + 1000 });
+    Object.assign(edgeH.ai, {
+      targetId: null, chaseId: null, threatId: null, pickupId: null,
+      wanderX: BOUNDS.maxX + 50, wanderZ: 0, thinkAt: 999999, stuckTime: 0, lastX: edgeH.x, lastZ: edgeH.z,
+    });
+    const saiEdgeStart = { x: edgeH.x, z: edgeH.z };
+    let saiEdgePath = 0;
+    let saiEdgePrev = { x: edgeH.x, z: edgeH.z };
+    let saiEdgeMaxOut = 0;
+    for (let i = 0; i < 90; i++) {
+      sim.step(DT, {});
+      saiEdgePath += Math.hypot(edgeH.x - saiEdgePrev.x, edgeH.z - saiEdgePrev.z);
+      saiEdgePrev = { x: edgeH.x, z: edgeH.z };
+      saiEdgeMaxOut = Math.max(saiEdgeMaxOut,
+        BOUNDS.minX - edgeH.x, edgeH.x - BOUNDS.maxX,
+        BOUNDS.minZ - edgeH.z, edgeH.z - BOUNDS.maxZ);
+    }
+    const aiEdge = {
+      moved: round(saiEdgePath, 2), delta: round(Math.hypot(edgeH.x - saiEdgeStart.x, edgeH.z - saiEdgeStart.z), 2),
+      maxOut: round(saiEdgeMaxOut, 3), stuck: round(edgeH.ai.stuckTime, 2),
+      finite: [edgeH.x, edgeH.z, edgeH.vx, edgeH.vz].every(Number.isFinite),
+    };
+    out.singleAI = { aiScene, aiEdge };
+
     return out;
-  });
+  }, layoutConstants);
 
-  const { opening, calmWalk, localPanic, reactions, openingChase, flank, buildingAvoid, edgeFlee, natural25, magnet, magnetDeath, respawn, parked, edibility } = report;
+  const { opening, calmWalk, localPanic, reactions, openingChase, flank, buildingAvoid, edgeFlee, natural25, truckProbe, magnet, magnetDeath, respawn, parked, edibility, singleAI, pedCoverage } = report;
 
-  ok(opening.liveModes.walk >= 26 && opening.livePanic <= 3, 'opening street stays calm: only 0–3 of 29 peds react in the first 0.5s with live AI', opening.liveModes);
-  ok(calmWalk.pedCount === 29 && calmWalk.walkBad === 0, 'all 29 peds walk their routes for 2s with no holes nearby', { pedCount: calmWalk.pedCount, walkBad: calmWalk.walkBad });
+  const HISTORICAL_MIN_PEDS = 29;
+  const HISTORICAL_OPENING_PANIC = 3;
+  const totalPeds = pedCoverage.total;
+  const maxOpeningPanic = Math.max(
+    HISTORICAL_OPENING_PANIC,
+    Math.ceil((totalPeds * HISTORICAL_OPENING_PANIC) / HISTORICAL_MIN_PEDS),
+  );
+  ok(
+    pedCoverage.total >= HISTORICAL_MIN_PEDS
+      && pedCoverage.total === pedCoverage.planTotal
+      && pedCoverage.missingRoutes.length === 0
+      && pedCoverage.routeMismatches.length === 0
+      && totalPeds === calmWalk.pedCount
+      && totalPeds === natural25.count,
+    `all layout pedestrians (>=${HISTORICAL_MIN_PEDS} historical floor) map to valid routes and PED_ROUTE_PLAN counts, with every ped covered by the walk probes`,
+    { total: totalPeds, planTotal: pedCoverage.planTotal, routeCounts: pedCoverage.routeCounts, planCounts: pedCoverage.planCounts, missing: pedCoverage.missingRoutes, mismatches: pedCoverage.routeMismatches, calm: calmWalk.pedCount, natural: natural25.count },
+  );
+  ok(opening.liveModes.walk >= totalPeds - maxOpeningPanic && opening.livePanic <= maxOpeningPanic, `opening street stays calm: only 0–${maxOpeningPanic} of ${totalPeds} peds react in the first 0.5s with live AI`, opening.liveModes);
+  ok(calmWalk.pedCount === totalPeds && calmWalk.walkBad === 0, `all ${totalPeds} peds walk their routes for 2s with no holes nearby`, { pedCount: calmWalk.pedCount, totalPeds, walkBad: calmWalk.walkBad });
   ok(calmWalk.moved.every((m) => m.len >= m.speed * 2 * 0.86 && m.len <= m.speed * 2 * 1.12), 'natural walking covers expected distance on every route', calmWalk.moved.filter((m) => m.len < m.speed * 2 * 0.86 || m.len > m.speed * 2 * 1.12));
   ok(calmWalk.moved.every((m) => m.minClear > 0.02), 'calm walking never enters buildings, landmarks, trees or parked cars', calmWalk.moved.filter((m) => m.minClear <= 0.02));
 
@@ -822,10 +1164,25 @@ async function streetRulesFlow() {
   ok(edgeFlee.maxStep <= 0.065 && edgeFlee.returnedAfterThreatGoneSec <= 12 && edgeFlee.path >= 2.5, 'edge escape is continuous, makes progress, and recovers promptly', edgeFlee);
 
   ok(natural25.modesBad === 0 && natural25.clearanceBad === 0, '25s natural simulation: all peds stay in walk mode and never clip any obstacle', { modesBad: natural25.modesBad, clearanceBad: natural25.clearanceBad, minClearance: natural25.minClearance });
-  ok(natural25.slowestRatio >= 0.76 && natural25.maxStep <= 0.07, '25s natural simulation: every ped keeps progressing (no stuck corners) with bounded per-tick steps', { slowest: natural25.slowestRatio, maxStep: natural25.maxStep });
+  ok(natural25.count === totalPeds && natural25.slowestRatio >= 0.76 && natural25.maxStep <= 0.07, '25s natural simulation: every ped keeps progressing (no stuck corners) with bounded per-tick steps', { count: natural25.count, totalPeds, slowest: natural25.slowestRatio, maxStep: natural25.maxStep });
   const bw = natural25.boardwalk;
-  ok(bw.length === 3 && bw.every((b) => b.path >= 24 && b.minClear > 0.01 && b.maxStep <= 0.07), 'boardwalk pedestrians walk around the parked ice-cream truck without stalling or clipping', natural25);
-  ok(bw.some((b) => b.minTruckDist <= natural25.truckSolidR + 0.9), 'at least one boardwalk pedestrian actually passed close to the ice-cream truck', bw.map((b) => ({ id: b.id, minTruckDist: b.minTruckDist, limit: round2(natural25.truckSolidR + 0.9) })));
+  ok(
+    natural25.boardwalkExpected > 0
+      && bw.length === natural25.boardwalkExpected
+      && bw.every((b) => b.path >= 24 && b.minClear > 0.01 && b.maxStep <= 0.07),
+    'all boardwalk pedestrians (count from the real layout route) walk around the parked ice-cream truck without stalling or clipping',
+    { expected: natural25.boardwalkExpected, boardwalk: bw },
+  );
+  ok(
+    truckProbe
+      && truckProbe.minTruckDist <= natural25.truckSolidR + 0.9
+      && truckProbe.minClear > 0.01
+      && truckProbe.path >= 4.5
+      && truckProbe.maxStep <= 0.07
+      && truckProbe.mode === 'walk',
+    'a real boardwalk pedestrian walks past the ice-cream truck with clearance, steady steps and without clipping',
+    { probe: truckProbe, limit: round2(natural25.truckSolidR + 0.9) },
+  );
 
   ok(magnet.grabs >= 3 && magnet.pullMaxStep > 0.15 && magnet.pullMaxStep < 0.5, 'magnetic vortex grabs and drags a nearby pedestrian smoothly', { grabs: magnet.grabs, pullMaxStep: magnet.pullMaxStep });
   ok(magnet.releaseStep >= 0 && magnet.releaseStep <= 0.06 && (magnet.releaseMode === 'calm' || magnet.releaseMode === 'react'), 'released ped stays at its dragged position (no snap back to route)', { step: magnet.releaseStep, mode: magnet.releaseMode });
@@ -836,7 +1193,30 @@ async function streetRulesFlow() {
   ok(rr && rr.active && rr.mode === 'walk' && !rr.grabbed && rr.alert === null && rr.reactUntil === 0, 'respawned ped is reset to plain walk mode with no stale react/flee/alert/grab state', rr);
   ok(rr && Math.abs(rr.dist - respawn.startDist) < 0.35 && Math.abs(Math.hypot(rr.vx, rr.vz) - respawn.walkSpeed) < 0.08, 'respawned ped restarts at its route start with normal stroll speed', { dist: rr?.dist, startDist: respawn.startDist, speed: rr ? Math.hypot(rr.vx, rr.vz) : null, walkSpeed: respawn.walkSpeed });
   ok(respawn.postRespawnOk, 'respawned pedestrian immediately resumes a normal stroll along the route', respawn);
-  ok(opening.liveModes && edibility.tooSmallBlocked, 'a too-small hole cannot swallow a parked car', edibility);
+  const throughEntries = Object.values(edibility.through || {});
+  const throughKinds = new Set(throughEntries.map((t) => t.kind));
+  ok(
+    throughEntries.length === 5
+      && ['parked', 'truck', 'tree', 'building', 'ferris'].every((k) => edibility.through?.[k]?.id)
+      && throughKinds.has('car') && throughKinds.has('tree') && throughKinds.has('landmark')
+      && throughEntries.every((t) => t.ok),
+    'a too-small hole freely moves through unedible buildings, ferris wheel, trees and vehicles (no push-out/accidental eat/deletion/score/tooBig spam), then swallows each after growing',
+    edibility.through,
+  );
+  ok(
+    edibility.smallMoving && edibility.smallMoving.carActive && edibility.smallMoving.carMoved > 2
+      && edibility.smallMoving.holeUnmoved && edibility.smallMoving.score === 0
+      && Math.abs(edibility.smallMoving.r - 0.92) < 1e-6
+      && edibility.smallMoving.eatCount === 0 && edibility.smallMoving.tooBigCount === 0,
+    'a moving traffic car passes through a too-small hole without eating, pushing or scoring',
+    edibility.smallMoving,
+  );
+  ok(
+    singleAI && singleAI.aiScene.moved > 2 && singleAI.aiScene.finite
+      && singleAI.aiEdge.moved > 2 && singleAI.aiEdge.maxOut <= 0.001 && singleAI.aiEdge.finite,
+    'single-player AI is not stuck inside/behind buildings and slides off the play boundary',
+    singleAI,
+  );
   ok(edibility.parked && edibility.parked.active === false && edibility.parked.event && edibility.parked.event.kind === 'car' && edibility.parked.event.base === 60, 'a large enough hole swallows a parked car (parked_01, 60 base points)', edibility.parked);
   ok(edibility.moving.eaten && edibility.moving.event && edibility.moving.event.kind === 'car' && edibility.moving.respawnSeen && edibility.moving.activeAtEnd, 'a large enough hole swallows a moving traffic car and the car later respawns on its route', edibility.moving);
   ok(edibility.truck.inactive && edibility.truck.event && edibility.truck.event.kind === 'car', 'the boardwalk ice-cream truck is still edible at large size', edibility.truck);

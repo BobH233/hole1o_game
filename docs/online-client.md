@@ -223,7 +223,7 @@ if (frame) {
   - **同帧轻点不保证移动**：按下立即发出非零 `seq n`、松开立即发出零 `seq n+1`；服务端 20 Hz 帧只采用该帧内最高序号输入，两包同帧到达时零向量胜出，角色不会移动、也不得分。客户端只做本地移动预演，随后按权威 `acks` 校正并收敛到权威位置（预测误差不会写回权威状态，更不会在本地判定吞噬/得分）。
   - **失焦/菜单/后台/死亡/离开/终局**：`setInputEnabled(false)`、窗口失焦、`visibilitychange` 隐藏、本地洞死亡/观战、`leaveRoom`、终局都调用 `stop()`：若最后发出的是非零向量，**无条件立即**补发零向量（即使预算已空也不阻塞），并停止采样；恢复输入后按当前预算重新起步。
   - **序号与重连**：每连接/每局序号从 1 连续递增；重连/刷新恢复/换局 `resetSequence()` 同时重置序号基线与令牌桶（恢复满预算），旧连接上的输入与待发零向量不重放；`requestFull` 同连接恢复保留序号与预算状态。所有向量用 `moveX/moveZ`（世界方向，与 `shared MOVE_MODEL` 同坐标系），先经共享死区/归一化规则处理。
-- **移动预演**：`LocalPredictor` 使用与 `shared/protocol.ts::stepMovement` 完全一致的加速度/速度/边界模型（测试用 500 组随机状态逐项比对，差值 < 1e-9）。仅本地洞位置/速度预演；收到权威帧后以 `acks[you.playerId]`（`full` 为 `you.lastProcessedSeq`）为准：丢弃 `seq <= ackSeq` 的未确认输入，从权威状态重放剩余输入；小误差（阈值 `1.6 + 0.35 × r`）进入渲染偏移按 90 ms 时间常数衰减，不跳屏；超过阈值、死亡/复活、换局、重连、`full` 替换、观战一律立刻对齐。`MatchView` 永不被预测写回。
+- **移动预演**：`LocalPredictor` 使用与 `shared/protocol.ts::stepMovement` 完全一致的加速度/速度/边界模型（测试用 500 组随机状态逐项比对，差值 < 1e-9；黑洞仅受边界钳制，可自由穿过不可吞场景物）。每次收到 `full`（新局、重连、刷新恢复、`requestFull`）都在 reconcile/重放之前用 `full.layout.bounds` 更新预测边界；畸形边界保持原值，自定义物理参数不受影响。仅本地洞位置/速度预演；收到权威帧后以 `acks[you.playerId]`（`full` 为 `you.lastProcessedSeq`）为准：丢弃 `seq <= ackSeq` 的未确认输入，从权威状态重放剩余输入；小误差（阈值 `1.6 + 0.35 × r`）进入渲染偏移按 90 ms 时间常数衰减，不跳屏；超过阈值、死亡/复活、换局、重连、`full` 替换、观战一律立刻对齐。`MatchView` 永不被预测写回。
 - **远端插值**：远端洞与发生变化的动态实体进入 `PoseTrack`（时间戳为本地到达单调时间，保留 24 个样本）。渲染时钟 = `now − interpDelayMs`（默认 100 ms），在相邻样本间线性插值位置/旋转/路线距离；超出最新样本只保持不外推并报告 `holdingMs`；消失/传送不跨帧扫过。**由不可见变为可见的实体**（联机金箱在第 1800 帧激活、行人/车辆重生）在权威激活帧立即以权威位置出现，不额外延迟 100 ms；之后的位置变化再进入短缓冲插值。**行人动画状态**（`pedMode/vx/vz/alertX/alertZ/threatHoleId/reactUntil(秒)/fleeDirX/fleeDirZ/avoidSide`）与位姿样本同刻入队、按同一渲染时刻取「起始样本」的状态，模式切换与显示位姿严格同步；状态直接取原始 `delta` 条目，不继承旧生命/合并残留。真实弱网整局实测中 3 个金箱实体恰在权威帧 1800 激活。
 - **服务器时钟与倒计时**：协议 `pong` 只回显 `t`，不带服务器时间，因此只估计 RTT；倒计时由 `roomState.countdownMs` 换算成本地 `Date.now() + countdownMs` 仅用于显示，到 0 后只显示「正在进入城市…」，真正开局以收到 `full` 为准。对局时钟完全由 `tick` 推算。
 - **重连**：`full.you` 下发 `reconnectToken`，客户端把 `{roomId, matchId, playerId, reconnectToken, roundNumber}` 存在 `sessionStorage['bh.online.reconnect.v1']`（每标签页独立；不可用时退回内存，刷新后失效但仍支持不刷新的自动重连）。
@@ -232,7 +232,7 @@ if (frame) {
   - 服务器返回终结性错误（`ROOM_NOT_FOUND`、`NOT_RECONNECTABLE`、`STALE_MATCH`、`INVALID_TOKEN`、`RECONNECT_*` 等）：清除凭据、关闭连接、回入口并显示服务器文案（如「房间已结束或不存在」）。超过 15 s：回入口并提示「重连超时，已退出对局」。
   - 大厅/倒计时阶段断线：席位立即释放、无重连凭据，直接回入口并提示重新加入/倒计时已取消。
   - 主动退出：先发 `leave` 再关闭，清空凭据，不再自动重连。
-- **心跳**：连接建立后每 2 s 发 `ping {t: 递增 id}`；6 s 未收到对应 `pong` 判定假死并触发重连；标签页隐藏期间暂停超时判定，恢复可见后重置基线并立即补一次 ping。旧心跳/旧连接 `pong` 因代次或 id 不匹配被忽略。大厅底部显示平滑 RTT。
+- **心跳**：连接建立后每 2 s 发 `ping {t: 递增 id}`；6 s 未收到对应 `pong` 判定假死并触发重连；标签页隐藏期间暂停超时判定，恢复可见后重置基线并立即补一次 ping。旧心跳/旧连接 `pong` 因代次或 id 不匹配被忽略。大厅底部显示平滑 RTT；好友对战 HUD 复用现有 RTT 并置于排名卡下方，断线/重连或缺少样本时清空旧数字（显示「重连中」/「延迟 -- ms」），不保留陈旧延迟。
 - **旧连接/旧局隔离**：每次 `transport.connect()` 生成新的代次号，旧 socket 的所有回调先解绑且回调内再次校验代次；会话层对 `roomId/matchId` 再校验，旧局 `delta/full/result` 不会修改新局；`applyDelta` 的事件去重保证同一建筑只消失一次、分数只加一次。
 - **`full` 快照校验（`classifyFull`）**：只有同时符合「当前连接、房间、本地席位、局 ID、当前阶段」的快照才会被应用：
   - `lobby`（含终局点「再来一局」刚回到大厅）与普通 `entry`：**一律拒绝** `full`，上一局的 `full` 不可能把房间导回旧局（保留 `lastFullMatchId` 作废标记，且不重置本地局号/凭据）。
@@ -240,13 +240,14 @@ if (frame) {
   - `playing` / `result`（已连接）：只接受**同一 `matchId`、同一 `roomId`、同一本地席位且 `tick` 严格更大**的 `full`（即 `BASE_MISMATCH` 后的 `requestFull` 恢复）。较旧或同 tick 的重复 `full` 被丢弃，视图不会倒退，也不会重复触发 `onRoundStart`。同连接恢复保留输入序号基线与未确认输入（不重置为 1、不丢未消费事件）。
   - 重连/刷新恢复（`reconnectActive`，含 `restore()`）：只接受凭据中 `roomId + matchId + playerId` 完全一致的 `full`，且同局 `tick` 不得小于断线前视图（刷新时无旧视图直接接受）；不匹配的快照被忽略，重连继续等待/退避，不会假装恢复成功。重连/换局/恢复会把输入序号重置为 1、清空待确认输入与未消费事件。
   - 结构不完整（缺字段/类型错误）的 `full` 一律忽略，不替换权威视图。
+- **HUD 小地图与附近方向提示（不增加网络）**：右下角 `#mini-map` 是单个 2D Canvas 小地图（`src/game/minimap.ts`），按当前 `bounds` 与相机朝向投影显示「当前自身半径可吞资源热区」和存活洞标记（自己/真人/AI/接管分色）；未落地或仅预告的金箱/空投不计入热区，联机金箱仅在权威落地后计入，地标挑战模式 AI 不把地标计热。好友对战额外由 `src/game/nearby.ts` 在屏幕边缘为附近且完全离屏的存活真人对手显示方向箭头（不含自己、AI 补位与 AI 接管），带距离与屏幕进出滞回并避让 HUD/摇杆/小地图/其他箭头。两者只读取已有 `SimState`/`frame.seats`/权威视图与本地渲染投影，不新增消息、请求或服务端字段；单机只显示小地图，暂停/观战/重连/结算时隐藏。
 - **Enter / IME 交互（`LobbyUI`）**：输入法组合期间（`compositionstart..compositionend`、`isComposing` 或 `keyCode === 229`，含 Safari 在 `compositionend` 之后才派发确认回车的情况）按 Enter 不会建房/加入；焦点离开输入框会复位组合状态。昵称栏 Enter 的意图：只要房间码非空（手填、邀请码被改了一半、或切回邀请流程后清空），都走加入/提示「请输入六位房间码」并聚焦房间码输入框，绝不误建新房；只有点「改为创建自己的房间」显式切到建房（且未再输入房间码）或普通入口房间码为空时才建房。房间码栏 Enter 始终尝试加入/提示补全。
 
 ---
 
 ## 6. 测试与结果
 
-所有测试当前均通过（详细命令见下；结果为本次实际运行输出）：
+以下为旧版地图/规则下的测试记录（保持原样；本批变更未重跑，不代表新版本实测通过）：
 
 | 命令 | 覆盖 | 结果 |
 | --- | --- | --- |
@@ -290,7 +291,7 @@ if (frame) {
 
 ## 9. 测试记录
 
-运行环境：macOS，Node v22.20.0，TypeScript 7.0.2，`playwright-core` + 本机 Chrome（headless 或 CDP IME），真实后端 `server/src/index.ts`（`npm start` 同款入口，`tsx`）。最终结果基于当前 MapLayout 新版服务端（`bh-mapgen-*`）、含行人状态的 `shared/protocol.ts` 与当前 `src/game/sim/types.ts`。
+运行环境：macOS，Node v22.20.0，TypeScript 7.0.2，`playwright-core` + 本机 Chrome（headless 或 CDP IME），真实后端 `server/src/index.ts`（`npm start` 同款入口，`tsx`）。最终结果基于当时的新版 MapLayout 服务端（`bh-mapgen-2`）、含行人状态的 `shared/protocol.ts` 与当时 `src/game/sim/types.ts`；属于旧版记录，保持原样。
 
 | 日期 | 命令 | 实际结果 |
 | --- | --- | --- |

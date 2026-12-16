@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { GeoBag, VERTEX_MAT } from './geom';
-import { waterFoamTexture, tileTexture, signTexture } from './textures';
-import { BLOCKS, ROADS_X, ROADS_Z, VIEW_WORLD, type BlockDef } from '../sim/layout';
+import { tileTexture, signTexture } from './textures';
+import { BLOCKS, BOUNDARY_WALL, OUTER_PARK_GROUND, OUTER_PARK_PATHS, PARK_POND, PLAY_BOUNDS, ROADS_X, ROADS_Z, VIEW_WORLD, type BlockDef } from '../sim/layout';
+import { MAP_ZONE_RECTS, zoneHash, zonePointInRect, type ZoneRect } from '../sim/zones';
 import type { MapLayout } from '../sim/types';
 
 const WATER_VERT = /* glsl */ `
@@ -131,28 +132,6 @@ function buildBlockDetails(block: BlockDef, parent: THREE.Group, bag: GeoBag, de
     for (let i = 0; i < 4; i++) {
       bag.cyl(0.34, 0.38, 0.035, '#fff0d4', hx + 2.2 + i * 1.15, 0.2, -33.0 - i * 0.42, { seg: 12 });
     }
-    // Pond in the south-west quadrant
-    const px = -26.0;
-    const pz = -36.3;
-    bag.cyl(2.05, 2.15, 0.04, '#f7d9a3', px, 0.2, pz, { seg: 26 });
-    bag.cyl(1.68, 1.68, 0.045, '#55d5e2', px, 0.222, pz, { seg: 26 });
-    bag.torus(1.64, 0.06, '#9ff3f3', px, 0.245, pz, { rx: Math.PI / 2, tubular: 36, radial: 6 });
-    // lily pads + duck
-    bag.cyl(0.28, 0.28, 0.025, '#5fcf7a', px - 0.65, 0.252, pz + 0.35, { seg: 10 });
-    bag.cyl(0.22, 0.22, 0.025, '#7de08e', px + 0.5, 0.252, pz - 0.55, { seg: 10 });
-    bag.sphere(0.07, '#ff9cc2', px - 0.65, 0.29, pz + 0.35, { detail: 0 });
-    bag.sphere(0.2, '#fff8ea', px + 0.35, 0.31, pz + 0.55, { detail: 1, sx: 1.15 });
-    bag.sphere(0.12, '#fff8ea', px + 0.52, 0.48, pz + 0.55, { detail: 1 });
-    bag.cone(0.07, 0.16, '#ffb12e', px + 0.68, 0.47, pz + 0.55, { rz: -Math.PI / 2, seg: 6 });
-    // little reeds at the pond rim
-    for (const [a, n] of [[2.1, 3], [3.6, 2], [5.0, 3]] as Array<[number, number]>) {
-      for (let k = 0; k < n; k++) {
-        const rx = px + Math.cos(a + k * 0.14) * (1.85 + k * 0.04);
-        const rz = pz + Math.sin(a + k * 0.14) * (1.85 + k * 0.04);
-        bag.cyl(0.035, 0.05, 0.75 + k * 0.08, '#4fbf77', rx, 0.58, rz, { seg: 6, rz: 0.12 });
-        bag.cyl(0.07, 0.07, 0.22, '#9b6b42', rx, 1.0 + k * 0.06, rz, { seg: 6 });
-      }
-    }
     // tiny flower patches
     const flowerCols = ['#ff8fb1', '#ffe066', '#fff7ec', '#b79cff'];
     for (let i = 0; i < 14; i++) {
@@ -161,6 +140,7 @@ function buildBlockDetails(block: BlockDef, parent: THREE.Group, bag: GeoBag, de
       const fx = cx + Math.cos(a) * r * 1.45;
       const fz = cz + Math.sin(a) * r * 0.9;
       if (Math.abs(fx - hx) < 6.0 && Math.abs(fz - hz) < 6.0) continue;
+      if (Math.hypot(fx - PARK_POND.x, fz - PARK_POND.z) < PARK_POND.r + 0.35) continue;
       deco.sphere(0.11, flowerCols[i % flowerCols.length], fx, 0.3, fz, { detail: 0 });
       deco.sphere(0.08, '#4fbf77', fx + 0.14, 0.25, fz + 0.08, { detail: 0 });
     }
@@ -314,83 +294,333 @@ function buildMarkings(white: GeoBag, yellow: GeoBag, dark: GeoBag): void {
   }
 }
 
-function addDecorTree(bag: GeoBag, x: number, z: number, s: number, kind: number): void {
-  const seeds = [
-    ['#55c96b', '#8ce17a'],
-    ['#2fb98f', '#63d9b4'],
-    ['#ff9cc2', '#ffd0e2'],
-    ['#7bcf68', '#b7ed8e'],
-    ['#38c4a0', '#7ee3c5'],
-  ];
-  const c = seeds[kind % seeds.length];
-  bag.cyl(0.16 * s, 0.26 * s, 1.6 * s, '#96613d', x, 0.8 * s, z, { seg: 8 });
-  bag.cyl(0.34 * s, 0.42 * s, 0.16, '#b97e52', x, 0.08, z, { seg: 8 });
-  if (kind % 3 === 1) {
-    bag.cone(1.15 * s, 1.55 * s, c[0], x, 1.85 * s, z, { seg: 7 });
-    bag.cone(0.88 * s, 1.3 * s, c[1], x, 2.55 * s, z, { seg: 7 });
-    bag.cone(0.58 * s, 1.05 * s, c[0], x, 3.15 * s, z, { seg: 7 });
-  } else {
-    bag.sphere(1.12 * s, c[0], x, 2.15 * s, z, { detail: 1, sy: 0.92 });
-    bag.sphere(0.8 * s, c[1], x + 0.55 * s, 1.8 * s, z + 0.25 * s, { detail: 1 });
-    bag.sphere(0.7 * s, c[1], x - 0.5 * s, 1.9 * s, z - 0.2 * s, { detail: 1 });
-    bag.sphere(0.62 * s, c[0], x + 0.05 * s, 2.95 * s, z - 0.1 * s, { detail: 1 });
-  }
-}
-
-function addDecorBush(bag: GeoBag, x: number, z: number, s: number, color: string): void {
-  bag.sphere(0.55 * s, color, x, 0.42 * s, z, { detail: 1, sy: 0.8 });
-  bag.sphere(0.4 * s, '#8ce17a', x + 0.45 * s, 0.34 * s, z + 0.15 * s, { detail: 1, sy: 0.8 });
-  bag.sphere(0.36 * s, color, x - 0.42 * s, 0.3 * s, z - 0.1 * s, { detail: 1, sy: 0.8 });
-}
-
 function buildBackdrop(parent: THREE.Group): void {
-  // huge pastel base plane (keeps viewport full at every camera angle)
+  // Outside the city walls the world is open water/moat on every side, never walkable park.
   const base = new THREE.Mesh(
     new THREE.PlaneGeometry(520, 440),
-    new THREE.MeshStandardMaterial({ color: '#dcefdc', roughness: 1 }),
+    new THREE.MeshStandardMaterial({ color: '#58c2d2', roughness: 0.5, metalness: 0.03 }),
   );
   base.rotation.x = -Math.PI / 2;
-  base.position.set(40, -0.35, 0);
+  base.position.set(40, -0.06, 0);
   base.receiveShadow = true;
   parent.add(base);
 
-  // outer green belt around the street grid (kept a hair below road level)
-  const belt = new GeoBag();
-  belt.box(15.5, 0.07, 104, '#8ed87a', -66.25, -0.02, 0);
-  belt.box(118, 0.07, 12.5, '#8ed87a', -0.2, -0.02, -56.2);
-  belt.box(118, 0.07, 12.5, '#8ed87a', -0.2, -0.02, 56.2);
-  // cream walking loop around outer grid
-  belt.box(2.1, 0.076, 104, '#f8e9d0', -59.9, -0.021, 0);
-  belt.box(118, 0.076, 2.1, '#f8e9d0', -0.2, -0.021, -49.2);
-  belt.box(118, 0.076, 2.1, '#f8e9d0', -0.2, -0.021, 49.2);
-  const beltMesh = belt.build(VERTEX_MAT);
-  beltMesh.receiveShadow = true;
-  parent.add(beltMesh);
+  // Enterable land covers exactly the walled field (trimmed so outside = water backdrop).
+  const ground = new GeoBag();
+  const lawnTop = 0.015;
+  const lawnThickness = 0.4;
+  for (const r of [OUTER_PARK_GROUND.west, OUTER_PARK_GROUND.north, OUTER_PARK_GROUND.south]) {
+    ground.box(r.x1 - r.x0, lawnThickness, r.z1 - r.z0, '#8ed87a', (r.x0 + r.x1) / 2, lawnTop - lawnThickness / 2, (r.z0 + r.z1) / 2);
+  }
+  // cream walking loop around the old city grid (disjoint strips: no coplanar double drawing)
+  const pathTop = 0.017;
+  for (const r of [OUTER_PARK_PATHS.west, OUTER_PARK_PATHS.north, OUTER_PARK_PATHS.south]) {
+    ground.box(r.x1 - r.x0, 0.05, r.z1 - r.z0, '#f8e9d0', (r.x0 + r.x1) / 2, pathTop - 0.025, (r.z0 + r.z1) / 2);
+  }
+  const groundMesh = ground.build(VERTEX_MAT);
+  groundMesh.receiveShadow = true;
+  parent.add(groundMesh);
 
-  // outer tree frames (non-eatable scenery)
-  const decor = new GeoBag();
-  const westZ = [-53, -45, -37, -19, -11, 10, 18, 35, 43, 51];
-  westZ.forEach((z, i) => addDecorTree(decor, -64.2 - (i % 2) * 2.2, z, 1.2 + (i % 3) * 0.16, i));
-  const tbX = [-54, -45, -28, -16, 15, 27, 44, 54];
-  tbX.forEach((x, i) => {
-    addDecorTree(decor, x, -53.6 - (i % 2) * 3.4, 1.15 + (i % 3) * 0.2, i + 1);
-    addDecorTree(decor, x, 53.6 + (i % 2) * 3.4, 1.15 + ((i + 2) % 3) * 0.2, i + 3);
-  });
-  // outer bushes + flowers
-  for (let i = 0; i < 26; i++) {
-    const x = -73 + i * 5.1;
-    addDecorBush(decor, x, -61.6 + (i % 2) * 0.9, 0.85 + (i % 3) * 0.12, i % 2 ? '#4fc76a' : '#36bf93');
-    addDecorBush(decor, x, 61.6 - (i % 2) * 0.9, 0.85 + ((i + 1) % 3) * 0.12, i % 2 ? '#36bf93' : '#4fc76a');
+  buildOuterParkBoundary(parent);
+}
+
+/**
+ * Continuous toy-city low wall exactly on PLAY_BOUNDS (inner face flush with the invisible
+ * movement limit), plus the old road-end planter rows at the inner grid edge. One merged
+ * mesh keeps the whole boundary to a single draw call.
+ */
+function buildOuterParkBoundary(parent: THREE.Group): void {
+  const B = PLAY_BOUNDS;
+  const bag = new GeoBag();
+  const halfT = BOUNDARY_WALL.thickness / 2;
+  // Wall/corner columns sit outward by initial hole radius (0.92) + view margin (~0.2)
+  // so a small hole clamped on the invisible limit stays fully visible in front of the wall.
+  const wallGap = BOUNDARY_WALL.gap;
+  const westCx = B.minX - wallGap - halfT;
+  const eastCx = B.maxX + wallGap + halfT;
+  const northCz = B.minZ - wallGap - halfT;
+  const southCz = B.maxZ + wallGap + halfT;
+  const wallBase = -0.08;
+  const warm = ['#f3e4c9', '#e8d5b7', '#faecd5'];
+  const blue = ['#8fa8c1', '#7d99b4', '#a6bdd2'];
+  const caps = ['#fff0d8', '#e9d7ba', '#f6e6cc'];
+  const accents = ['#ffd166', '#59d6c9', '#ff8fb1', '#b79cff', '#ff9c6b'];
+  let accentIndex = 0;
+
+  // Light stone plinth fills the band from the real limit line to the wall foot (no grass,
+  // no walkable gap, continuous through corner/boardwalk/beach seams).
+  const addPlinth = (x0: number, x1: number, z0: number, z1: number, top: number, trimSide: 'x0' | 'x1' | 'z0' | 'z1', color = '#f5ead6'): void => {
+    const bottom = -0.085;
+    bag.box(x1 - x0, top - bottom, z1 - z0, color, (x0 + x1) / 2, (top + bottom) / 2, (z0 + z1) / 2);
+    // narrow outer blue-grey stone band along the wall foot
+    const trim = 0.18;
+    if (trimSide === 'z0') bag.box(x1 - x0, 0.007, trim, '#c8d6e2', (x0 + x1) / 2, top + 0.0035, z0 + trim / 2);
+    else if (trimSide === 'z1') bag.box(x1 - x0, 0.007, trim, '#c8d6e2', (x0 + x1) / 2, top + 0.0035, z1 - trim / 2);
+    else if (trimSide === 'x0') bag.box(trim, 0.007, z1 - z0, '#c8d6e2', x0 + trim / 2, top + 0.0035, (z0 + z1) / 2);
+    else bag.box(trim, 0.007, z1 - z0, '#c8d6e2', x1 - trim / 2, top + 0.0035, (z0 + z1) / 2);
+  };
+  const W = B.minX;
+  const E = B.maxX;
+  const N = B.minZ;
+  const S = B.maxZ;
+  // west / east bands (full height along the boundary)
+  addPlinth(W - wallGap, W, N, S, 0.032, 'x0');
+  addPlinth(E, E + wallGap, N, S, 0.062, 'x1', '#f3ead8');
+  // north / south bands split by ground heights: land -> boardwalk deck -> beach sand
+  for (const [z0, z1, side] of [[N - wallGap, N, 'z0'] as [number, number, 'z0'], [S, S + wallGap, 'z1'] as [number, number, 'z1']]) {
+    addPlinth(W, 58.4, z0, z1, 0.032, side);
+    addPlinth(58.4, 68.6, z0, z1, 0.137, side, '#f1e6d0');
+    addPlinth(68.6, E + wallGap, z0, z1, 0.063, side, '#f3ead8');
   }
-  for (let i = 0; i < 12; i++) {
-    const z = -54 + i * 9.6;
-    if (Math.abs(Math.abs(z) - 26) < 5 || Math.abs(z) < 5) continue;
-    addDecorBush(decor, -73.4, z, 1.0, i % 2 ? '#4fc76a' : '#3bc59a');
+
+  const addPost = (x: number, z: number, size: number, isCorner: boolean): void => {
+    const bodyTop = isCorner ? 0.78 : 0.74;
+    const capTop = bodyTop + 0.1;
+    const bodyColor = isCorner ? '#9db5cc' : (accentIndex % 2 === 0 ? '#8ea8c2' : '#eeddc0');
+    bag.box(size + 0.14, 0.12, size + 0.14, '#7f9ab6', x, wallBase + 0.06, z);
+    bag.box(size, bodyTop - wallBase, size, bodyColor, x, (bodyTop + wallBase) / 2, z);
+    bag.box(size + 0.14, 0.1, size + 0.14, '#fff1dc', x, bodyTop + 0.05, z);
+    bag.sphere(0.075, accents[accentIndex % accents.length], x, capTop + 0.055, z, { detail: 1, sy: 0.85 });
+    accentIndex += 1;
+  };
+
+  const addWallRun = (horizontal: boolean, fixed: number, from: number, to: number): void => {
+    const len = to - from;
+    const segs = Math.max(1, Math.round(len / 2.35));
+    const segLen = len / segs;
+    for (let i = 0; i < segs; i++) {
+      const mid = from + (i + 0.5) * segLen;
+      const lower = (i + (horizontal ? 0 : 1)) % 2 === 0 ? warm[i % warm.length] : blue[i % blue.length];
+      const upper = (i + (horizontal ? 1 : 0)) % 3 === 0 ? blue[(i + 1) % blue.length] : warm[(i + 1) % warm.length];
+      const cap = caps[(i + (horizontal ? 0 : 2)) % caps.length];
+      if (horizontal) {
+        bag.box(segLen, 0.37, 0.46, lower, mid, wallBase + 0.185, fixed);
+        bag.box(segLen, 0.29, 0.42, upper, mid, wallBase + 0.37 + 0.145, fixed);
+        bag.box(segLen, 0.12, 0.56, cap, mid, wallBase + 0.66 + 0.06, fixed);
+      } else {
+        bag.box(0.46, 0.37, segLen, lower, fixed, wallBase + 0.185, mid);
+        bag.box(0.42, 0.29, segLen, upper, fixed, wallBase + 0.37 + 0.145, mid);
+        bag.box(0.56, 0.12, segLen, cap, fixed, wallBase + 0.66 + 0.06, mid);
+      }
+      if (i % 4 === 1) {
+        // small pastel stone ornament on the outer face
+        const col = accents[(i + accentIndex) % accents.length];
+        if (horizontal) bag.sphere(0.075, col, mid, wallBase + 0.42, fixed + (fixed < 0 ? -0.2 : 0.2), { detail: 0 });
+        else bag.sphere(0.075, col, fixed + (fixed < 0 ? -0.2 : 0.2), wallBase + 0.42, mid, { detail: 0 });
+      }
+    }
+    const posts = Math.max(2, Math.round(len / 8.6));
+    for (let k = 1; k < posts; k++) {
+      const pos = from + (len * k) / posts;
+      if (horizontal) addPost(pos, fixed, 0.46, false);
+      else addPost(fixed, pos, 0.46, false);
+    }
+  };
+
+  // Four continuous sides: north/south span wall-to-wall, west/east span north-to-south.
+  addWallRun(true, northCz, westCx, eastCx);
+  addWallRun(true, southCz, westCx, eastCx);
+  addWallRun(false, westCx, northCz, southCz);
+  addWallRun(false, eastCx, northCz, southCz);
+  addPost(westCx, northCz, 0.68, true);
+  addPost(eastCx, northCz, 0.68, true);
+  addPost(westCx, southCz, 0.68, true);
+  addPost(eastCx, southCz, 0.68, true);
+
+  // Old grid road-end flower boxes at x=-68.5 / z=+/-58.5 remain as inner park gates.
+  const flowerCols = ['#ff8fb1', '#ffe066', '#fff7ec', '#b79cff'];
+  const addPlanter = (cx: number, cz: number, alongX: boolean, len: number): void => {
+    const thick = 0.84;
+    const sx = alongX ? len : thick;
+    const sz = alongX ? thick : len;
+    const baseTop = 0.015 + 0.42;
+    bag.rbox(sx, 0.42, sz, 0.12, '#f3d9b8', cx, 0.015 + 0.21, cz);
+    bag.box(sx * 0.84, 0.05, sz * 0.84, '#b97e52', cx, baseTop + 0.01, cz);
+    const n = Math.max(2, Math.round(len / 0.58));
+    for (let i = 0; i < n; i++) {
+      const t = (i + 0.5) / n - 0.5;
+      const px = cx + (alongX ? t * len : 0);
+      const pz = cz + (alongX ? 0 : t * len);
+      bag.sphere(0.25 + (i % 2) * 0.03, i % 2 === 0 ? '#4fc76a' : '#36bf93', px, baseTop + 0.14, pz, { detail: 1, sy: 0.82 });
+      bag.sphere(0.075, flowerCols[i % flowerCols.length], px + 0.14, baseTop + 0.3, pz - 0.08, { detail: 0, sy: 0.75 });
+      bag.sphere(0.07, flowerCols[(i + 2) % flowerCols.length], px - 0.13, baseTop + 0.28, pz + 0.1, { detail: 0, sy: 0.75 });
+    }
+  };
+  const addRoadEndRow = (cx: number, cz: number, width: number, alongX: boolean): void => {
+    const n = width >= 7 ? 4 : 3;
+    const spacing = width / n;
+    const len = Math.min(1.85, spacing - 0.22);
+    for (let i = 0; i < n; i++) {
+      const offset = (i - (n - 1) / 2) * spacing;
+      addPlanter(cx + (alongX ? offset : 0), cz + (alongX ? 0 : offset), alongX, len);
+    }
+  };
+  for (const [z, width] of [[-26, 6], [0, 8], [26, 6]] as Array<[number, number]>) {
+    addRoadEndRow(-68.5, z, width, false);
   }
-  const decorMesh = decor.build(VERTEX_MAT);
-  decorMesh.castShadow = true;
-  decorMesh.receiveShadow = true;
-  parent.add(decorMesh);
+  for (const z of [-58.5, 58.5]) {
+    for (const [x, width] of [[-36, 6.5], [0, 8], [36, 6.5]] as Array<[number, number]>) {
+      addRoadEndRow(x, z, width, true);
+    }
+  }
+
+  const boundaryMesh = bag.build(VERTEX_MAT);
+  boundaryMesh.name = 'city-boundary-wall';
+  boundaryMesh.receiveShadow = true;
+  boundaryMesh.castShadow = true;
+  parent.add(boundaryMesh);
+}
+
+/** Seeded colour-block paving, field lines, paths, stall mats and water plazas for the new zones. */
+function buildZoneGround(layout: MapLayout, parent: THREE.Group): void {
+  const bag = new GeoBag();
+  const addTile = (x0: number, x1: number, z0: number, z1: number, color: string, top: number, h?: number): void => {
+    if (x1 - x0 <= 1e-4 || z1 - z0 <= 1e-4) return;
+    const height = h ?? Math.max(0.008, top - 0.006);
+    bag.box(x1 - x0, height, z1 - z0, color, (x0 + x1) / 2, top - height / 2, (z0 + z1) / 2);
+  };
+  const fillTiles = (r: ZoneRect, pal: string[], cols: number, rows: number, top: number, salt: number, shift = 0): void => {
+    const w = (r.x1 - r.x0) / cols;
+    const d = (r.z1 - r.z0) / rows;
+    const s = (zoneHash(layout.mapSeed, salt) % pal.length + shift) % pal.length;
+    for (let j = 0; j < rows; j++) {
+      for (let i = 0; i < cols; i++) {
+        const idx = (i * 3 + j * 5 + (i * j) % 4 + s) % pal.length;
+        addTile(r.x0 + i * w, r.x0 + (i + 1) * w, r.z0 + j * d, r.z0 + (j + 1) * d, pal[idx], top);
+      }
+    }
+  };
+  const addBorder = (r: ZoneRect, color: string, top: number, t = 0.16): void => {
+    addTile(r.x0, r.x1, r.z0, r.z0 + t, color, top);
+    addTile(r.x0, r.x1, r.z1 - t, r.z1, color, top);
+    addTile(r.x0, r.x0 + t, r.z0 + t, r.z1 - t, color, top);
+    addTile(r.x1 - t, r.x1, r.z0 + t, r.z1 - t, color, top);
+  };
+
+  // ---- North market: warm terracotta/cream tile carpet + aisle + stall mats.
+  const north = MAP_ZONE_RECTS.northMarket;
+  const warmPal = ['#f2c9a0', '#f7dfc0', '#e8aa80', '#ffd9ad', '#edcbb0', '#f9e9d2'];
+  fillTiles(north, warmPal, 45, 2, 0.02, 0x4e4f5254);
+  addTile(north.x0 + 0.16, north.x1 - 0.16, north.z0 + 4.1, north.z1 - 0.62, '#f8ebd4', 0.021, 0.006);
+  addBorder(north, '#fff1dc', 0.0225);
+
+  // ---- South picnic/water garden: sage/lilac/sand patchwork + inner path + water plazas.
+  const south = MAP_ZONE_RECTS.southGarden;
+  const gardenPal = ['#cfe6b8', '#e7f0ca', '#f4e0c7', '#d9d1ee', '#bfe6df', '#f7e1e6', '#e4edc3'];
+  fillTiles(south, gardenPal, 45, 2, 0.02, 0x4741524e);
+  addTile(south.x0 + 0.16, south.x1 - 0.16, south.z0 + 0.6, south.z0 + 1.35, '#f7e8ce', 0.021, 0.006);
+  addBorder(south, '#fff1dc', 0.0225);
+  for (const def of layout.entities) {
+    if (def.kind !== 'prop' || (def.variant !== 'pond' && def.variant !== 'fountain')) continue;
+    if (!zonePointInRect(south, def.x, def.z)) continue;
+    const rad = def.variant === 'pond' ? 2.15 : 1.55;
+    bag.cyl(rad + 0.62, rad + 0.72, 0.016, '#f7ead0', def.x, 0.023, def.z, { seg: 40 });
+    bag.torus(rad + 0.42, 0.065, def.variant === 'pond' ? '#59d6c9' : '#ffd166', def.x, 0.033, def.z, { rx: Math.PI / 2, tubular: 42, radial: 6 });
+  }
+
+  // ---- West sports/playground strip: four distinct activity courts/play pads.
+  const west = MAP_ZONE_RECTS.westSports;
+  const segs: Array<{ z0: number; z1: number; pal: string[]; salt: number; kind: 'courtA' | 'play' | 'courtB' | 'skate' }> = [
+    { z0: -57.8, z1: -29.0, pal: ['#3f8fb5', '#4aa3c4', '#2f7fa6', '#58b4cf', '#3b9abf'], salt: 0x53504f41, kind: 'courtA' },
+    { z0: -29.0, z1: -8.0, pal: ['#ffd166', '#ff9fb8', '#7fd6e8', '#b79cff', '#8fe0b5', '#ffb27a'], salt: 0x504c4159, kind: 'play' },
+    { z0: -8.0, z1: 25.0, pal: ['#e8936d', '#f0a77f', '#d9795a', '#f4c19a', '#62a9c4', '#e3a17a'], salt: 0x434f5254, kind: 'courtB' },
+    { z0: 25.0, z1: 57.8, pal: ['#a8d98b', '#c4e7a6', '#f5e6c8', '#93cfaf', '#ffe0a8', '#bfe6df'], salt: 0x534b4154, kind: 'skate' },
+  ];
+  for (const seg of segs) {
+    const r: ZoneRect = { x0: west.x0, x1: west.x1, z0: seg.z0, z1: seg.z1 };
+    const cols = seg.kind === 'play' ? 4 : 3;
+    const rows = Math.max(2, Math.round((seg.z1 - seg.z0) / 2.6));
+    fillTiles(r, seg.pal, cols, rows, 0.02, seg.salt);
+    const lineCol = '#fff6e6';
+    const lineTop = 0.0235;
+    if (seg.kind === 'courtA' || seg.kind === 'courtB') {
+      const mid = (seg.z0 + seg.z1) / 2;
+      const cx = (west.x0 + west.x1) / 2;
+      const lw = 0.1;
+      // outer court lines
+      addTile(west.x0 + 0.55, west.x1 - 0.55, seg.z0 + 0.55, seg.z0 + 0.55 + lw, lineCol, lineTop, 0.004);
+      addTile(west.x0 + 0.55, west.x1 - 0.55, seg.z1 - 0.55 - lw, seg.z1 - 0.55, lineCol, lineTop, 0.004);
+      addTile(west.x0 + 0.55, west.x0 + 0.55 + lw, seg.z0 + 0.55, seg.z1 - 0.55, lineCol, lineTop, 0.004);
+      addTile(west.x1 - 0.55 - lw, west.x1 - 0.55, seg.z0 + 0.55, seg.z1 - 0.55, lineCol, lineTop, 0.004);
+      // mid line + circle
+      addTile(west.x0 + 0.65, west.x1 - 0.65, mid - lw / 2, mid + lw / 2, lineCol, lineTop, 0.004);
+      bag.torus(1.55, 0.06, lineCol, cx, lineTop + 0.001, mid, { rx: Math.PI / 2, tubular: 40, radial: 6 });
+      // key boxes near both ends
+      for (const z of [seg.z0 + 1.3, seg.z1 - 1.3]) {
+        addTile(cx - 1.0, cx + 1.0, z - 0.95, z - 0.87, lineCol, lineTop, 0.004);
+        addTile(cx - 1.0, cx - 0.92, z - 0.95, z + 0.95, lineCol, lineTop, 0.004);
+        addTile(cx + 0.92, cx + 1.0, z - 0.95, z + 0.95, lineCol, lineTop, 0.004);
+        addTile(cx - 1.0, cx + 1.0, z + 0.87, z + 0.95, lineCol, lineTop, 0.004);
+      }
+    } else if (seg.kind === 'play') {
+      // Hopscotch / play grid accents
+      const mid = (seg.z0 + seg.z1) / 2;
+      const cx = (west.x0 + west.x1) / 2;
+      for (let i = 0; i < 5; i++) {
+        const z = mid - 4.8 + i * 2.4;
+        const off = i % 2 === 0 ? 0 : 0.9;
+        addTile(cx - 0.45 + off, cx + 0.45 + off, z - 0.42, z + 0.42, i % 2 === 0 ? '#fff6e6' : '#fff0f5', lineTop, 0.005);
+        addTile(cx - 0.33 + off, cx + 0.33 + off, z - 0.3, z + 0.3, seg.pal[(i + 1) % seg.pal.length], lineTop + 0.002, 0.005);
+      }
+      for (let i = 0; i < 4; i++) {
+        bag.cyl(0.48, 0.48, 0.006, seg.pal[(i + 2) % seg.pal.length], west.x0 + 1.25 + (i % 2) * 5.3, lineTop + 0.001, mid - 3.2 + i * 2.2, { seg: 22 });
+      }
+    } else {
+      // Skate/play loop line + cones/rings
+      const cx = (west.x0 + west.x1) / 2;
+      const mid = (seg.z0 + seg.z1) / 2;
+      addTile(cx - 1.75, cx + 1.75, seg.z0 + 1.2, seg.z0 + 1.3, lineCol, lineTop, 0.004);
+      addTile(cx - 1.75, cx + 1.75, seg.z1 - 1.3, seg.z1 - 1.2, lineCol, lineTop, 0.004);
+      addTile(cx - 1.75, cx - 1.65, seg.z0 + 1.2, seg.z1 - 1.2, lineCol, lineTop, 0.004);
+      addTile(cx + 1.65, cx + 1.75, seg.z0 + 1.2, seg.z1 - 1.2, lineCol, lineTop, 0.004);
+      for (const dz of [-8, 7]) {
+        bag.torus(1.15, 0.07, '#ffd166', cx, lineTop + 0.001, mid + dz, { rx: Math.PI / 2, tubular: 36, radial: 6 });
+      }
+    }
+  }
+  for (let i = 0; i < segs.length - 1; i++) {
+    addTile(west.x0, west.x1, segs[i].z1 - 0.14, segs[i].z1 + 0.14, '#fff1dc', 0.0225, 0.006);
+  }
+  addBorder(west, '#fff1dc', 0.0225);
+
+  // ---- Boardwalk / beach end plazas (cover both coast ends inside the walls).
+  const nbw = MAP_ZONE_RECTS.northBoardwalkEnd;
+  const sbw = MAP_ZONE_RECTS.southBoardwalkEnd;
+  const nbe = MAP_ZONE_RECTS.northBeachEnd;
+  const sbe = MAP_ZONE_RECTS.southBeachEnd;
+  const bwWarm = ['#f4cfa8', '#ffe3bf', '#e8ad84', '#ffd6a0', '#f7ddb9'];
+  const bwGarden = ['#d9ecc8', '#f6e1d0', '#d8d0f0', '#bfe6df', '#f7e1e6'];
+  const bwN: ZoneRect = { x0: nbw.x0 + 0.16, x1: nbw.x1 - 0.2, z0: nbw.z0 + 0.16, z1: nbw.z1 - 0.16 };
+  const bwS: ZoneRect = { x0: sbw.x0 + 0.16, x1: sbw.x1 - 0.2, z0: sbw.z0 + 0.16, z1: sbw.z1 - 0.16 };
+  fillTiles(bwN, bwWarm, 5, 2, 0.1345, 0x4e42574e, 0);
+  fillTiles(bwS, bwGarden, 5, 2, 0.1345, 0x53425753, 0);
+  addBorder(bwN, '#fff1d8', 0.136, 0.12);
+  addBorder(bwS, '#fff1d8', 0.136, 0.12);
+  const sandN: ZoneRect = { x0: nbe.x0 + 0.25, x1: nbe.x1 - 0.1, z0: nbe.z0 + 0.18, z1: nbe.z1 - 0.15 };
+  const sandS: ZoneRect = { x0: sbe.x0 + 0.25, x1: sbe.x1 - 0.1, z0: sbe.z0 + 0.15, z1: sbe.z1 - 0.18 };
+  const sandWarm = ['#ffd9a3', '#ffe8bd', '#f7c58f', '#fff1d6'];
+  const sandFloral = ['#ffd9c8', '#f7e5b8', '#cfe7df', '#e6d9f5', '#ffe8d2'];
+  fillTiles(sandN, sandWarm, 4, 2, 0.059, 0x53414e44, 0);
+  fillTiles(sandS, sandFloral, 4, 2, 0.059, 0x53464c4f, 0);
+  addBorder(sandN, '#fff3dc', 0.0605, 0.1);
+  addBorder(sandS, '#fff3dc', 0.0605, 0.1);
+
+  // Stall mats under every market_stall (north market land strip + boardwalk end).
+  for (const def of layout.entities) {
+    if (def.kind !== 'prop' || def.variant !== 'market_stall') continue;
+    const onLand = zonePointInRect(north, def.x, def.z);
+    const onDeck = zonePointInRect(nbw, def.x, def.z);
+    if (!onLand && !onDeck) continue;
+    const top = onDeck ? 0.139 : 0.023;
+    bag.box(3.05, 0.006, 2.15, '#fff3dc', def.x, top - 0.003, def.z, { ry: def.rotY });
+    bag.box(2.7, 0.007, 1.82, def.color2 ?? '#ffe066', def.x, top - 0.002, def.z, { ry: def.rotY });
+    bag.box(1.1, 0.008, 0.55, def.color, def.x, top, def.z, { ry: def.rotY });
+  }
+
+  const mesh = bag.build(VERTEX_MAT);
+  mesh.name = 'zone-ground-paving';
+  mesh.receiveShadow = true;
+  parent.add(mesh);
 }
 
 export interface BaseWorldHandle {
@@ -498,6 +728,7 @@ export function createBaseWorld(): BaseWorldHandle {
     blocksLayer.add(detailsMesh);
     const daisyMesh = daisyBag.build(VERTEX_MAT);
     blocksLayer.add(daisyMesh);
+    buildZoneGround(layout, blocksLayer);
   };
 
   // -------------------------------------------------------------------------
@@ -536,130 +767,54 @@ export function createBaseWorld(): BaseWorldHandle {
   // -------------------------------------------------------------------------
   // Boardwalk
   // -------------------------------------------------------------------------
+  const bw = VIEW_WORLD.boardwalk;
+  const bwDepth = bw.z1 - bw.z0;
+  const bwCz = (bw.z0 + bw.z1) / 2;
   const boardBase = new GeoBag();
-  boardBase.box(10.2, 0.17, 112, '#d99552', 63.5, 0.045, 0);
+  boardBase.box(bw.x1 - bw.x0, 0.17, bwDepth, '#d99552', (bw.x0 + bw.x1) / 2, 0.045, bwCz);
   // borders along the deck
-  boardBase.box(0.22, 0.06, 112, '#fff0d6', 58.5, 0.146, 0);
-  boardBase.box(0.22, 0.06, 112, '#fff0d6', 68.5, 0.146, 0);
+  boardBase.box(0.22, 0.06, bwDepth, '#fff0d6', bw.x0 + 0.1, 0.146, bwCz);
+  boardBase.box(0.22, 0.06, bwDepth, '#fff0d6', bw.x1 - 0.1, 0.146, bwCz);
   const boardBaseMesh = boardBase.build(VERTEX_MAT);
   boardBaseMesh.receiveShadow = true;
   group.add(boardBaseMesh);
-  const boardDeck = addTexturedPlane(group, tileTexture('boardwalk'), 58.4, 68.6, -56, 56, 0.132, 3.4, 6.4, 0.82);
+  const boardDeck = addTexturedPlane(group, tileTexture('boardwalk'), bw.x0, bw.x1, bw.z0, bw.z1, 0.132, 3.4, 6.4, 0.82);
 
   // -------------------------------------------------------------------------
-  // Beach (curved shoreline) + wet sand ribbon + shoreline foam
+  // Beach inside the east stone sea wall (water/moat outside on every side)
   // -------------------------------------------------------------------------
   const sandTop = 0.055;
+  const beach = VIEW_WORLD.beach;
   {
-    const pos: number[] = [];
-    const uv: number[] = [];
-    const idx: number[] = [];
-    const steps = 64;
-    const xStart = 68.6;
-    for (let i = 0; i <= steps; i++) {
-      const z = -59 + (i / steps) * 118;
-      const sx = shoreX(z);
-      pos.push(xStart, sandTop, z, sx, sandTop, z);
-      uv.push(0, i / steps, 1, i / steps);
-      if (i < steps) {
-        const a = i * 2;
-        idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
-      }
-    }
-    const geo = new THREE.BufferGeometry();
-    geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
-    geo.setIndex(idx);
-    geo.computeVertexNormals();
-    const sand = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: '#ffe2a0', roughness: 0.96 }));
+    const sandGeo = new THREE.PlaneGeometry(beach.x1 - beach.x0, beach.z1 - beach.z0);
+    sandGeo.rotateX(-Math.PI / 2);
+    const sand = new THREE.Mesh(
+      sandGeo,
+      new THREE.MeshStandardMaterial({ color: '#ffe2a0', roughness: 0.96 }),
+    );
+    sand.position.set((beach.x0 + beach.x1) / 2, sandTop, (beach.z0 + beach.z1) / 2);
     sand.receiveShadow = true;
     group.add(sand);
-
-    // wet sand strip
-    const wpos: number[] = [];
-    const widx: number[] = [];
-    for (let i = 0; i <= steps; i++) {
-      const z = -59 + (i / steps) * 118;
-      const sx = shoreX(z);
-      wpos.push(sx - 1.15, sandTop + 0.008, z, sx + 0.02, sandTop + 0.008, z);
-      if (i < steps) {
-        const a = i * 2;
-        widx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
-      }
-    }
-    const wgeo = new THREE.BufferGeometry();
-    wgeo.setAttribute('position', new THREE.Float32BufferAttribute(wpos, 3));
-    wgeo.setIndex(widx);
-    wgeo.computeVertexNormals();
-    const wet = new THREE.Mesh(wgeo, new THREE.MeshStandardMaterial({ color: '#f6d393', roughness: 1 }));
+    // narrow wet-sand strip along the sea wall
+    const wetGeo = new THREE.PlaneGeometry(0.85, beach.z1 - beach.z0 - 0.3);
+    wetGeo.rotateX(-Math.PI / 2);
+    const wet = new THREE.Mesh(
+      wetGeo,
+      new THREE.MeshStandardMaterial({ color: '#f0cd8c', roughness: 1 }),
+    );
+    wet.position.set(beach.x1 - 0.48, sandTop + 0.003, (beach.z0 + beach.z1) / 2);
     wet.receiveShadow = true;
     group.add(wet);
-
-    // under-sand skirt (beach side wall down into water)
-    const skirtPos: number[] = [];
-    const skirtIdx: number[] = [];
-    for (let i = 0; i <= steps; i++) {
-      const z = -59 + (i / steps) * 118;
-      const sx = shoreX(z);
-      skirtPos.push(sx, sandTop, z, sx + 0.2, -0.2, z);
-      if (i < steps) {
-        const a = i * 2;
-        skirtIdx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
-      }
-    }
-    const sgeo = new THREE.BufferGeometry();
-    sgeo.setAttribute('position', new THREE.Float32BufferAttribute(skirtPos, 3));
-    sgeo.setIndex(skirtIdx);
-    sgeo.computeVertexNormals();
-    const skirt = new THREE.Mesh(sgeo, new THREE.MeshStandardMaterial({ color: '#d9b677', roughness: 1, side: THREE.DoubleSide }));
-    group.add(skirt);
-  }
-
-  // animated foam ribbon along the shoreline
-  const foamTex = waterFoamTexture();
-  foamTex.wrapS = THREE.ClampToEdgeWrapping;
-  foamTex.wrapT = THREE.RepeatWrapping;
-  foamTex.needsUpdate = true;
-  let foamMesh: THREE.Mesh | null = null;
-  {
-    const fpos: number[] = [];
-    const fuv: number[] = [];
-    const fidx: number[] = [];
-    const steps = 80;
-    for (let i = 0; i <= steps; i++) {
-      const z = -59 + (i / steps) * 118;
-      const sx = shoreX(z);
-      fpos.push(sx - 0.85, 0.098, z, sx + 1.35, 0.098, z);
-      fuv.push(0, z * 0.16, 1, z * 0.16);
-      if (i < steps) {
-        const a = i * 2;
-        fidx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2);
-      }
-    }
-    const fgeo = new THREE.BufferGeometry();
-    fgeo.setAttribute('position', new THREE.Float32BufferAttribute(fpos, 3));
-    fgeo.setAttribute('uv', new THREE.Float32BufferAttribute(fuv, 2));
-    fgeo.setIndex(fidx);
-    fgeo.computeVertexNormals();
-    const fmat = new THREE.MeshBasicMaterial({
-      map: foamTex,
-      transparent: true,
-      opacity: 0.95,
-      depthWrite: false,
-      toneMapped: false,
-      side: THREE.DoubleSide,
-    });
-    foamMesh = new THREE.Mesh(fgeo, fmat);
-    foamMesh.renderOrder = 2;
-    group.add(foamMesh);
   }
 
   // -------------------------------------------------------------------------
-  // Ocean
+  // Ocean / moat just outside the east wall
   // -------------------------------------------------------------------------
   let oceanMat: THREE.ShaderMaterial;
   {
-    const geo = new THREE.PlaneGeometry(330, 300, 56, 72);
+    const OCEAN_X0 = 76.18;
+    const OCEAN_W = 332;
+    const geo = new THREE.PlaneGeometry(OCEAN_W, 320, 56, 72);
     geo.rotateX(-Math.PI / 2);
     oceanMat = new THREE.ShaderMaterial({
       uniforms: { uTime: { value: 0 } },
@@ -668,15 +823,15 @@ export function createBaseWorld(): BaseWorldHandle {
       side: THREE.DoubleSide,
     });
     const ocean = new THREE.Mesh(geo, oceanMat);
-    ocean.position.set(78 + 165, -0.04, 0);
+    ocean.position.set(OCEAN_X0 + OCEAN_W / 2, -0.04, 0);
     group.add(ocean);
-    // under-ocean plane to hide the backdrop at any viewing distance
+    // deep-water plane below the ocean/backdrop to hide any horizon gaps
     const under = new THREE.Mesh(
-      new THREE.PlaneGeometry(600, 600),
+      new THREE.PlaneGeometry(620, 620),
       new THREE.MeshBasicMaterial({ color: '#0f77b0' }),
     );
     under.rotation.x = -Math.PI / 2;
-    under.position.set(78 + 300, -0.4, 0);
+    under.position.set(OCEAN_X0 + 300, -0.25, 0);
     group.add(under);
   }
 
@@ -724,6 +879,7 @@ export function createBaseWorld(): BaseWorldHandle {
   for (let i = 0; i < 42; i++) {
     const z = -55 + ((i * 97) % 111);
     const x = 70.0 + ((i * 53) % 90) / 10;
+    if (x > beach.x1 - 0.35 || Math.abs(z) > beach.z1 - 1) continue;
     if (Math.hypot(x - 72, z - 35.2) < 6.6) continue;
     const tuft = i % 4 === 0;
     if (tuft) {
@@ -735,7 +891,7 @@ export function createBaseWorld(): BaseWorldHandle {
     }
   }
   // starfish
-  for (const [x, z] of [[77.2, -8], [73.2, 31.5], [76.6, 40.8]] as Array<[number, number]>) {
+  for (const [x, z] of [[74.8, -8], [73.2, 24.5], [74.8, 44.8]] as Array<[number, number]>) {
     sandDeco.cyl(0.22, 0.24, 0.06, '#ff8c69', x, 0.09, z, { seg: 10 });
     sandDeco.sphere(0.1, '#ffb38f', x, 0.13, z, { detail: 0 });
   }
@@ -818,8 +974,6 @@ export function createBaseWorld(): BaseWorldHandle {
 
   const update = (ambientTime: number, dt: number): void => {
     oceanMat.uniforms.uTime.value = ambientTime;
-    foamTex.offset.y = -ambientTime * 0.055;
-    if (foamMesh) (foamMesh.material as THREE.MeshBasicMaterial).opacity = 0.82 + Math.sin(ambientTime * 1.3) * 0.12;
     for (const b of boats) {
       b.group.position.x = b.baseX + Math.sin(ambientTime * 0.22 + b.phase) * 1.6;
       b.group.position.z = b.baseZ + ambientTime * 0.22 * b.speed;

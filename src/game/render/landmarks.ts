@@ -1,6 +1,6 @@
 import * as THREE from 'three';
 import type { EntityDef } from '../sim/types';
-import { GeoBag } from './geom';
+import { GeoBag, GHOST_MAT, VERTEX_MAT } from './geom';
 import { clockTexture } from './textures';
 import {
   addLandmarkOverlay,
@@ -496,12 +496,39 @@ export function createLandmarkView(def: EntityDef): EntityView {
     targetY = 12.7;
   }
   group.name = `entity:${def.id}`;
+  // Local occlusion fade reuses the buildings' ghost pass: hide solid vertex-colour
+  // meshes + non-vertex extras and show GHOST_MAT clones in the same animated parents.
+  // Overlay label/target are added afterwards and stay readable while faded.
+  const solidMeshes: THREE.Mesh[] = [];
+  const extraMeshes: THREE.Mesh[] = [];
+  group.traverse((obj) => {
+    const mesh = obj as THREE.Mesh;
+    if (!mesh.isMesh) return;
+    if (mesh.material === VERTEX_MAT) solidMeshes.push(mesh);
+    else extraMeshes.push(mesh);
+  });
+  const ghostMeshes: THREE.Mesh[] = [];
+  for (const solid of solidMeshes) {
+    const ghost = new THREE.Mesh(solid.geometry, GHOST_MAT);
+    ghost.position.copy(solid.position);
+    ghost.quaternion.copy(solid.quaternion);
+    ghost.scale.copy(solid.scale);
+    ghost.visible = false;
+    solid.parent?.add(ghost);
+    ghostMeshes.push(ghost);
+  }
   const view: EntityView = {
     def,
     group,
-    occluder: false,
+    occluder: true,
     occluded: false,
-    setOccluded() {},
+    setOccluded(v: boolean) {
+      if (view.occluded === v) return;
+      view.occluded = v;
+      for (const m of solidMeshes) m.visible = !v;
+      for (const m of extraMeshes) m.visible = !v;
+      for (const m of ghostMeshes) m.visible = v;
+    },
   };
   const overlay: LandmarkOverlay = addLandmarkOverlay(view, def, topY, targetY);
   let targetActive = false;

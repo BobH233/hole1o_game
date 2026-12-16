@@ -14,6 +14,7 @@ import {
   type RoundLayout,
 } from '../../shared/protocol';
 import { buildRoundLayout, collectSpawnCandidates } from '../src/layout';
+import { PED_ROUTE_PLAN } from '../../src/game/sim/layout';
 import { MAPGEN_VERSION } from '../../src/game/sim/mapgen';
 import { Match } from '../src/match';
 import {
@@ -31,7 +32,28 @@ import {
   type TestClient,
 } from './helpers';
 
-const BOUNDS = { minX: -57, maxX: 76, minZ: -47.8, maxZ: 47.8 };
+const HISTORICAL_MIN_PED_COUNT = 29;
+const PED_PLAN_BY_ROUTE = new Map<string, number>();
+let PED_PLAN_TOTAL = 0;
+for (const plan of PED_ROUTE_PLAN) {
+  PED_PLAN_BY_ROUTE.set(plan.routeId, (PED_PLAN_BY_ROUTE.get(plan.routeId) ?? 0) + plan.count);
+  PED_PLAN_TOTAL += plan.count;
+}
+
+/** 独立核对真实布局中的每条行人路线人数与 PED_ROUTE_PLAN 一致（不写死总人数）。 */
+function assertPedPlanCounts(layout: RoundLayout, context: string): void {
+  const peds = layout.entities.filter((d) => d.kind === 'ped');
+  assert.equal(peds.length, PED_PLAN_TOTAL, `${context}: 行人总数应等于 PED_ROUTE_PLAN 总数 ${PED_PLAN_TOTAL}`);
+  const actual = new Map<string, number>();
+  for (const ped of peds) {
+    assert.ok(ped.routeId, `${context}: 行人 ${ped.id} 缺少 routeId`);
+    actual.set(ped.routeId!, (actual.get(ped.routeId!) ?? 0) + 1);
+  }
+  for (const [routeId, count] of PED_PLAN_BY_ROUTE) {
+    assert.equal(actual.get(routeId) ?? 0, count, `${context}: 路线 ${routeId} 行人数量应匹配 PED_ROUTE_PLAN`);
+  }
+  assert.equal(actual.size, PED_PLAN_BY_ROUTE.size, `${context}: 不应出现计划外的行人路线`);
+}
 
 function layoutSignature(layout: RoundLayout): string {
   return JSON.stringify({
@@ -47,7 +69,8 @@ function layoutSignature(layout: RoundLayout): string {
 
 /** 检查出生点是否与静态实体/拾取/金箱碰撞（与 server/src/layout.ts 独立实现的验证口径）。 */
 function spawnCollides(layout: RoundLayout, x: number, z: number): string | null {
-  if (x < BOUNDS.minX || x > BOUNDS.maxX || z < BOUNDS.minZ || z > BOUNDS.maxZ) return 'out-of-bounds';
+  const b = layout.bounds;
+  if (x < b.minX || x > b.maxX || z < b.minZ || z > b.maxZ) return 'out-of-bounds';
   for (const p of layout.pickups) if (Math.hypot(p.x - x, p.z - z) < 2.0) return `pickup ${p.id}`;
   for (const g of layout.goldSpawns) if (Math.hypot(g.x - x, g.z - z) < 2.2) return `gold ${g.id}`;
   for (const d of layout.entities) {
@@ -202,7 +225,8 @@ test('8 个开局出生点公平性（12 指定 + 100 额外种子）：真实 M
     assert.equal(match.tick, -1);
     // 行人初始位置必须来自真实路线起点，而不是地图定义里的 (0,0) 占位
     const peds = layout.entities.filter((d) => d.kind === 'ped' && d.routeId);
-    assert.equal(peds.length, 29, `seed ${seed} 应有 29 个行人`);
+    assertPedPlanCounts(layout, `seed ${seed}`);
+    assert.ok(peds.length >= HISTORICAL_MIN_PED_COUNT, `seed ${seed}: 历史行人规模下限至少 ${HISTORICAL_MIN_PED_COUNT}，实际 ${peds.length}`);
     for (const ped of peds) {
       const st = match.entities[ped.id];
       assert.equal(st.active, true);
@@ -217,8 +241,8 @@ test('8 个开局出生点公平性（12 指定 + 100 额外种子）：真实 M
     const staticFoods = foods.filter((f) => !f.dynamic);
     assert.ok(staticFoods.length > 0, '必须有静态可吞食物');
     assert.ok(
-      foods.length < staticFoods.length + 29 + 10,
-      '食物统计不应把 29 个占位行人全部堆到原点虚增',
+      foods.length < staticFoods.length + PED_PLAN_TOTAL + 10,
+      `食物统计不应把 ${PED_PLAN_TOTAL} 个占位行人全部堆到原点虚增`,
     );
 
     const spawns = layout.initialSpawns;
@@ -393,7 +417,8 @@ test('真实生成地图：行人正常沿路线行走、不瞬移、不穿楼/�
   const pedDefs = layout.entities.filter((d) => d.kind === 'ped');
   const carRouteDefs = layout.entities.filter((d) => d.kind === 'car' && d.routeId);
   const parkedDefs = layout.entities.filter((d) => d.kind === 'car' && !d.routeId);
-  assert.equal(pedDefs.length, 29);
+  assertPedPlanCounts(layout, '真实生成地图');
+  assert.ok(pedDefs.length >= HISTORICAL_MIN_PED_COUNT, `历史行人规模下限至少 ${HISTORICAL_MIN_PED_COUNT}，实际 ${pedDefs.length}`);
   assert.equal(carRouteDefs.length, 10);
   assert.equal(parkedDefs.length, 16, '15 辆路边停车 + 1 辆餐车');
   const obstacles = pedObstaclesOf(layout);
@@ -558,7 +583,7 @@ test('行人遇洞逃离并恢复：walk→react（停顿转向）→flee（远�
   void minDistAfterFlee;
 });
 
-test('路边静止车与行驶车：静止车仅可被足够大的洞吞掉且不再生；行驶车移动/被吞后 12–18 秒再生并可再争抢', () => {
+test('路边静止车与行驶车：未达门槛可自由穿过不误吞不得分，长大后仍可吞下；静止车不再生，行驶车 12–18 秒后再生并可再争抢', () => {
   const layout = testLayout({
     entities: [
       makeEntity({ id: 'house_obstacle', kind: 'house', x: 20, z: 0, size: 3.0, score: 260, solidR: 1.5, w: 4, d: 4 }),
@@ -580,11 +605,17 @@ test('路边静止车与行驶车：静止车仅可被足够大的洞吞掉且�
   });
   layout.goldSpawns = [];
   const m = new Match({ roomId: 'TESTRM', matchId: 'm_CAR_1', seed: 1, layout, seats: farSeats(['A', 'B'], layout) });
+  let frame = 0;
+  const step = (inputs?: Record<string, { moveX: number; moveZ: number }>) => {
+    const out = m.stepFrame(frame, inputs);
+    frame += 1;
+    return out;
+  };
   // 洞放远处，先观察车辆与行人
   place(m, 0, 60, 40, { r: 1.0 });
   place(m, 1, 60, -40, { r: 1.0 });
   const parked0 = { x: m.entities.parked_01.x, z: m.entities.parked_01.z, rotY: m.entities.parked_01.rotY };
-  for (let f = 0; f < 20; f++) m.stepFrame(f);
+  for (let f = 0; f < 20; f++) step();
   // 静止车不动
   assert.equal(m.entities.parked_01.x, parked0.x);
   assert.equal(m.entities.parked_01.z, parked0.z);
@@ -600,64 +631,286 @@ test('路边静止车与行驶车：静止车仅可被足够大的洞吞掉且�
   assert.ok(ped.x > 0.9 && Math.abs(ped.z - 20) < 0.2, `ped 应沿路线移动，实际 (${ped.x},${ped.z})`);
   void ped;
 
-  // 小洞（r < 车 size）不能吞静止车，并被静止车推出/阻挡
+  // 小洞（r=0.92 < 车 size=1.2）真实穿过静止车：不被推出/阻挡、不误吞、不删除、不得分
   const seatA = m.seats[0];
   const seatB = m.seats[1];
-  // 把 A 放到静止车正上方偏右，向 -x 驶向车，观察推出不重叠
-  place(m, 0, 1.55, 0, { r: 0.92 });
+  place(m, 0, 2.6, 0, { r: 0.92, score: 0, combo: 0, comboUntil: 0 });
   place(m, 1, 60, -40, { r: 1.0 });
-  // 帧 20..30：A 静止在 1.55 车旁（间距 1.55 > 0.82+0.92*0.38=1.17，无碰撞），车仍不动
-  const out = m.stepFrame(20, { A: { moveX: -1, moveZ: 0 } });
-  assert.equal(m.entities.parked_01.active, true);
-  assert.equal(eventsOfType(out.events, 'eat').some((e) => e.entityId === 'parked_01'), false);
-  // 强制与车重叠：下一帧推出后应保持最小间距 solidR + r*0.38
-  seatA.x = 0.2;
-  seatA.z = 0;
-  seatA.vx = 0;
-  seatA.vz = 0;
-  for (let f = 21; f < 24; f++) m.stepFrame(f, { A: { moveX: 0, moveZ: 0 } });
-  const gap = Math.hypot(seatA.x - 0, seatA.z - 0);
-  assert.ok(gap >= 0.82 + 0.92 * 0.38 - 1e-6, `小洞被静止车推出，间距 ${gap}`);
-  assert.equal(m.entities.parked_01.active, true);
+  let passMinDist = Infinity;
+  let passMinX = Infinity;
+  let passPushedBack = false;
+  let passEat = 0;
+  let passTooBig = 0;
+  let passParkedMoved = false;
+  let passFrames = 0;
+  let prevX = seatA.x;
+  while (seatA.x > -2.4 && passFrames < 30) {
+    const out = step({ A: { moveX: -1, moveZ: 0 } });
+    passFrames += 1;
+    passMinDist = Math.min(passMinDist, Math.hypot(seatA.x - parked0.x, seatA.z - parked0.z));
+    passMinX = Math.min(passMinX, seatA.x);
+    if (seatA.x > prevX + 1e-9) passPushedBack = true;
+    prevX = seatA.x;
+    if (eventsOfType(out.events, 'eat').some((e) => e.entityId === 'parked_01')) passEat += 1;
+    if ((out.events as Array<{ type: string }>).some((e) => e.type === 'tooBig')) passTooBig += 1;
+    if (m.entities.parked_01.x !== parked0.x || m.entities.parked_01.z !== parked0.z) passParkedMoved = true;
+  }
+  assert.ok(passMinX < -2.0 && passFrames < 30, `小洞应真正穿过静止车到达另一侧，实际 minX=${passMinX}（${passFrames} 帧）`);
+  assert.ok(passMinDist < 0.3, `小洞轨迹应穿过车身中心，最小间距 ${passMinDist}`);
+  assert.equal(passPushedBack, false, '穿过静止车时不应被反推或弹开');
+  assert.equal(passEat, 0, '未达吞食门槛的静止车不得被删除或计分');
+  assert.equal(passTooBig, 0, '穿过未达门槛的车辆不应刷阻挡/太大事件');
+  assert.equal(seatA.score, 0, '穿过未达门槛的静止车不得分');
+  assert.equal(seatA.r, 0.92, '未吞食时体型不变');
+  assert.equal(m.entities.parked_01.active, true, '静止车保持激活');
+  assert.equal(passParkedMoved, false, '静止车保持静止');
 
   // 足够大的洞 (r = 1.25 >= size 1.2) 吞掉静止车：记分、消失、不再生（respawnAt=0）
-  place(m, 0, 0, 0, { r: 1.25, score: 0 });
+  place(m, 0, 0, 0, { r: 1.25, score: 0, combo: 0, comboUntil: 0 });
   place(m, 1, 60, -40, { r: 1.0 });
   const scoreBefore = seatA.score;
-  const eatOut = m.stepFrame(24, { A: { moveX: 0, moveZ: 0 } });
+  const rBefore = seatA.r;
+  const eatOut = step({ A: { moveX: 0, moveZ: 0 } });
   const parkedEat = eventsOfType(eatOut.events, 'eat').find((e) => e.entityId === 'parked_01');
   assert.ok(parkedEat, '大洞吞掉静止车');
   assert.equal(parkedEat!.holeId, 'A');
+  assert.equal(parkedEat!.points, 60, '静止车按基础 60 分结算');
   assert.equal(m.entities.parked_01.active, false);
   assert.equal(m.entities.parked_01.respawnAt, 0);
-  assert.ok(seatA.score > scoreBefore, '获得静止车分数');
+  assert.equal(seatA.score, scoreBefore + 60, '获得静止车分数');
+  assert.ok(seatA.r > rBefore, '吞掉静止车后体型增长');
   // 推进若干帧后静止车仍不出现
   place(m, 0, 60, 40, { r: 2.0 });
-  for (let f = 25; f < 60; f++) m.stepFrame(f);
+  for (let f = 0; f < 35; f++) step();
   assert.equal(m.entities.parked_01.active, false);
 
   // 吞掉行驶车：在车当前位置放足够大的洞
   const carNow = { x: m.entities.car_001.x, z: m.entities.car_001.z };
-  place(m, 0, carNow.x, carNow.z, { r: 1.25, score: 0 });
-  const carEatOut = m.stepFrame(60, { A: { moveX: 0, moveZ: 0 } });
+  place(m, 0, carNow.x, carNow.z, { r: 1.25, score: 0, combo: 0, comboUntil: 0 });
+  const carEatOut = step({ A: { moveX: 0, moveZ: 0 } });
   const carEat = eventsOfType(carEatOut.events, 'eat').find((e) => e.entityId === 'car_001');
   assert.ok(carEat, '大洞吞掉行驶车');
+  const carEatFrame = frame - 1;
   assert.equal(m.entities.car_001.active, false);
   const respawnAt = m.entities.car_001.respawnAt;
-  assert.ok(respawnAt >= 60 + 240 && respawnAt <= 60 + 360, `行驶车再生延迟应在 12–18 秒: ${respawnAt - 60} 帧`);
+  assert.ok(respawnAt >= carEatFrame + 240 && respawnAt <= carEatFrame + 360, `行驶车再生延迟应在 12–18 秒: ${respawnAt - carEatFrame} 帧`);
   place(m, 0, 60, 40, { r: 2.0 });
-  let f = 61;
-  for (; f < respawnAt; f++) m.stepFrame(f);
+  for (; frame < respawnAt; frame += 1) m.stepFrame(frame);
   assert.equal(m.entities.car_001.active, false, '未到再生帧不出现');
   m.stepFrame(respawnAt);
+  frame = respawnAt + 1;
   assert.equal(m.entities.car_001.active, true, '到帧后同一 ID 再生');
   assert.equal(m.entities.car_001.respawnAt, 0);
   assert.ok(Math.abs(m.entities.car_001.x - 0) < 0.5 && Math.abs(m.entities.car_001.z - 10) < 0.01, '从路线起点再生');
   // 再生后可再次被争抢
-  place(m, 0, m.entities.car_001.x, m.entities.car_001.z, { r: 1.25, score: 0 });
-  const againOut = m.stepFrame(respawnAt + 1, { A: { moveX: 0, moveZ: 0 } });
+  place(m, 0, m.entities.car_001.x, m.entities.car_001.z, { r: 1.25, score: 0, combo: 0, comboUntil: 0 });
+  const againOut = step({ A: { moveX: 0, moveZ: 0 } });
   assert.ok(eventsOfType(againOut.events, 'eat').some((e) => e.entityId === 'car_001' && e.holeId === 'A'));
   void seatB;
+});
+
+test('小洞自由穿过吞不下的建筑/摩天轮/树/停放车，不删除不得分不刷太大事件；长大后同物体可吞下计分', () => {
+  const obstacles = [
+    makeEntity({ id: 'house_x', kind: 'house', variant: 'house', x: 0, z: 0, size: 3.0, score: 260, solidR: 1.5, w: 4, d: 4 }),
+    makeEntity({ id: 'tall_x', kind: 'tall', variant: 'tall', x: 0, z: 0, size: 2.35, score: 320, solidR: 1.5, w: 4, d: 4 }),
+    makeEntity({ id: 'ferris_x', kind: 'landmark', variant: 'landmark_ferris', x: 0, z: 0, size: 4.1, score: 1500, solidR: 2.2 }),
+    makeEntity({ id: 'tree_x', kind: 'tree', variant: 'tree_round', x: 0, z: 0, size: 1.15, score: 36, solidR: 0.34 }),
+    makeEntity({ id: 'parked_x', kind: 'car', variant: 'parked_sedan', x: 0, z: 0, size: 1.2, score: 60, solidR: 0.82 }),
+  ];
+  for (const def of obstacles) {
+    const layout = testLayout({ entities: [{ ...def }] });
+    const m = new Match({ roomId: 'TESTRM', matchId: `m_FREE_${def.id}`, seed: 1, layout, seats: farSeats(['A', 'B'], layout) });
+    place(m, 0, -3.2, 0, { r: 0.92, score: 0, combo: 0, comboUntil: 0 });
+    place(m, 1, 60, 0, { r: 0.92, score: 0 });
+    const seatA = m.seats[0];
+    const st = m.entities[def.id];
+    const start = { x: st.x, z: st.z, rotY: st.rotY };
+    let minDist = Infinity;
+    let passEat = 0;
+    let passTooBig = 0;
+    let pushedBack = false;
+    let prevX = seatA.x;
+    for (let f = 0; f < 30 && seatA.x < 2.4; f++) {
+      const out = m.stepFrame(f, { A: { moveX: 1, moveZ: 0 } });
+      minDist = Math.min(minDist, Math.hypot(seatA.x - start.x, seatA.z - start.z));
+      if (seatA.x < prevX - 1e-9) pushedBack = true;
+      prevX = seatA.x;
+      if (eventsOfType(out.events, 'eat').some((e) => e.entityId === def.id)) passEat += 1;
+      if ((out.events as Array<{ type: string }>).some((e) => e.type === 'tooBig')) passTooBig += 1;
+      assert.equal(st.active, true, `${def.id} 在未达门槛穿行期间保持激活`);
+    }
+    assert.ok(seatA.x >= 2.4, `${def.id}: 小洞应穿过障碍到达另一侧，实际 x=${seatA.x}`);
+    assert.ok(minDist < 0.3, `${def.id}: 轨迹应穿过物体中心，最小间距 ${minDist}`);
+    assert.equal(pushedBack, false, `${def.id}: 不应被障碍反推`);
+    assert.equal(passEat, 0, `${def.id}: 未达门槛不得被删除或计分`);
+    assert.equal(passTooBig, 0, `${def.id}: 不得发出阻挡/太大事件`);
+    assert.equal(seatA.score, 0, `${def.id}: 未达门槛不得分`);
+    assert.ok(Math.abs(seatA.r - 0.92) < 1e-9, `${def.id}: 未吞食时体型不变`);
+    assert.equal(st.active, true);
+    assert.equal(st.x, start.x);
+    assert.equal(st.z, start.z);
+    assert.equal(st.rotY, start.rotY);
+
+    // 长大后同物体可吞下并正常计分/成长，静态物体永久消失（respawnAt=0）
+    const nextFrame = m.tick + 1;
+    place(m, 0, start.x, start.z, { r: def.size, score: 0, combo: 0, comboUntil: 0 });
+    const grow = m.seats[0];
+    const rBefore = grow.r;
+    const out = m.stepFrame(nextFrame, { A: { moveX: 0, moveZ: 0 } });
+    const eat = eventsOfType(out.events, 'eat').find((e) => e.entityId === def.id);
+    assert.ok(eat, `${def.id}: 达到门槛后应可吞下`);
+    assert.equal(eat!.holeId, 'A');
+    assert.equal(eat!.basePoints, def.score);
+    assert.equal(eat!.points, def.score);
+    assert.equal(st.active, false);
+    assert.equal(st.respawnAt, 0);
+    assert.equal(grow.score, def.score);
+    assert.ok(grow.r > rBefore, `${def.id}: 吞下后体型增长`);
+  }
+});
+
+test('行驶车经过未达门槛的小洞：不误吞、不推挤、不删除；长大后可吞下', () => {
+  const layout = testLayout({
+    entities: [
+      makeEntity({
+        id: 'car_001', kind: 'car', variant: 'compact', x: 0, z: 0, rotY: 0, size: 1.2, score: 60, solidR: 0.82,
+        routeId: 'car_lane', startDist: 0, speed: 5.2,
+      }),
+    ],
+    routes: [{ id: 'car_lane', points: [[0, 10], [12, 10]], closed: false, wrap: true }],
+    goldSpawns: [],
+  });
+  const m = new Match({ roomId: 'TESTRM', matchId: 'm_CAR_PASS', seed: 1, layout, seats: farSeats(['A', 'B'], layout) });
+  place(m, 0, 3, 10, { r: 0.92, score: 0, combo: 0, comboUntil: 0 });
+  place(m, 1, 60, 0, { r: 0.92, score: 0 });
+  const car = m.entities.car_001;
+  const hx = m.seats[0].x;
+  const hz = m.seats[0].z;
+  let minDist = Infinity;
+  let ate = 0;
+  let tooBig = 0;
+  for (let f = 0; f < 20; f++) {
+    const out = m.stepFrame(f, { A: { moveX: 0, moveZ: 0 } });
+    minDist = Math.min(minDist, Math.hypot(m.seats[0].x - car.x, m.seats[0].z - car.z));
+    if (eventsOfType(out.events, 'eat').some((e) => e.entityId === 'car_001')) ate += 1;
+    if ((out.events as Array<{ type: string }>).some((e) => e.type === 'tooBig')) tooBig += 1;
+    assert.equal(car.active, true, '行驶车穿过小洞时保持激活');
+  }
+  assert.ok(minDist < 0.3, `行驶车应实际驶过小洞，最小间距 ${minDist}`);
+  assert.equal(car.x > 5, true, '行驶车继续沿路线前进');
+  assert.equal(ate, 0);
+  assert.equal(tooBig, 0);
+  assert.equal(m.seats[0].score, 0);
+  assert.equal(m.seats[0].x, hx);
+  assert.equal(m.seats[0].z, hz);
+  assert.ok(Math.abs(m.seats[0].r - 0.92) < 1e-9);
+
+  // 长大后仍可吞下行驶车并计分
+  place(m, 0, car.x, car.z, { r: 1.25, score: 0, combo: 0, comboUntil: 0 });
+  const eatOut = m.stepFrame(20, { A: { moveX: 0, moveZ: 0 } });
+  const eat = eventsOfType(eatOut.events, 'eat').find((e) => e.entityId === 'car_001');
+  assert.ok(eat, '大洞吞掉行驶车');
+  assert.equal(eat!.points, 60);
+  assert.equal(m.seats[0].score, 60);
+  assert.equal(car.active, false);
+});
+
+test('权威移动与客户端预测只受边界约束：穿过大型建筑时逐帧一致，抵达边界一致钳制', async () => {
+  const bounds = { minX: -10, maxX: 10, minZ: -10, maxZ: 10 };
+  const layout = testLayout({
+    bounds,
+    entities: [
+      makeEntity({ id: 'house_block', kind: 'house', variant: 'house', x: 0, z: 0, size: 4.0, score: 500, solidR: 2.0, w: 5, d: 5 }),
+    ],
+    initialSpawns: [{ id: 'spawn_01', x: -5, z: 0 }],
+    respawnPoints: [{ id: 'spawn_01', x: -5, z: 0 }],
+  });
+  const { LocalPredictor } = await import('../../client/sync/predict');
+  const m = new Match({ roomId: 'TESTRM', matchId: 'm_PREDICT', seed: 1, layout, seats: farSeats(['A', 'B'], layout) });
+  place(m, 0, -5, 0, { r: 1.5, score: 0, combo: 0, comboUntil: 0 });
+  place(m, 1, -9, 9, { r: 0.92, score: 0 });
+  const seat = m.seats[0];
+  const predictor = new LocalPredictor({ physics: bounds });
+  predictor.reconcile({
+    roundId: 'r1', tick: -1, ackSeq: 0, x: seat.x, z: seat.z, vx: seat.vx, vz: seat.vz,
+    r: seat.r, boostActive: false, alive: true,
+  });
+  let minDist = Infinity;
+  let snappedAfterInit = 0;
+  let maxError = 0;
+  for (let f = 0; f < 45; f++) {
+    predictor.pushSample({ seq: f + 1, moveX: 1, moveZ: 0 }, f * 50);
+    const out = m.stepFrame(f, { A: { moveX: 1, moveZ: 0 } });
+    const mode = predictor.reconcile({
+      roundId: 'r1', tick: f, ackSeq: f + 1, x: seat.x, z: seat.z, vx: seat.vx, vz: seat.vz,
+      r: seat.r, boostActive: false, alive: true,
+    });
+    if (mode === 'snap') snappedAfterInit += 1;
+    const diag = predictor.getDiagnostics().predicted;
+    maxError = Math.max(maxError, Math.abs(diag.x - seat.x), Math.abs(diag.z - seat.z));
+    minDist = Math.min(minDist, Math.hypot(seat.x - 0, seat.z - 0));
+    assert.equal(eventsOfType(out.events, 'eat').some((e) => e.entityId === 'house_block'), false);
+    assert.equal(m.entities.house_block.active, true);
+    assert.equal(seat.score, 0);
+  }
+  assert.ok(minDist < 0.3, `权威洞应穿过建筑中心，最小间距 ${minDist}`);
+  assert.ok(seat.x >= 9.99, `输入应把洞推到右边界，实际 ${seat.x}`);
+  assert.equal(seat.x, bounds.maxX, '权威服务端只做边界钳制');
+  const predicted = predictor.getDiagnostics().predicted;
+  assert.equal(predicted.x, bounds.maxX, '客户端预测同样只做边界钳制');
+  assert.ok(maxError < 1e-9, `服务端与客户端预测逐帧一致，最大误差 ${maxError}`);
+  assert.equal(snappedAfterInit, 0, '穿过建筑和贴边期间无需纠正/吸附');
+});
+
+test('联机 AI 不被建筑/边界卡死：可穿过大型场景物继续觅食，贴边时沿切线脱离', () => {
+  // (a) AI 从大型建筑内部出发，目标食物在建筑另一侧，可自由穿出并吃到
+  const layout = testLayout({
+    entities: [
+      makeEntity({ id: 'house_big', kind: 'house', variant: 'house', x: 0, z: 0, size: 5.0, score: 500, solidR: 2.4, w: 7, d: 7 }),
+      makeEntity({ id: 'snack_far', kind: 'prop', variant: 'snack', x: 8, z: 0, size: 0.4, score: 50, solidR: 0.2 }),
+    ],
+    initialSpawns: [{ id: 'spawn_01', x: 0, z: 0 }, { id: 'spawn_02', x: -50, z: 40 }],
+    respawnPoints: [{ id: 'spawn_01', x: 0, z: 0 }],
+  });
+  const aiConfig = { aggression: 0.8, caution: 1, speed: 6.1 };
+  const seats = [
+    { ...testSeat('A'), isHuman: false, ai: aiConfig },
+    { ...testSeat('B'), isHuman: false, ai: aiConfig },
+  ];
+  const m = new Match({ roomId: 'TESTRM', matchId: 'm_AI_FREE', seed: 1, layout, seats });
+  place(m, 0, 0, 0, { r: 0.92, score: 0 });
+  place(m, 1, -50, 40, { r: 0.92, score: 0 });
+  const aiSeat = m.seats[0];
+  let maxX = -Infinity;
+  let ateSnack = false;
+  for (let f = 0; f < 120; f++) {
+    const out = m.stepFrame(f);
+    maxX = Math.max(maxX, aiSeat.x);
+    if (eventsOfType(out.events, 'eat').some((e) => e.entityId === 'snack_far' && e.holeId === 'A')) ateSnack = true;
+    assert.ok(Number.isFinite(aiSeat.x) && Number.isFinite(aiSeat.z));
+    assert.ok(aiSeat.x > layout.bounds.minX && aiSeat.x < layout.bounds.maxX);
+  }
+  assert.ok(ateSnack && maxX > 3, `AI 应穿过建筑并吃到另一侧食物，maxX=${maxX}`);
+  assert.equal(m.entities.snack_far.active, false);
+
+  // (b) AI 贴住右边界且目标在边界外：沿边界切线移动而非原地卡死
+  const edgeLayout = testLayout({
+    bounds: { minX: -20, maxX: 20, minZ: -20, maxZ: 20 },
+    initialSpawns: [{ id: 'spawn_01', x: 19.5, z: 0 }, { id: 'spawn_02', x: -19, z: -19 }],
+    respawnPoints: [{ id: 'spawn_01', x: 19.5, z: 0 }],
+  });
+  const edgeMatch = new Match({ roomId: 'TESTRM', matchId: 'm_AI_EDGE', seed: 1, layout: edgeLayout, seats });
+  place(edgeMatch, 0, 19.8, 0, { r: 0.92, score: 0 });
+  place(edgeMatch, 1, -19, -19, { r: 0.92, score: 0 });
+  const edgeAI = edgeMatch.seats[0];
+  edgeAI.ai!.wanderX = 100;
+  edgeAI.ai!.wanderZ = 0;
+  edgeAI.ai!.thinkAt = 99999;
+  const z0 = edgeAI.z;
+  for (let f = 0; f < 40; f++) edgeMatch.stepFrame(f);
+  assert.ok(Math.abs(edgeAI.z - z0) > 2, `贴边 AI 应沿切线脱离，实际位移 ${Math.abs(edgeAI.z - z0)}`);
+  assert.ok(edgeAI.x <= 20 && edgeAI.x >= -20 && edgeAI.z >= -20 && edgeAI.z <= 20, '贴边 AI 保持在边界内');
+  assert.ok(edgeAI.ai!.stuckFrames < 11, `贴边 AI 不应长期卡住，stuckFrames=${edgeAI.ai!.stuckFrames}`);
 });
 
 function approxNum(actual: number, expected: number, eps: number): void {

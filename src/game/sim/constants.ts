@@ -89,10 +89,10 @@ export const LATE_CARGO_COUNT = 3;
 export const LATE_DROP_PER_ZONE = 2;
 
 export const WORLD_BOUNDS = {
-  minX: -57,
+  minX: -78,
   maxX: 76,
-  minZ: -47.8,
-  maxZ: 47.8,
+  minZ: -66,
+  maxZ: 66,
 };
 
 export const LEVELS = [

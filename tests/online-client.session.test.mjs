@@ -2278,6 +2278,201 @@ try {
     ok(frame.sim.entities.gold_01.active === true && frame.sim.entities.gold_01.x === 0 && frame.sim.entities.gold_01.z === -19, 'gold crate display remains unaffected through the stall and recovery');
   }
 
+  // =========================================================================
+  console.log('\n[23] authoritative layout bounds drive prediction: synthetic expanded greenbelt, confirmation, clamping, reconnect/new-round bounds switch');
+  {
+    // Deliberately synthetic bounds (not production constants): comfortably contain the planned
+    // outer-greenbelt range (including z=±53.6 and west x=-66.4) without pinning undecided values.
+    const expandedBounds = { minX: -72, maxX: 88, minZ: -61, maxZ: 61 };
+    // Historical legacy layout boundary literal, independent of DEFAULT_PLAY_BOUNDS so this
+    // regression stays valid when the formal default field is enlarged.
+    const legacyBounds = { minX: -57, maxX: 76, minZ: -47.8, maxZ: 47.8 };
+    const reconnectBounds = { minX: -40, maxX: 50, minZ: -30, maxZ: 30 };
+    const layoutWithBounds = (bounds) => ({ ...baseLayout, seed: 424242, bounds: { ...bounds } });
+
+    const h = makeHarness();
+    const s = h.session;
+    const sock = h.guestLobby();
+    h.startPlaying({
+      tick: 10,
+      layout: layoutWithBounds(expandedBounds),
+      holes: makeHoles({ p2: { x: 0, z: 47, vx: 0, vz: 0 } }),
+    });
+    ok(s.getAuthoritativeView().layout.bounds.maxZ === expandedBounds.maxZ && s.getAuthoritativeView().layout.bounds.minX === expandedBounds.minX, 'precondition: full snapshot carries the synthetic expanded bounds');
+
+    // Hold south (+z) from z=47 across the legacy layout edge (legacyBounds.maxZ = 47.8).
+    s.setMoveInput(0, 1);
+    h.runFor(600, 5);
+    let d = s.getPredictionDiagnostics();
+    ok(d.predicted.z > legacyBounds.maxZ + 0.5 && d.predicted.z < expandedBounds.maxZ, 'local prediction crosses the old z=47.8 edge into grass using the full snapshot bounds', { predicted: d.predicted, pending: d.pendingCount });
+    s.setMoveInput(0, 0);
+    h.runFor(100, 5); // let the immediate release sample be emitted and settle queued prediction
+    d = s.getPredictionDiagnostics();
+    const predictedInGrass = { x: d.predicted.x, z: d.predicted.z, vz: d.predicted.vz };
+    const lastSeq = sock.sentOf('input').at(-1).seq;
+
+    // Authoritative confirmation in the grass: ack all inputs and confirm the grass position.
+    sock.receive(deltaMsg({ ...fullMsg({ tick: 10 }), tick: 10 }, {
+      tick: 11,
+      holeDeltas: [{ id: 'p2', x: 0, z: predictedInGrass.z, vx: 0, vz: 0 }],
+      acks: { p1: 0, p2: lastSeq, ai_1: 0 },
+    }));
+    d = s.getPredictionDiagnostics();
+    ok(d.ackSeq === lastSeq && d.pendingCount === 0, 'authoritative ack prunes every predicted input sent in the grass', d);
+    near(d.predicted.z, predictedInGrass.z, 1e-9, 'prediction matches the confirmed authoritative position beyond the old edge');
+    let frame = s.sampleDisplay(h.clock.now);
+    near(frame.sim.holes[0].z, predictedInGrass.z, 1e-6, 'display converges to the confirmed authoritative grass position');
+    ok(s.getAuthoritativeView().holes.p2.z > legacyBounds.maxZ && s.getAuthoritativeView().holes.p2.z < expandedBounds.maxZ, 'authoritative view itself keeps the confirmed grass position');
+
+    // Keep holding south until the synthetic new boundary clamps both prediction and display.
+    s.setMoveInput(0, 1);
+    h.runFor(4000, 10);
+    d = s.getPredictionDiagnostics();
+    near(d.predicted.z, expandedBounds.maxZ, 1e-9, 'prediction is clamped at the expanded maxZ boundary');
+    frame = s.sampleDisplay(h.clock.now);
+    ok(frame.sim.holes[0].z <= expandedBounds.maxZ + 1e-9 && Math.abs(frame.sim.holes[0].z - expandedBounds.maxZ) < 1e-6, 'display is also clamped at the expanded maxZ boundary', { displayZ: frame.sim.holes[0].z, maxZ: expandedBounds.maxZ });
+    s.setMoveInput(0, 0);
+
+    // Reconnect full snapshot with smaller bounds: the old expanded field must not leak.
+    sock.serverClose(1006, 'network lost');
+    h.advance(5);
+    h.tick();
+    const sock2 = h.sock;
+    sock2.open();
+    h.advance(30);
+    sock2.receive(fullMsg({
+      tick: 40,
+      token: 'tok-2',
+      layout: layoutWithBounds(reconnectBounds),
+      holes: makeHoles({ p2: { x: 0, z: reconnectBounds.maxZ - 1, vx: 0, vz: 0 } }),
+      acks: { p1: 0, p2: 0, ai_1: 0 },
+    }));
+    ok(s.getViewState().phase === 'playing' && s.getViewState().connection === 'connected', 'reconnect full replaces the round view');
+    s.setMoveInput(0, 1);
+    h.runFor(500, 5);
+    d = s.getPredictionDiagnostics();
+    near(d.predicted.z, reconnectBounds.maxZ, 1e-9, 'reconnect applies its own smaller bounds before reconcile (old expanded bounds do not leak)');
+    s.setMoveInput(0, 0);
+
+    // New round with the actual old-layout smaller bounds: still clamped at the old edge.
+    sock2.receive(deltaMsg(s.getAuthoritativeView(), { tick: 41, phase: 'ended', result: makeResult('m_K7M2QX_1') }));
+    ok(s.getViewState().phase === 'result', 'precondition: round 1 ends before rematch');
+    sock2.receive(lobbyRoom(protocol, { phase: 'lobby', matchId: 'm_K7M2QX_1' }));
+    sock2.receive(lobbyRoom(protocol, { phase: 'countdown', countdownMs: 3000, matchId: 'm_K7M2QX_1', p1Ready: true, p2Ready: true }));
+    sock2.receive(fullMsg({
+      matchId: 'm_K7M2QX_2',
+      tick: 0,
+      token: 'tok-3',
+      layout: layoutWithBounds(legacyBounds),
+      holes: makeHoles({ p2: { x: 0, z: 47, vx: 0, vz: 0 } }),
+      acks: { p1: 0, p2: 0, ai_1: 0 },
+    }));
+    ok(s.getAuthoritativeView().matchId === 'm_K7M2QX_2' && s.getAuthoritativeView().layout.bounds.maxZ === legacyBounds.maxZ, 'precondition: new round full carries the old smaller layout bounds');
+    s.setMoveInput(0, 1);
+    h.runFor(500, 5);
+    d = s.getPredictionDiagnostics();
+    near(d.predicted.z, legacyBounds.maxZ, 1e-9, 'old-layout smaller bounds still clamp prediction at z=47.8 after a new round');
+    ok(legacyBounds.maxZ < expandedBounds.maxZ, 'the old layout edge is strictly inside the synthetic expanded field');
+    s.setMoveInput(0, 0);
+
+    // Custom physics passed to the session survives applying snapshot bounds.
+    const custom = makeHarness({ sessionOptions: { physics: { baseSpeed: 17, accel: 340 } } });
+    const customSession = custom.session;
+    custom.guestLobby();
+    custom.startPlaying({
+      tick: 10,
+      layout: layoutWithBounds(expandedBounds),
+      holes: makeHoles({ p2: { x: 0, z: 0, vx: 0, vz: 0 } }),
+    });
+    customSession.setMoveInput(0, 1);
+    custom.runFor(300, 5);
+    const customDiag = customSession.getPredictionDiagnostics();
+    ok(customDiag.predicted.z > 4.5 && customDiag.predicted.z < expandedBounds.maxZ, 'session custom physics (baseSpeed/accel) is preserved when full bounds are applied', { predicted: customDiag.predicted });
+  }
+
+  // =========================================================================
+  console.log('\n[24] RTT never leaks across connections: cleared on disconnect/retry gaps, null until first new pong after reconnect full, preserved on same-connection updates');
+  {
+    const h = makeHarness();
+    const s = h.session;
+    const sock = h.guestLobby();
+    h.startPlaying({ tick: 10 });
+    // Old connection establishes a known RTT (30 ms).
+    for (let t = 0; t <= 2000; t += 50) {
+      h.clock.now = t;
+      h.tick();
+    }
+    const oldPing = sock.lastSent('ping');
+    ok(oldPing && oldPing.t === 1, 'precondition: old connection sends its heartbeat ping', oldPing);
+    h.clock.now = 2030;
+    sock.receive({ type: 'pong', t: oldPing.t });
+    ok(s.getViewState().rttMs === 30 && s.sampleDisplay(h.clock.now).rttMs === 30, 'precondition: old pong establishes RTT 30 on state and display', { state: s.getViewState().rttMs, frame: s.sampleDisplay(h.clock.now).rttMs });
+
+    // Disconnect → reconnect gap: old RTT is cleared everywhere immediately.
+    sock.serverClose(1006, 'network lost');
+    let st = s.getViewState();
+    ok(st.phase === 'playing' && st.connection === 'reconnecting' && st.rttMs === null, 'disconnect clears stale RTT in state during the reconnect gap', st);
+    ok(s.sampleDisplay(h.clock.now).rttMs === null, 'sampleDisplay reports null RTT during the reconnect gap');
+
+    // Attempt 1 opens, gets its own heartbeat RTT, then fails before any full snapshot.
+    h.advance(5);
+    h.tick();
+    ok(h.sockets.length === 2 && s.getViewState().rttMs === null, 'reconnect attempt 1 starts with null RTT');
+    const a1 = h.sock;
+    a1.open();
+    ok(s.getViewState().rttMs === null && s.sampleDisplay(h.clock.now).rttMs === null, 'opened reconnect attempt before first pong still reports null RTT');
+    h.clock.now = 4035; // a1 opened at 2035 → 2000 ms heartbeat
+    h.tick();
+    const attemptPing = a1.lastSent('ping');
+    ok(attemptPing && attemptPing.t === 2, 'precondition: failed attempt sends its own heartbeat ping', attemptPing);
+    h.clock.now = 4065;
+    a1.receive({ type: 'pong', t: attemptPing.t });
+    ok(s.getViewState().rttMs === 30 && s.sampleDisplay(h.clock.now).rttMs === 30, 'attempt 1 pong only describes attempt 1 (fresh, not the pre-disconnect value)');
+    a1.serverClose(1006, 'flaky');
+    st = s.getViewState();
+    ok(st.connection === 'reconnecting' && st.rttMs === null, 'failed reconnect attempt clears its RTT in the backoff gap');
+    ok(s.sampleDisplay(h.clock.now).rttMs === null, 'sampleDisplay reports null RTT in the backoff gap after a failed attempt');
+
+    // Attempt 2 succeeds with full before any pong: still null until the new connection's first pong.
+    h.advance(400);
+    h.tick();
+    ok(h.sockets.length === 3 && s.getViewState().rttMs === null, 'reconnect attempt 2 starts cleanly after the failed attempt');
+    const a2 = h.sock;
+    a2.open();
+    ok(s.getViewState().rttMs === null && s.sampleDisplay(h.clock.now).rttMs === null, 'new connection before any pong keeps state and display null');
+    const reconnectAt = h.clock.now;
+    a2.receive(fullMsg({ tick: 40, token: 'tok-2', holes: makeHoles({ p2: { x: 0, z: 0 } }) }));
+    st = s.getViewState();
+    ok(st.phase === 'playing' && st.connection === 'connected' && st.rttMs === null, 'reconnect full arriving before the first new pong keeps state RTT null', st);
+    let frame = s.sampleDisplay(h.clock.now);
+    ok(frame && frame.rttMs === null, 'sampleDisplay keeps RTT null after reconnect full before the first new pong', frame && { rttMs: frame.rttMs });
+
+    // First pong on the new connection updates state and display.
+    h.clock.now = reconnectAt + 2000;
+    h.tick();
+    const newPing = a2.lastSent('ping');
+    ok(newPing && newPing.t === 3, 'new connection sends a fresh heartbeat ping', newPing);
+    h.clock.now = reconnectAt + 2042;
+    a2.receive({ type: 'pong', t: newPing.t });
+    ok(s.getViewState().rttMs === 42, 'first pong on the new connection updates state RTT to 42');
+    frame = s.sampleDisplay(h.clock.now);
+    ok(frame && frame.rttMs === 42, 'sampleDisplay reflects the new connection RTT after its first pong');
+
+    // Same connection: full recovery, lobby, countdown and new-round full keep the current RTT.
+    a2.receive(fullMsg({ tick: 60, token: 'tok-2', holes: makeHoles({ p2: { x: 0, z: 0 } }) }));
+    ok(s.getViewState().rttMs === 42 && s.sampleDisplay(h.clock.now).rttMs === 42, 'same-connection full replacement keeps current RTT', { state: s.getViewState().rttMs });
+    a2.receive(deltaMsg(s.getAuthoritativeView(), { tick: 61, phase: 'ended', result: makeResult('m_K7M2QX_1') }));
+    ok(s.getViewState().phase === 'result', 'precondition: reconnect round reaches result');
+    a2.receive(lobbyRoom(protocol, { phase: 'lobby', matchId: 'm_K7M2QX_1' }));
+    ok(s.getViewState().phase === 'lobby' && s.getViewState().rttMs === 42, 'same-connection lobby roomState keeps current RTT');
+    a2.receive(lobbyRoom(protocol, { phase: 'countdown', countdownMs: 3000, matchId: 'm_K7M2QX_1', p1Ready: true, p2Ready: true }));
+    ok(s.getViewState().phase === 'countdown' && s.getViewState().rttMs === 42, 'same-connection countdown roomState keeps current RTT');
+    a2.receive(fullMsg({ matchId: 'm_K7M2QX_2', tick: 0, token: 'tok-3', holes: makeHoles({ p2: { x: 0, z: 0 } }) }));
+    st = s.getViewState();
+    frame = s.sampleDisplay(h.clock.now);
+    ok(st.phase === 'playing' && st.rttMs === 42 && frame && frame.rttMs === 42, 'same-connection new-round full keeps current RTT in state and display', { state: st.rttMs, frameRtt: frame && frame.rttMs });
+  }
+
   console.log(`\nONLINE SESSION PASS — ${passed} checks`);
 } finally {
   await vite.close();

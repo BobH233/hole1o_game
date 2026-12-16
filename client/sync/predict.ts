@@ -203,6 +203,32 @@ export class LocalPredictor {
     return this.auth;
   }
 
+  /**
+   * Applies the authoritative playable bounds of the current round snapshot.
+   * Only minX/maxX/minZ/maxZ are replaced; any custom physics configuration
+   * (speed, accel, etc.) and other predictor instances stay untouched.
+   * Malformed bounds are rejected and leave the previous bounds intact.
+   */
+  setBounds(bounds: Pick<PhysicsConfig, 'minX' | 'maxX' | 'minZ' | 'maxZ'> | null | undefined): boolean {
+    if (!bounds) return false;
+    const { minX, maxX, minZ, maxZ } = bounds;
+    if (
+      !Number.isFinite(minX) ||
+      !Number.isFinite(maxX) ||
+      !Number.isFinite(minZ) ||
+      !Number.isFinite(maxZ) ||
+      minX >= maxX ||
+      minZ >= maxZ
+    ) {
+      return false;
+    }
+    this.cfg.minX = minX;
+    this.cfg.maxX = maxX;
+    this.cfg.minZ = minZ;
+    this.cfg.maxZ = maxZ;
+    return true;
+  }
+
   /** Latest raw local direction, used to extrapolate between 20 Hz input samples. */
   setCurrentInput(moveX: number, moveZ: number): void {
     this.currentInput = { moveX, moveZ };

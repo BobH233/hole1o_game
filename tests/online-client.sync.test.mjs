@@ -549,6 +549,37 @@ try {
     ok(lobbyModel.HOLE_COLORS.length === 8 && lobbyModel.HOLE_COLORS.every((c, i) => c.id === protocol.PLAYER_COLORS[i].id && c.colorA === protocol.PLAYER_COLORS[i].colorA && c.colorB === protocol.PLAYER_COLORS[i].colorB), 'lobby colour palette matches shared PLAYER_COLORS (ids + hex)');
   }
 
+  // =========================================================================
+  console.log('\n[9] LocalPredictor.setBounds: authoritative bounds hot-update retains custom physics and isolates instances');
+  {
+    const custom = { ...BASIC_PHYSICS, baseSpeed: 17, accel: 340, minX: -10, maxX: 10, minZ: -10, maxZ: 10 };
+    // Synthetic expanded field (not a production constant), containing the planned outer-greenbelt range.
+    const expanded = { minX: -72, maxX: 88, minZ: -61, maxZ: 61 };
+    const smaller = { minX: -40, maxX: 50, minZ: -30, maxZ: 30 };
+    const pA = new LocalPredictor({ physics: custom });
+    const pB = new LocalPredictor({ physics: custom });
+    ok(pA.setBounds(expanded) === true, 'valid synthetic bounds are accepted');
+    ok(pA.cfg.minX === expanded.minX && pA.cfg.maxX === expanded.maxX && pA.cfg.minZ === expanded.minZ && pA.cfg.maxZ === expanded.maxZ, 'setBounds replaces only the playable bounds');
+    ok(pA.cfg.baseSpeed === 17 && pA.cfg.accel === 340 && pA.cfg.tickSeconds === BASIC_PHYSICS.tickSeconds, 'custom physics options survive a bounds update');
+    ok(pB.cfg.minX === -10 && pB.cfg.maxX === 10 && pB.cfg.minZ === -10 && pB.cfg.maxZ === 10, 'another predictor instance keeps its own bounds (no shared config pollution)');
+    ok(pA.setBounds({ minX: 5, maxX: 5, minZ: -1, maxZ: 1 }) === false && pA.setBounds(null) === false && pA.cfg.minX === expanded.minX && pA.cfg.maxZ === expanded.maxZ, 'malformed bounds are rejected without changing the active bounds');
+
+    pA.reconcile({ roundId: 'r1', tick: 0, ackSeq: 0, x: 0, z: 47, vx: 0, vz: 0, r: 0.92, boostActive: false, alive: true });
+    pA.setCurrentInput(0, 1);
+    pA.pushSample({ seq: 1, moveX: 0, moveZ: 1 }, 0);
+    ok(pA.getDiagnostics().predicted.z > 47.8 && pA.getDiagnostics().predicted.z < expanded.maxZ, 'prediction crosses the old z=47.8 edge using the synthetic expanded bounds', pA.getDiagnostics().predicted);
+    for (let i = 2; i <= 90; i++) pA.pushSample({ seq: i, moveX: 0, moveZ: 1 }, i * 50);
+    near(pA.getDiagnostics().predicted.z, expanded.maxZ, 1e-9, 'prediction is clamped at the expanded maxZ boundary');
+
+    ok(pA.setBounds(smaller) === true && pA.cfg.maxZ === smaller.maxZ && pA.cfg.baseSpeed === 17, 'a later smaller old-layout bounds replaces the expanded bounds and keeps custom physics');
+    const pC = new LocalPredictor({ physics: custom });
+    pC.setBounds(smaller);
+    pC.reconcile({ roundId: 'r2', tick: 0, ackSeq: 0, x: 0, z: 29, vx: 0, vz: 0, r: 0.92, boostActive: false, alive: true });
+    pC.setCurrentInput(0, 1);
+    for (let i = 1; i <= 20; i++) pC.pushSample({ seq: i, moveX: 0, moveZ: 1 }, i * 50);
+    near(pC.getDiagnostics().predicted.z, smaller.maxZ, 1e-9, 'smaller old-layout bounds still clamp prediction normally');
+  }
+
   console.log(`\nOFFLINE SYNC PASS — ${passed} checks`);
 } finally {
   await vite.close();

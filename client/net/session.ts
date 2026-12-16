@@ -624,6 +624,12 @@ export class OnlineSession implements LobbyController {
     return this.predictor.getDiagnostics();
   }
 
+  /** RTT belongs to the currently open transport connection only (never a dropped connection). */
+  private connectionRttMs(): number | null {
+    if (!this.transport.isOpen) return null;
+    return this.transport.rttMs;
+  }
+
   /**
    * Builds the display frame for the main loop (call once per rendered frame).
    * Drains one-shot events; local hole position comes from the render-only
@@ -716,7 +722,7 @@ export class OnlineSession implements LobbyController {
       spectator: this.spectator,
       goldActive: view.goldActive,
       goldPreview: view.goldPreview ? view.goldPreview.map((c) => ({ ...c })) : null,
-      rttMs: this.transport.rttMs ?? this.state.rttMs,
+      rttMs: this.connectionRttMs(),
       prediction: this.predictor.getDiagnostics(),
       remoteHoldingMs,
       interpDelayMs: this.interpDelayMs,
@@ -772,7 +778,7 @@ export class OnlineSession implements LobbyController {
     }
 
     // RTT display updates (throttled).
-    const rtt = this.transport.rttMs;
+    const rtt = this.connectionRttMs();
     if (rtt !== null && (this.state.rttMs === null || Math.abs(rtt - this.state.rttMs) >= 2) && now - this.lastRttUiAt >= 1000) {
       this.lastRttUiAt = now;
       this.state = { ...this.state, rttMs: Math.round(rtt) };
@@ -1037,6 +1043,7 @@ export class OnlineSession implements LobbyController {
       this.clearReconnectLoop();
       this.resultView = null;
       this.rematchPending = false;
+      const rttMs = this.connectionRttMs();
       this.state = {
         ...this.state,
         phase: 'lobby',
@@ -1047,7 +1054,7 @@ export class OnlineSession implements LobbyController {
         notice: null,
         result: null,
         room: mapRoomState(room, this.selfId, this.wallNow(), this.roomRoundNumber),
-        rttMs: this.transport.rttMs !== null ? Math.round(this.transport.rttMs) : this.state.rttMs,
+        rttMs: rttMs !== null ? Math.round(rttMs) : null,
         reconnectAttempt: 0,
         reconnectDeadlineAt: null,
       };
@@ -1062,6 +1069,7 @@ export class OnlineSession implements LobbyController {
       this.resultView = null;
       this.rematchPending = false;
     }
+    const countdownRttMs = this.connectionRttMs();
     this.state = {
       ...this.state,
       phase: 'countdown',
@@ -1070,7 +1078,7 @@ export class OnlineSession implements LobbyController {
       error: null,
       result: null,
       room: mapRoomState(room, this.selfId, this.wallNow(), this.roomRoundNumber),
-      rttMs: this.transport.rttMs !== null ? Math.round(this.transport.rttMs) : this.state.rttMs,
+      rttMs: countdownRttMs !== null ? Math.round(countdownRttMs) : null,
     };
     this.emit();
   }
@@ -1190,6 +1198,10 @@ export class OnlineSession implements LobbyController {
     this.pendingEnded = false;
     this.fullRequestAt = -Infinity;
     this.view = createViewFromFull(full);
+    // Every full snapshot (new round, reconnect, restore, mid-round recovery) owns the
+    // playable bounds; apply them before reconcile/replay so prediction never uses a stale
+    // round's field or the compile-time default.
+    this.predictor.setBounds(full.layout.bounds);
     this.lastWorldAt = now;
     this.selfId = full.you.playerId;
     this.spectator = full.you.spectator;
@@ -1223,6 +1235,7 @@ export class OnlineSession implements LobbyController {
     this.clearReconnectLoop();
     this.pendingPurpose = null;
     this.entryTimeoutAt = null;
+    const fullRttMs = this.connectionRttMs();
     this.state = {
       ...this.state,
       busy: false,
@@ -1230,7 +1243,7 @@ export class OnlineSession implements LobbyController {
       connection: 'connected',
       reconnectAttempt: 0,
       reconnectDeadlineAt: null,
-      rttMs: this.transport.rttMs !== null ? Math.round(this.transport.rttMs) : this.state.rttMs,
+      rttMs: fullRttMs !== null ? Math.round(fullRttMs) : null,
       room: this.room ? mapRoomState(this.room, this.selfId, this.wallNow(), this.roomRoundNumber) : this.state.room,
     };
 
@@ -1662,6 +1675,7 @@ export class OnlineSession implements LobbyController {
       connection: 'reconnecting',
       busy: false,
       error: null,
+      rttMs: null,
       reconnectAttempt: 0,
       reconnectDeadlineAt: this.wallNow() + RECONNECT_GRACE_MS,
     };
@@ -1682,6 +1696,7 @@ export class OnlineSession implements LobbyController {
     this.state = {
       ...this.state,
       connection: 'reconnecting',
+      rttMs: null,
       reconnectAttempt: this.reconnectAttempt,
       reconnectDeadlineAt: this.wallNow() + Math.max(0, this.reconnectDeadlineMono - now),
     };
@@ -1692,6 +1707,10 @@ export class OnlineSession implements LobbyController {
 
   private scheduleNextReconnect(now: number): void {
     this.awaitingReconnectFullSince = -1;
+    if (this.state.rttMs !== null) {
+      this.state = { ...this.state, rttMs: null };
+      this.emit();
+    }
     const base = Math.min(2000, 250 * Math.pow(2, Math.max(0, this.reconnectAttempt - 1)));
     this.reconnectCounter += 1;
     const jitter = (this.reconnectCounter * 37) % 120;

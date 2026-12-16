@@ -1,4 +1,4 @@
-// Repeatable seeded-city validation & regeneration checks.
+// Repeatable seeded-city validation & regeneration checks (outer park bounds, real outer trees, layout connectivity).
 // Usage: npm run test:map            (env: URL=http://127.0.0.1:5173/?quality=high, SEEDS=120)
 import { chromium } from 'playwright-core';
 
@@ -6,6 +6,8 @@ const URL = process.env.URL || 'http://127.0.0.1:5173/?quality=high';
 const CHROME = process.env.CHROME_PATH || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome';
 const SEED_COUNT = Math.max(100, Number(process.env.SEEDS || 120));
 const SEEDS = Array.from({ length: SEED_COUNT }, (_, i) => ((0x51a7c0de + Math.imul(i + 1, 0x9e3779b1)) >>> 0));
+// Expanded playable field: west/north/south outer park + unchanged east coast bound (maxX=76).
+const OUTER_BOUNDS = { minX: -78, maxX: 76, minZ: -66, maxZ: 66 };
 
 let passed = 0;
 function ok(cond, message, detail) {
@@ -18,13 +20,17 @@ function ok(cond, message, detail) {
 }
 
 function runReachabilityInPage(args) {
-  const { seed, mode } = args;
+  const { seed, mode, bounds } = args;
   const g = window.__game;
   const sim = g.sim;
   sim.reset(mode, 'playing', { mapSeed: seed >>> 0, rngSeed: 0x1234567 });
   const L = sim.layout;
   const defs = L.entityMap;
-  const minX = -57, maxX = 76, minZ = -47.8, maxZ = 47.8;
+  const { minX, maxX, minZ, maxZ } = bounds;
+  // NOTE: this grid BFS treats large scene items as opaque footprints as a conservative
+  // scene-clear connectivity / layout-quality probe only. It is NOT the hole movement model
+  // (holes move freely through scene props/buildings); movement itself is covered by the
+  // real Simulation/Match boundary probes. Do not describe these checks as collision blockers.
   const step = 0.7;
   const nx = Math.floor((maxX - minX) / step) + 1;
   const nz = Math.floor((maxZ - minZ) / step) + 1;
@@ -114,6 +120,21 @@ function runReachabilityInPage(args) {
       landmarkPairs.push(+Math.hypot(a.x - b.x, a.z - b.z).toFixed(2));
     }
   }
+  // 4. Outer park treeline: real tree entities (not backdrop decor), spread over the new ring
+  //    and connected to the shared city by scene-clear open routes.
+  const outerTrees = L.entities.filter((d) => d.kind === 'tree' && (d.x < -58 || Math.abs(d.z) > 48));
+  const outerTreeReport = outerTrees.map((d) => ({
+    id: d.id,
+    x: d.x,
+    z: d.z,
+    variant: d.variant,
+    size: d.size,
+    score: d.score,
+    baseY: d.baseY,
+    reach: +reconDistTo(mid.vis, d.x, d.z).toFixed(2),
+    inBounds: d.x >= minX && d.x <= maxX && d.z >= minZ && d.z <= maxZ,
+    isTree: d.kind === 'tree',
+  }));
   return {
     seed: L.mapSeed,
     mode: L.mode,
@@ -123,6 +144,40 @@ function runReachabilityInPage(args) {
     landmarkPairs,
     landmarkIds: L.landmarkIds.slice(),
     holes: L.holes.map((h) => ({ id: h.id, x: h.spawnX, z: h.spawnZ })),
+    outerTreeReport,
+    outerTreeVariants: [...new Set(outerTrees.map((d) => d.variant))].sort(),
+    outerTreeColors: [...new Set(outerTrees.map((d) => d.color))].length,
+  };
+}
+
+function runOuterParkMovementProbe(args) {
+  const { seed, bounds } = args;
+  const g = window.__game;
+  const sim = g.sim;
+  sim.reset('race', 'playing', { mapSeed: seed >>> 0, rngSeed: 0x1234567 });
+  const p = sim.state.holes.find((h) => h.isHuman);
+  for (const h of sim.state.holes) if (h !== p) { h.alive = false; h.respawnAt = 999; }
+  Object.assign(p, { alive: true, respawnAt: 0, shieldUntil: 1e9, score: 0, x: 15, z: 46, r: 1.2, vx: 0, vz: 0, combo: 0, comboUntil: 0, boostUntil: 0 });
+  const target = sim.layout.entities.find((d) => d.kind === 'tree' && Math.abs(d.x - 15) < 1e-6 && Math.abs(d.z - 53.6) < 1e-6);
+  const eaten = [];
+  let maxZ = -Infinity;
+  for (let i = 0; i < 240; i++) {
+    for (const ev of sim.step(1 / 60, { player: { seq: i + 1, moveX: 0, moveZ: 1 } })) {
+      if (ev.type === 'eat') eaten.push(ev.entityId);
+    }
+    maxZ = Math.max(maxZ, p.z);
+  }
+  return {
+    seed: sim.layout.mapSeed,
+    targetId: target?.id ?? null,
+    crossedOldEdge: maxZ > 47.8,
+    reachedNewEdge: Math.abs(p.z - bounds.maxZ) < 1e-3,
+    maxZ: +maxZ.toFixed(3),
+    finalZ: +p.z.toFixed(3),
+    ateTree: Boolean(target && eaten.includes(target.id)),
+    score: Math.round(p.score),
+    r: +p.r.toFixed(3),
+    bounded: maxZ <= bounds.maxZ + 1e-6,
   };
 }
 
@@ -181,6 +236,71 @@ try {
   await page.waitForFunction(() => window.__game?.appPhase === 'menu', null, { timeout: 8000 });
   await page.waitForTimeout(300);
 
+  // Ground-facing regression: dry sand is a FrontSide mesh with upward (+Y) normals.
+  const sandNormals = await page.evaluate(() => {
+    const out = [];
+    window.__game.renderer.scene.traverse((obj) => {
+      if (!obj.isMesh || !obj.material || !obj.material.color) return;
+      const hex = `#${obj.material.color.getHexString()}`;
+      if (hex !== '#ffe2a0') return;
+      const normal = obj.geometry.getAttribute('normal');
+      let minY = Infinity;
+      for (let i = 0; i < normal.count; i++) minY = Math.min(minY, normal.getY(i));
+      out.push({ hex, side: obj.material.side, minY: +minY.toFixed(3), vertices: normal.count });
+    });
+    return out;
+  });
+  ok(sandNormals.length === 1 && sandNormals.every((m) => m.side === 0 && m.minY >= 0.99), 'dry sand mesh is FrontSide with upward (+Y) normals', sandNormals);
+
+  // Boundary wall / zone paving presence and four-side + four-corner coverage regression.
+  const boundaryAudit = await page.evaluate((B) => {
+    const scene = window.__game.renderer.scene;
+    let wall = null;
+    let zoneMesh = null;
+    scene.traverse((obj) => {
+      if (!obj.isMesh) return;
+      if (obj.name === 'city-boundary-wall') wall = obj;
+      if (obj.name === 'zone-ground-paving') zoneMesh = obj;
+    });
+    const scan = (mesh) => {
+      if (!mesh) return null;
+      const pos = mesh.geometry.getAttribute('position');
+      let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+      let west = 0, east = 0, north = 0, south = 0;
+      const corners = [0, 0, 0, 0];
+      const cxW = B.minX - 1.35, cxE = B.maxX + 1.35, czN = B.minZ - 1.35, czS = B.maxZ + 1.35;
+      for (let i = 0; i < pos.count; i++) {
+        const x = pos.getX(i), z = pos.getZ(i);
+        minX = Math.min(minX, x); maxX = Math.max(maxX, x);
+        minZ = Math.min(minZ, z); maxZ = Math.max(maxZ, z);
+        if (x < B.minX - 1.0) west += 1;
+        if (x > B.maxX + 1.0) east += 1;
+        if (z < B.minZ - 1.0) north += 1;
+        if (z > B.maxZ + 1.0) south += 1;
+        if (Math.hypot(x - cxW, z - czN) < 0.8) corners[0] += 1;
+        if (Math.hypot(x - cxE, z - czN) < 0.8) corners[1] += 1;
+        if (Math.hypot(x - cxW, z - czS) < 0.8) corners[2] += 1;
+        if (Math.hypot(x - cxE, z - czS) < 0.8) corners[3] += 1;
+      }
+      return { vertices: pos.count, minX, maxX, minZ, maxZ, west, east, north, south, corners };
+    };
+    return { wall: scan(wall), zone: scan(zoneMesh) };
+  }, OUTER_BOUNDS);
+  {
+    const w = boundaryAudit.wall;
+    ok(
+      w && w.vertices > 500 && w.west > 20 && w.east > 20 && w.north > 20 && w.south > 20 && w.corners.every((n) => n > 10),
+      'continuous toy-city wall exists on all four sides and all four corners',
+      w,
+    );
+    ok(
+      w && w.minX <= OUTER_BOUNDS.minX - 1.5 && w.maxX >= OUTER_BOUNDS.maxX + 1.5 && w.minZ <= OUTER_BOUNDS.minZ - 1.5 && w.maxZ >= OUTER_BOUNDS.maxZ + 1.5,
+      'boundary wall + stone plinth sit outside the real clamp bounds (shifted ~1.12 for small-hole visibility)',
+      { bounds: OUTER_BOUNDS, wall: w },
+    );
+    ok(boundaryAudit.zone && boundaryAudit.zone.vertices > 1500, 'seeded zone ground paving mesh is present', { zone: boundaryAudit.zone && { vertices: boundaryAudit.zone.vertices, minX: boundaryAudit.zone.minX, maxX: boundaryAudit.zone.maxX, minZ: boundaryAudit.zone.minZ, maxZ: boundaryAudit.zone.maxZ } });
+  }
+
   // ---- 1. 100+ seed layout validation -------------------------------------
   console.log(`\n[mapcheck] ${SEED_COUNT} seeded city layouts`);
   const batch = await page.evaluate((seeds) => {
@@ -221,7 +341,9 @@ try {
   const variants = Object.keys(batch.themesSet).length;
   ok(variants >= 8, 'block theme assignments vary widely across seeds', { distinctThemeLayouts: variants });
   ok(batch.rows.every((r) => r.houseCount === 16 && r.shopCount === 14 && r.largeCount === 10 && r.tallCount === 6), 'all seeds keep the same building tier budget (16 houses / 14 shops / 10 large / 6 tall)', batch.rows.find((r) => r.houseCount !== 16 || r.tallCount !== 6)?.counts);
-  ok(batch.rows.every((r) => r.parked === 15 && r.peds === 29 && r.cars === 10 && r.trees >= 26), 'parked cars, pedestrians, traffic and trees stay within stable counts', { parked: batch.rows[0].parked, peds: batch.rows[0].peds, cars: batch.rows[0].cars, trees: batch.rows[0].trees });
+  // 53 = PED_ROUTE_PLAN total after the density phase (29 original + 13 inner extras + 11 outer-park peds).
+  const EXPECTED_PEDS = 53;
+  ok(batch.rows.every((r) => r.parked === 15 && r.peds === EXPECTED_PEDS && r.cars === 10 && r.trees >= 52), 'parked cars, 53 pedestrians, traffic and 52+ real trees stay within stable counts', { parked: batch.rows[0].parked, peds: batch.rows[0].peds, expectedPeds: EXPECTED_PEDS, cars: batch.rows[0].cars, trees: batch.rows[0].trees });
   ok(batch.rows.every((r) => r.pickupTypes.magnet === 3 && r.pickupTypes.boost === 3 && r.pickupTypes.double === 2), 'every city keeps the 3/3/2 pickup mix');
   ok(batch.rows.every((r) => r.landmarks.length === 3 && new Set(r.landmarks.map((l) => l.id)).size === 3 && r.landmarks.every((l) => Math.abs(l.x) <= 76 && Math.abs(l.z) <= 48)), 'every city has three distinct landmark IDs inside the play field');
   ok(batch.rows.every((r) => r.lateDrops.length === 9 && r.lateDrops.filter((d) => d.kind === 'cargo').length === 3 && r.lateDrops.filter((d) => d.kind === 'drop').length === 6), 'every city carries 3 cargo + 6 small drops for the late event');
@@ -340,12 +462,21 @@ try {
   console.log('\n[mapcheck] reachability / landmark readiness');
   for (const seed of SEEDS.slice(0, 3)) {
     for (const mode of ['race', 'landmark']) {
-      const r = await page.evaluate(runReachabilityInPage, { seed, mode });
-      ok(r.spawnReport.every((s) => s.reachItems >= 4 && s.reachPickup), `seed ${seed} ${mode}: r=0.92 hole can path from every spawn to immediate food and a pickup`, r.spawnReport);
-      ok(r.landmarkReach.every((l) => l.reachable), `seed ${seed} ${mode}: an r=2.35 hole can reach all three landmarks' approach rings`, r.landmarkReach);
-      ok(r.spawnReach.every((s) => s.dist <= 4.2), `seed ${seed} ${mode}: all spawn districts stay mutually reachable`, r.spawnReach);
+      const r = await page.evaluate(runReachabilityInPage, { seed, mode, bounds: OUTER_BOUNDS });
+      ok(r.spawnReport.every((s) => s.reachItems >= 4 && s.reachPickup), `seed ${seed} ${mode}: scene-clear layout path from every spawn to immediate food and a pickup`, r.spawnReport);
+      ok(r.landmarkReach.every((l) => l.reachable), `seed ${seed} ${mode}: scene-clear approach ring to all three landmarks`, r.landmarkReach);
+      ok(r.spawnReach.every((s) => s.dist <= 4.2), `seed ${seed} ${mode}: all spawn districts stay scene-clear connected`, r.spawnReach);
       ok(r.landmarkPairs.every((d) => d >= 15), `seed ${seed} ${mode}: landmarks stay well separated`, r.landmarkPairs);
+      ok(r.outerTreeReport.length === 26 && r.outerTreeVariants.join(',') === 'tree_blossom,tree_cone,tree_round' && r.outerTreeColors >= 5, `seed ${seed} ${mode}: 26 real outer-park trees keep round/cone/blossom and 5-colour variety`, { count: r.outerTreeReport.length, variants: r.outerTreeVariants, colors: r.outerTreeColors });
+      ok(r.outerTreeReport.every((t) => t.isTree && t.inBounds && t.reach <= 2 && t.size <= 1.25 && t.baseY === 0.02), `seed ${seed} ${mode}: every outer tree is an in-bounds edible tree entity on park lawn connected to the city`, r.outerTreeReport.filter((t) => !(t.isTree && t.inBounds && t.reach <= 2 && t.size <= 1.25 && t.baseY === 0.02)).slice(0, 3));
     }
+  }
+
+  // ---- 3b. Real single-player movement/boundary regression -----------------
+  console.log('\n[mapcheck] real single-player outer-park boundary & edible tree probe');
+  for (const seed of SEEDS.slice(0, 2)) {
+    const r = await page.evaluate(runOuterParkMovementProbe, { seed, bounds: OUTER_BOUNDS });
+    ok(r.targetId && r.crossedOldEdge && r.reachedNewEdge && r.bounded && r.ateTree && r.score > 0 && r.r > 1.2, `seed ${seed}: hole crosses old z=47.8, reaches new maxZ=${OUTER_BOUNDS.maxZ}, eats the (15,53.6) outer-park tree and stays in bounds`, r);
   }
 
   // ---- 4. AI sustained development on passive-player rounds ---------------

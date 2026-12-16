@@ -142,7 +142,7 @@ setInterval(() => {
   });
 }, 50);
 
-// 本地预演：用共享移动模型从确认状态重放未确认输入（不含静物碰撞/互吞/拾取，权威以服务端为准）
+// 本地预演：用共享移动模型从确认状态重放未确认输入（仅受边界钳制，可自由穿过不可吞场景物；互吞/拾取仍以服务端为准）
 // const h = view.holes[localPlayerId]; stepMovement(h, input, frame, view.layout.bounds)
 // 远端角色约 100ms 缓冲插值；物体下沉/粒子/音效只用 events，由事件 id 去重。
 ```
@@ -212,11 +212,11 @@ setInterval(() => {
 ### 4.2 单帧固定顺序（帧 f）
 
 1. **帧初控制**：处理上一帧区间内检测到的掉线（第 f 帧记为 D，`applyDisconnect` 立即把速度/输入清零）；然后 `processDeadlines(f)` 处理 `f >= D+300` 的 AI 接管；再按到达顺序处理帧初队列里的重连/主动退出。重连请求即使与 D+300 同帧到达，也在接管之后处理，因此不会夺回控制权。
-2. **帧初到期**：道具到期、连击到期、复活（`respawnAt <= f`，结算后不再复活）、行人/车辆再生、道具再生；`f === 1700` 预告 3 个金箱落点；`f === 1800` 激活 3 个金箱。随后保存**本帧判定快照**：`r0 = 半径`、保护（`f < shieldUntil`）、boost/double/magnet 是否有效（`f < until`）。
+2. **帧初到期**：道具到期、连击到期、复活（`respawnAt <= f`，结算后不再复活）、行人/车辆再生、道具再生、权威小物滚动补给（周期检查，见第 5 步）；`f === 1700` 预告 3 个金箱落点；`f === 1800` 激活 3 个金箱。随后保存**本帧判定快照**：`r0 = 半径`、保护（`f < shieldUntil`）、boost/double/magnet 是否有效（`f < until`）。
 3. **移动与动态实体**：
-   - **3a 行驶车辆**：`kind === 'car'` 且带 `routeId` 的 10 辆行驶车沿路线以 `speed * 0.05` 前进（到端点按单机规则回绕）；路边 15 辆静止车与餐车无 `routeId`，保持位置/朝向不变，作为玩家与行人的障碍。
-   - **3b 玩家**：截取本帧输入（见 §4.3）后，真人按加速度模型移动、AI 按决策移动；使用 `r0` 与帧初 boost；先改位置再处理与不可吞静物（`size > r0`，含建筑、地标、树、道具、静止车、过大的行驶车）的推出与边界钳制。**玩家之间不做分离推挤**，体型接近可交错通过。
-   - **3c 行人**（29 个，`kind === 'ped'` 带 `routeId`）：在洞口移动之后、吃/互吞判定之前更新（与单机顺序一致）。每帧按状态机运行：`walk` 沿路线投影跟随 → 有存活洞进入其“触发半径” `((2.75 + min(洞半径, 4.2) * 1.1) * vision)` 时进入 `react`（停顿 `reaction` 秒并转向威胁）→ 主要威胁仍在则 `flee`（对触发半径 ×1.34 内所有洞做加权排斥 + 上次逃离方向滞回，绕障选向，最高 `fleeSpeed`）→ 威胁解除后 `calm`（投影回路线；若路线前方被静止的洞守住则原地等待，避免循环）→ 距路线 < 0.34 时恢复 `walk`。`walkSpeed/fleeSpeed/reaction/vision/avoidSide` 按实体 ID 数字后缀确定性推导，与单机一致。行人被建筑/地标/树/道具/静止车（AABB/圆）推出并抵消入墙速度，**不瞬移、不穿障碍**；只有隐式自由逃离，不离开边界。
+   - **3a 行驶车辆**：`kind === 'car'` 且带 `routeId` 的 10 辆行驶车沿路线以 `speed * 0.05` 前进（到端点按单机规则回绕）；路边 15 辆静止车与餐车无 `routeId`，保持位置/朝向不变，作为行人的障碍（不阻挡黑洞）。
+   - **3b 玩家**：截取本帧输入（见 §4.3）后，真人按加速度模型移动、AI 按决策移动；使用 `r0` 与帧初 boost；位置只按有效边界（以 `full.layout.bounds` 为准）钳制，黑洞可自由穿过任意不可吞场景物（含建筑、地标、树、道具、静止车、过大的行驶车），不被推出/阻挡，原吞食体型门槛仍生效（见第 5 步）。**玩家之间不做分离推挤**，体型接近可交错通过。
+   - **3c 行人**（数量按布局 `PED_ROUTE_PLAN` / 实际路线人数，当前密度仍在调参，不固定为旧版人数；`kind === 'ped'` 带 `routeId`）：在洞口移动之后、吃/互吞判定之前更新（与单机顺序一致）。每帧按状态机运行：`walk` 沿路线投影跟随 → 有存活洞进入其“触发半径” `((2.75 + min(洞半径, 4.2) * 1.1) * vision)` 时进入 `react`（停顿 `reaction` 秒并转向威胁）→ 主要威胁仍在则 `flee`（对触发半径 ×1.34 内所有洞做加权排斥 + 上次逃离方向滞回，绕障选向，最高 `fleeSpeed`）→ 威胁解除后 `calm`（投影回路线；若路线前方被静止的洞守住则原地等待，避免循环）→ 距路线 < 0.34 时恢复 `walk`。`walkSpeed/fleeSpeed/reaction/vision/avoidSide` 按实体 ID 数字后缀确定性推导，与单机一致。行人独立绕障：被建筑/地标/树/道具/静止车（AABB/圆）推出并抵消入墙速度，**不瞬移、不穿障碍**；只有隐式自由逃离，不离开边界。
 4. **玩家互吞**：仅用移动后的位置、`r0` 与帧初保护状态。**按 `r0` 降序逐组处理**（同半径为一组，组内先计算胜者再统一结算）；被吞者立即退出本帧后续判定，**已死亡者不得再争抢**。对每个可吞目标，在仍存活的合格吞者中：**先比帧初半径（大者优先）→ 再比中心距离（近者优先）→ 完全等距按固定席位号**；因此较大但稍远的洞仍优先于较小且更近的洞。吞者固定 `+260` 分（一栋普通住宅基础分，独立于连击/双倍/金箱），`opponentsEaten+1`，**不增加体型、不改变连击**；被吞者**保留全部积分**，清空连击与全部临时效果（发 `powerupEnd`），`respawnAt = T+60`，下一次移动/争抢从 T+60 帧开始。
 5. **城市物品 / 金箱争抢**：仅本帧未被吞且存活的席位参与，使用 `r0`、帧初 double/magnet 状态与移动后位置（**城市物品/金箱/普通道具只按距离与席位，不比较洞半径**）：
    - 普通城市实体：可吞条件 `def.size <= r0 * 1.0`；到达条件 `d <= r0 + def.size * 0.28`（中心到洞心距离）；获胜者在合格幸存者中取 `d` 最小，完全等距按席位号（较大但更远的洞不会优先）。
@@ -224,7 +224,7 @@ setInterval(() => {
    - 城市计分：`combo = (连击仍有效 ? combo+1 : 1)`，`comboUntil = f + 60`（inclusive，T 帧吃的连击到 T+60 仍可续）；倍率统一调用单机 `scoreMultiplier(combo, doubleActive, false)`：`comboMultiplier(combo) = min(3, 1+floor(combo/2))`（`COMBO_CAP=3`），再乘双倍 2，并受 `MAX_MULTIPLIER=4` 封顶（**最多 4 倍，不会出现 6 倍**）；`points = def.score * multiplier`；`eaten+1`，建筑类（`house/building/tall/landmark`）另计 `buildingsEaten+1`。
    - 成长（`server/src/balance.ts::balancedGrowthArea`，对所有席位/角色完全一致，详见 §4.2.1）：以单机 `growthArea(size)`（`size <= 1.9` 为 `0.23*size^1.68`，更大尺寸按单机 `GROWTH_DIMINISH_START/POWER` 递减）为基础；`r = min(MAX_RADIUS(5.45), sqrt(r² + balancedGrowthArea(size, kind, r)))`；升级发 `levelUp`。金箱不成长（固定 520 分），道具不成长。
    - 金箱（`kind === 'gold'`，`f >= 1800` 且已激活）：任意体型可吞，不设最小体型与大小门槛；到达条件 `d <= r0`；同样最近者胜、等距席位号；固定 `+520` 分（两栋普通住宅基础分），`goldCrates+1`，**不受 double/连击影响、不改变连击、不增加体型**。
-   - 每个对象当前这次出现只结算一次，立即 `active=false`；静态实体不再出现（`respawnAt=0`）；行人/车辆 `respawnAt = f + (80..140)` / `f + (240..360)`（4–7 / 12–18 秒，种子随机）；再生时回到路线起点位姿（行人重置为 `walk` 并清空威胁记忆/速度方向）；**同一 ID 再次出现后可重新争抢**。
+   - 每个对象当前这次出现只结算一次，立即 `active=false`；静态实体默认不再出现（`respawnAt=0`）。普通低分小 prop（仅 `kind === 'prop'` 的低分普通小物；水景/摊位/餐车/沙堡/地标/道具/行人/车辆/金箱/末段货物不参与）被吞后写入计划回归帧，由服务端权威补给按分区枯竭程度与相对目标小批量滚动补回原 ID/原位；补给避开出生/复活/拾取/金箱驻点及存活洞的可吞范围与磁铁范围，使用独立确定性随机流、不消耗主 RNG，同一小物被吞后冷却固定 120 帧（6 秒），到期后按分区预算滚动回归；随席位数变化的是目标活跃量、每波上限与整局总预算（具体系数仍在试调，以 `server/src/supply.ts` 为准），不新增实体或协议字段。行人/车辆 `respawnAt = f + (80..140)` / `f + (240..360)`（4–7 / 12–18 秒，种子随机）；再生时回到路线起点位姿（行人重置为 `walk` 并清空威胁记忆/速度方向）；**同一 ID 再次出现后可重新争抢**。
 6. **道具争抢**：存活席位中 `d <= r0 + 1.05` 者最近获胜（等距席位号）；`active=false`，`respawnAt = f + 220`（11 秒）；帧 T 拾取的道具**从 T+1 帧生效**，持续 N 帧时最后有效帧为 `T+N`，即 `until = T+1+N`（exclusive 截止帧），帧 `T+N+1` 开始时到期并发 `powerupEnd`。同类刷新截止帧（覆盖，不叠加）；异类并存。`MAGNET_DURATION=9s(180帧)`、`BOOST_DURATION=5.5s(110帧)`、`DOUBLE_DURATION=11s(220帧)`。本帧拾取的双倍不影响本帧已结算的城市场景（double 在步骤 5 前已捕获）。
 7. **收尾**：更新 `tick=f`；若 `f === 2399` 冻结结算并附 `roundEnd` 事件。此后不再有任何有效帧与得分。
 
@@ -254,7 +254,7 @@ setInterval(() => {
 
 - 可吞条件：`r0[eater] >= 1.25 * r0[victim]` 且 `d(victim, eater) <= r0[eater]`（**目标中心进入洞口，恰好等于边界也算**；仅边缘重叠而中心在外不吞）；双方都不能处于保护期（`f < shieldUntil` 任一方则双向都不能互吞）。
 - 保护：帧 `T` 被吞 → 帧 `T+60` 开始时复活，半径 `min(MAX_RADIUS, max(NET_START_RADIUS, 被吞前半径 * 0.85))`，其中 `NET_START_RADIUS = 0.92`（`shared/protocol.ts`，已核实单机 `START_RADIUS = 0.92` 一致，无需修改）；`shieldUntil = T+100`，帧 `T+60..T+99` 受保护（不能互吞但能吃城市物品/道具/抢箱），帧 `T+100` 起恢复互吞。开局无初始保护（`shieldUntil=0`）。
-- 复活点（`layout.respawnPoints`，按 `id` 升序决胜）：威胁 = 当前存活且 `r >= 新半径 * 1.25` 的其它洞。优先选“到最近威胁距离”最大的候选点；距离相同或没有威胁时，选“3 倍新半径内可吞城市物品（不含金箱，按基础分求和）总分”最高者；仍相同选 `id` 字典序最小。所有比较与平局都是确定性的，不使用随机数。
+- 复活点（`layout.respawnPoints`，确定性、不使用随机数）：威胁 = 当前存活且 `r >= 新半径 * 1.25` 的其它洞。先保留距最近威胁最远的安全档（容差 2 格：候选的最近威胁距离不低于最安全候选减 2；无威胁时全体同档）；档内依次优先：`3 倍新半径` 内全部可吞非金箱城市物品基础分总和 → 可吞小物数量 → 可吞小物分值 → 最近威胁距离（更远优先）→ 候选 `id` 字典序。
 - 结算后不再复活：帧 2399 被吞的洞保持 `alive=false`，不处理 T+60。
 
 ### 4.5 与单机数值/行为的明确差异
@@ -272,9 +272,10 @@ setInterval(() => {
 | 道具时长/生效 | 秒，立即 | 帧：magnet 180 / boost 110 / double 220；帧 T 拾取从 T+1 生效，最后有效帧 T+N |
 | 互吞裁决 | 按配对距离 | 按帧初半径降序逐组处理；同目标先比半径大、再比中心距离近、最后按开局抽定的固定席位号；城市/金箱/普通道具仍只按距离与席位 |
 | 玩家间碰撞 | 有分离推挤 | 无分离推挤，可交错通过 |
-| 复活选点 | 随机加权 | 确定性威胁距离 → 3r 内食物分 → 候选点 id |
+| 小物回补/补给 | 仅被吞普通低分小 prop 延迟后按街区/局部枯竭分批分散回补原 ID/原位，避让存活洞与玩家、分区间隔与整局上限、独立随机流；大件/水景/特殊物不重刷 | 权威补给只滚动回收原布局中的低分普通小 prop（排除特殊/非 prop），冷却固定 6 秒，按分区枯竭与相对目标小批量补回原位；避让驻点/活洞可吞与磁铁范围，独立确定性随机流，活跃目标/每波上限/总预算按席位数与池规模缩放并仍随版本试调（`server/src/supply.ts`） |
+| 复活选点 | 安全/威胁随机加权，同等安全时附近可吞资源加成 | 确定性安全档（最近威胁距离容差 2 格）内 3r 全部可吞非金箱总分 → 可吞小物数量 → 可吞小物分值 → 威胁距离 → 候选 id |
 | AI 随机/移动 | 单机 AI 启发式；速度约 6.0~6.35+0.28r | 由对局种子驱动的确定性随机（同种子同输入结果一致）；联机 AI 速度 `ai.speed+0.9+0.28r`、思考 4~6 帧、追击权重 ×0.22、加速度 42（`server/src/balance.ts`） |
-| 行人/车辆 | 29 行人行为状态机 + 10 行驶车 + 15 路边静止车/餐车 | **同语义**：行人 walk/react/flee/calm、绕障不瞬移；行驶车沿路线回绕、静止车不动可被大洞吞；权威状态随 full 下发，偶数帧差量更新 |
+| 行人/车辆 | 按布局 `PED_ROUTE_PLAN` / 实际路线人数的行人行为状态机 + 10 行驶车 + 15 路边静止车/餐车 | **同语义**：黑洞可自由穿过任意不可吞场景物（原体型门槛仍生效）；行人 walk/react/flee/calm、独立绕障不瞬移；行驶车沿路线回绕、静止车不动可被大洞吞；权威状态随 full 下发，偶数帧差量更新 |
 
 ---
 
@@ -303,16 +304,18 @@ interface FullSnapshot {
 ```
 
 - **完整地图**：`layout = { version, seed, mapVersion, mapSeed, blockThemes, bounds, entities: EntityDef[], pickups: PickupDef[], routes: RouteDef[], respawnPoints, initialSpawns, goldSpawns }`。`EntityDef/PickupDef/RouteDef` 复用单机 `src/game/sim/types.ts` 的形状与字段语义（渲染层无需重建数据）。
-  - 每房布局直接调用单机按种子地图生成 API `src/game/sim/mapgen.ts::generateMap(seed)`，并把结果深拷贝为独立 `RoundLayout`（无第二套地图生成器，也不修改 `src` 或生成器缓存）。`version = "bh-mapgen-<mapVersion>"`（当前 `mapVersion = 2`）、`mapSeed = seed`、`blockThemes` 为 A1..D4 的主题映射。
+  - 每房布局直接调用单机按种子地图生成 API `src/game/sim/mapgen.ts::generateMap(seed)`，并把结果深拷贝为独立 `RoundLayout`（无第二套地图生成器，也不修改 `src` 或生成器缓存）。当前为地图生成 v3（`mapVersion = 3`）：可玩区域为 154×132 矩形（`x∈[-78,76]`、`z∈[-66,66]`，城墙在边界外约 1.12 单位连续围合、墙外为水），包含城市街区、主题区、可进入的外圈公园与东侧步道/海滩；四周有效边界以 `full.layout.bounds` 为准；`version = "bh-mapgen-<mapVersion>"`、`mapSeed = seed`、`blockThemes` 为 A1..D4 的主题映射。
+  - **固定骨架与随机范围**：海岸线、道路网、A1..D4 共 16 街区、固定行人/车道路线网、外圈公园地基/步道、外圈 26 棵可吞树、固定公园池塘 `park_pond`、街灯、海岸棕榈、中央开局锥桶与地标 ID（摩天轮/灯塔锚点固定，蛋糕钟楼随甜点街区中心）不随种子变化；按种子变化的是街区模板/主题、楼群规格/配色/店名、街区随机树木、街边小物与停放车、8 个道具的类型与点位、金箱点位，以及新增区域物件布局/配色（含南侧水景花园按种子放置的池塘/喷泉）等。
+  - **可吞水景与 9 类新物件**：`pond`、`fountain`、`market_stall`、`fruit_crate`、`picnic_basket`、`beach_ball`、`skateboard`、`mailbox`、`ice_cart` 均为 `kind:'prop'` 实体，可被足够大的洞吞食（沿用统一体型门槛；池塘/喷泉也遵循同一门槛而非静态装饰，含固定 `park_pond` 与南侧水景花园按种子放置的水景）；新增区域与物件使用独立 `zoneRng`，保留既有核心城市的种子随机序列。
   - 适配时过滤单机 8 个 `gold_01..08` 与末段 `cargo_01..03` / `drop_*`（`kind` 为 `gold/cargo/drop`）；保留联机自己的 3 个金箱 `gold_01..03`（`score=520`、`size=1.75`、`solidR=0`），落点从生成器给出的 8 个金箱候选位中按种子选 3 个彼此最远的（复用其无碰撞开阔位置）。
   - 8 个开局出生点（`initialSpawns`）由本房地图数据确定性选取，公平性口径（`server/src/layout.ts::collectSpawnCandidates` 纯函数）：
     - **真实初始位置与共享吞食阈值**：食物统计只计第 0 帧移动前可立即吞食的城市小件，`size <= NET_START_RADIUS * EAT_RATIO`（≈0.92，不再用 1.08）；路线实体（行人/行驶车）按 `routeId + startDist` 的实际路线起点计算初始位置，不再使用定义里的 `(0,0)` 占位；道具（pickups）、金箱、末段货物不计入食物；静止车/树/建筑等超过初始半径的不计入。
     - **每席硬性门槛**：8 格内可吞食物 ≥2（目标尽量 ≥3）、14 格内 ≥6；且不能全靠动态行人：8 格内静态食物 ≥2、14 格内静态食物 ≥4。
     - **候选池**：无碰撞（建筑/地标/树/道具/静止车/拾取/金箱/边界余量）、满足硬性门槛的候选点至少 8 个；由生成器原始洞位/安全重生池（`respawnPoints`）提供，必要时补 4 单位网格扫描候选。
-    - **平衡选择**：多起点贪心 + 字典序目标最大化最少资源席位（近距基础分/数量 → 14 格资源 → 最小两两间距 → 资源总和），而不是先取最大资源点再一路选贫瘠角落；所有席两两间距 ≥8（满足条件的候选不足时才按 7 兜底）。
-    - **双人前两席**：在入选 8 点中优先从距离 ≥min(28, 最大可选距离) 的配对里选 8 格可吞数量最接近、其次 8 格基础分/综合资源最接近的一对作为 `start_01/start_02`，保证两人房两席资源公平且分散、无碰撞。
+    - **平衡选择**：候选硬门槛不变（8 格≥2 可吞且静态≥2、14 格≥6 可吞且静态≥4）；在满足门槛的候选池中以 `items8`/`base8` 中位数为目标，多排序贪心构图并优先最小化对中位数总偏离、再最小化房内方差，其次最低资源；8 点两两间距 ≥8，不满足时明确失败回大厅重试（不再静默放宽到 7）。
+    - **双人前两席**：在入选 8 点中优先选公平合格（8 格可吞数量差 ≤1 且 8 格基础分差 ≤30）且距离 ≥28 的配对；无则选公平合格且距离 ≥24；仍无则回到距离保底路径（先满足 `min(28, 最大可选距离)` 距离底线再按资源接近度）。首对内部先后与其余 6 席由种子洗牌；保证两人房两席资源接近且分散、无碰撞。
     - `respawnPoints` 仍来自生成器安全重生池（与出生点选择独立）。
-  - 相同种子生成完全相同布局；不同种子房屋/道具/主题/金箱落点不同；每房对象独立，修改一房布局不影响其他房或 `src`。
+  - 相同种子生成完全相同布局；不同种子按上述随机范围变化；每房对象独立，修改一房布局不影响其他房或 `src`。
 - **初态与时序**：倒计时结束后、帧 0 处理前发送 `full`（`tick=-1`），随后每帧一个 `delta`（`baseTick=-1, tick=0` 起）。`full` 本身包含 `NET_RULES` 所需的全部时序常量（客户端直接 import `NET_RULES`/`PICKUP_DURATION_FRAMES` 等）。客户端也可用 `full.you.lastProcessedSeq` 继续输入序号（新连接从 1 起也可，服务端重置该席位 ack 基线）。
 - **不重放旧事件**：重连或 `requestFull` 只给当前状态；`lastEventId` 之后的新事件才编号递增。客户端应清空未确认预测输入，丢弃旧本地快照。
 
@@ -324,7 +327,7 @@ interface DeltaMessage {
   roomId; matchId; baseTick; tick; // baseTick 必须等于客户端当前 tick；连续帧 baseTick=tick-1
   phase: 'playing' | 'ended';
   holes: Array<Partial<NetHoleState> & { id: string }>; // 全席位动态字段（合并进已有完整洞状态）
-  entities: EntityDelta[]; // 变化的实体（被吃/再生/金箱激活）；偶数帧附带全部活跃行人/车辆（10Hz）
+  entities: EntityDelta[]; // 变化的实体（被吃/再生/补给回归/金箱激活）；偶数帧附带全部活跃行人/车辆（10Hz）
   pickups: PickupDelta[];  // 仅变化的道具（拾取/再生）
   events: NetEvent[];      // 本帧事件，唯一递增 id + tick
   acks: Record<playerId, number>;
@@ -336,7 +339,7 @@ interface DeltaMessage {
 ```
 
 - **洞**：`holes` 每帧包含全部 2–8 席的**动态字段**（`id, x,z,vx,vz,r, score, alive, respawnAt, shieldUntil, combo, comboUntil, magnetUntil, boostUntil, doubleUntil, aiControlled, level, eaten, buildingsEaten, opponentsEaten, goldCrates`）；`seat/name/isHuman/colorA/B/C` 等静态身份只在 `full.seats`/`full.holes` 中提供。`applyDelta` 负责合并。
-- **静物不重复全量**：静态实体、全部实体定义、路线定义、道具定义只在 `full.layout` 中发送。差量里 `entities` 只含变化项（例如建筑/静止车被吃 `active:false`，静态 `respawnAt=0`）；全部活跃行人/行驶车（29 行人 + 10 行驶车）的位置/朝向/行人状态在偶数帧（tick 为偶数，10Hz）随差量下发，可在 50ms 内插值。行人条目含 `vx,vz,pedMode,reactUntil,alertX,alertZ,threatHoleId,fleeDirX,fleeDirZ,avoidSide`（JSON 有限数，`threatHoleId` 可为 `null`），`applyDelta` 会合并这些字段；静止车无 `pedMode/vx/vz`。奇数帧通常只有 `holes`、`events`、`acks` 等（约 2.6KB；偶数帧约 9.2KB）。`applyDelta` 合并实体时，`active:true` 且未给 `respawnAt` 会把 `respawnAt` 归 0。
+- **静物不重复全量**：静态实体、全部实体定义、路线定义、道具定义只在 `full.layout` 中发送。差量里 `entities` 只含变化项（例如建筑/静止车被吃 `active:false`，静态 `respawnAt=0`；低分普通小 prop 由权威补给写入/清零计划 `respawnAt` 并原位回归）；全部活跃行人/行驶车（行人数量按布局 `PED_ROUTE_PLAN` / 实际路线人数，另有 10 行驶车）的位置/朝向/行人状态在偶数帧（tick 为偶数，10Hz）随差量下发，可在 50ms 内插值。行人条目含 `vx,vz,pedMode,reactUntil,alertX,alertZ,threatHoleId,fleeDirX,fleeDirZ,avoidSide`（JSON 有限数，`threatHoleId` 可为 `null`），`applyDelta` 会合并这些字段；静止车无 `pedMode/vx/vz`。奇数帧通常只有 `holes`、`events`、`acks` 等（约 2.6KB；偶数帧约 9.2KB，为旧版实测）。`applyDelta` 合并实体时，`active:true` 且未给 `respawnAt` 会把 `respawnAt` 归 0。
 - **基线规则**：`delta.baseTick` 必须等于客户端当前 `tick`；否则 `applyDelta` 返回 `BASE_MISMATCH`，客户端应发送 `requestFull`。旧局（`roomId/matchId` 不同）返回 `MATCH_MISMATCH` 丢弃；`tick <= 当前 tick` 返回 `STALE_DELTA` 丢弃；事件 `id <= lastEventId` 被过滤，不重复触发画面/音效。WS 是可靠有序传输；服务端不会对某连接回滚或补发已跳过的帧。
 - **数值精度**：内部模拟为双精度；输出到快照前位置/速度/路线距离量化到 3 位小数、半径/朝向 4 位小数，保证 JSON 体积与跨端一致。所有输出数值均为有限数，**不出现 `Infinity/NaN`**。
 
@@ -346,7 +349,7 @@ interface DeltaMessage {
 | --- | --- | --- |
 | `EntityDef` / `PickupDef` / `RouteDef` / `MapLayout` | `RoundLayout` 中同名字段 + `mapVersion/mapSeed/blockThemes` | 直接复用生成器 `generateMap(seed)` 的实体/道具/路线；过滤单机金箱与 `cargo/drop`，金箱 def 改为联机 3 个 `gold_01..03`（`score=520`、`solidR=0`） |
 | `HoleState` | `NetHoleState` | 复用 `id,name,colorA/B/C,x,z,vx,vz,r,score,alive,level,combo,comboUntil,magnetUntil,boostUntil,doubleUntil,shieldUntil,respawnAt`；时间字段单位改为帧；新增 `seat,isHuman,aiControlled,eaten,buildingsEaten,opponentsEaten,goldCrates`；移除内嵌 `ai`（AI 由服务端持有）；`until` 字段为 exclusive，`comboUntil` 为 inclusive；`respawnAt=0` 表示无计划（替代 `Infinity`） |
-| `EntityState` | `NetEntityState` | 复用 `id,active,x,z,rotY,respawnAt,dist`，并新增行人可选状态 `vx,vz,pedMode,reactUntil,alertX,alertZ,threatHoleId,fleeDirX,fleeDirZ,avoidSide`（仅活跃行人输出；`alertX/alertZ` 无威胁时默认为自身位置）；`respawnAt=0` 表示不再出现；移除 `grabbed/bumpAt/dir`（网络磁力不拖拽实体） |
+| `EntityState` | `NetEntityState` | 复用 `id,active,x,z,rotY,respawnAt,dist`，并新增行人可选状态 `vx,vz,pedMode,reactUntil,alertX,alertZ,threatHoleId,fleeDirX,fleeDirZ,avoidSide`（仅活跃行人输出；`alertX/alertZ` 无威胁时默认为自身位置）；`respawnAt=0` 表示无计划/不再出现（低分小 prop 由补给管理计划回归帧）；移除 `grabbed/bumpAt/dir`（网络磁力不拖拽实体） |
 | `PickupState` | `NetPickupState` | 相同字段 `id,active,respawnAt`（帧） |
 | `SimEvent` | `NetEvent` | 每个事件加 `id,tick`；保留 `eat/holeEat/pickup/powerupEnd/levelUp/playerDeath/holeRespawn/roundEnd` 语义；`holeEat` 的 `points` 固定 `260`、`multiplier: 1`、`combo: 0`，`victimWasHuman` 指原真人席位；`playerDeath.penalty` 为 `0`；`pickup` 带 `durationFrames` 与 `until`；新增 `goldPreview/goldSpawn`；`roundEnd.result` 与 `delta.result`/`result` 消息为同一冻结对象 |
 | `SimSnapshot` | `FullSnapshot` / `MatchView` | 网络增加完整 `layout`、稳定席位/本地 ID、`acks`、事件编号、金箱预告与结算；`MatchView` 为客户端可还原的当前视图 |
@@ -409,7 +412,8 @@ interface DeltaMessage {
 | 文件 | 职责 |
 | --- | --- |
 | `shared/protocol.ts` | 唯一跨端契约：消息/状态/事件/结算类型、常量、共享移动模型、`createViewFromFull`/`applyDelta`/`parseServerMessage` |
-| `server/src/match.ts` | 与传输无关的权威帧引擎：移动/AI/静物碰撞/行人 walk-react-flee-calm 与绕障/行驶车与静止车/互吞逐半径组/复活/城市/金箱/道具/事件/冻结结算、控制状态机（掉线/接管/重连） |
+| `server/src/match.ts` | 与传输无关的权威帧引擎：移动/AI/边界钳制与场景物穿越/行人 walk-react-flee-calm 与独立绕障/行驶车与静止车/互吞逐半径组/复活与资源选点/权威小物补给/城市/金箱/道具/事件/冻结结算、控制状态机（掉线/接管/重连） |
+| `server/src/supply.ts` | 联机权威小物补给：仅原布局低分普通 prop 池，按分区枯竭与席位数缩放滚动补回原位，避开驻点/活洞可吞范围/磁铁范围，独立确定性随机流 |
 | `server/src/layout.ts` | 每房独立布局 `buildRoundLayout(seed)`：调用单机 `generateMap(seed)`，过滤单机金箱/末段货物、生成联机 3 金箱、选取 8 个无碰撞且附近有食物的出生点、克隆主题/重生池 |
 | `server/src/server.ts` | 房间/大厅/倒计时/帧调度（单调时钟 + 有界追帧）、WS 协议处理、输入截帧、重连/房主/清理、同源 HTTP/健康检查、慢客户端背压、心跳 |
 | `server/src/clock.ts` / `config.ts` / `static.ts` / `index.ts` | 可注入时钟（测试 `ManualClock`）、环境配置、静态文件、生产入口 |
@@ -420,6 +424,8 @@ interface DeltaMessage {
 ---
 
 ## 10. 验收测试逐项核对（20/20 通过）
+
+> 以下验收、基准与实测记录基于旧版地图/选点/补给规则（如 `bh-mapgen-2`），保持原样；本批 v3 变更未重跑这些测试，不代表新版本实测通过。
 
 复测命令（Node 22）：
 

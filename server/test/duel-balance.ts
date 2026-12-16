@@ -11,6 +11,8 @@
 // 边界：
 // - 仅复用真实 server/src/layout.ts 的 buildRoundLayout 与 server/src/match.ts 的 Match，
 //   每个逻辑帧只向 Match.stepFrame 提交归一化移动方向；不改生产代码/数值/规则。
+// - 移动模型：当前黑洞可自由穿过场景物，仅受 layout.bounds 实际地图边界限位；双方脚本只按边界
+//   钳制、直线前往目标并处理边界卡滞，不做旧静态障碍避让或 A* 寻路。
 // - 双方均无 AI 补位，均为确定性输入脚本；结果是脚本策略评估，不代表真人数据。
 // - 固定 12 个种子；每个组合 12 种子 × 2 次轮换 = 24 局（≥24 局/组合）。
 // - 输出：重写 docs/duel-balance.md；原始逐场 JSON 写入系统临时目录。
@@ -266,7 +268,7 @@ class DuelBot {
       }
     }
 
-    // 2) 卡滞时在思考帧改走切向方向。
+    // 2) 卡滞时在思考帧改走切向方向（主要处理贴地图边界）。
     if (this.stuckFrames >= 8) {
       if (this.targetKey) this.ignoreUntil.set(this.targetKey, frame + 40);
       const dir = this.detourDirection(self);
@@ -287,17 +289,14 @@ class DuelBot {
       const canEatOpp = self.r + 1e-9 >= opp.r * HOLE_EAT_RATIO;
       const dOpp = Math.hypot(opp.x - self.x, opp.z - self.z);
       if (canEatOpp && dOpp <= VISION) {
-        const p = this.nav.findPath(self.x, self.z, opp.x, opp.z, self.r);
-        if (p) {
-          this.targetKey = 'opp';
-          this.path = p;
-          this.pathIdx = 0;
-          this.pathRefreshAt = frame + THINK_EVERY;
-          this.mode = 'intercept';
-          this.stats.intercept += 1;
-          this.followPath(self, 'intercept');
-          return;
-        }
+        this.targetKey = 'opp';
+        this.path = this.nav.directPath(opp.x, opp.z);
+        this.pathIdx = 0;
+        this.pathRefreshAt = frame + THINK_EVERY;
+        this.mode = 'intercept';
+        this.stats.intercept += 1;
+        this.followPath(self, 'intercept');
+        return;
       }
     }
 
@@ -343,11 +342,7 @@ class DuelBot {
         pathPoints = this.path;
         break;
       }
-      const p = this.nav.findPath(self.x, self.z, c.x, c.z, self.r);
-      if (!p) {
-        this.ignoreUntil.set(c.key, frame + 60);
-        continue;
-      }
+      const p = this.nav.directPath(c.x, c.z);
       chosen = c;
       pathPoints = p;
       this.targetKey = c.key;
@@ -357,7 +352,7 @@ class DuelBot {
       break;
     }
 
-    // 视野内没有可行动目标：在较宽范围找最近可吃物探索（仍受同一导航/视野逻辑约束），否则巡逻。
+    // 视野内没有可行动目标：在较宽范围找最近可吃物探索（直线前往，仅受地图边界限位），否则巡逻。
     if (!chosen) {
       let best: { def: EntityDef; st: NetEntityState; d: number } | null = null;
       for (let i = 0; i < nEnt; i++) {
@@ -374,17 +369,13 @@ class DuelBot {
       }
       if (best) {
         const key = `e:${best.def.id}`;
-        const p = this.nav.findPath(self.x, self.z, best.st.x, best.st.z, self.r);
-        if (p) {
-          chosen = { key, x: best.st.x, z: best.st.z, dist: best.d, value: 0, dynamic: !!best.def.routeId };
-          pathPoints = p;
-          this.targetKey = key;
-          this.path = p;
-          this.pathIdx = 0;
-          this.pathRefreshAt = frame + (chosen.dynamic ? THINK_EVERY : 42);
-        } else {
-          this.ignoreUntil.set(key, frame + 60);
-        }
+        const p = this.nav.directPath(best.st.x, best.st.z);
+        chosen = { key, x: best.st.x, z: best.st.z, dist: best.d, value: 0, dynamic: !!best.def.routeId };
+        pathPoints = p;
+        this.targetKey = key;
+        this.path = p;
+        this.pathIdx = 0;
+        this.pathRefreshAt = frame + (chosen.dynamic ? THINK_EVERY : 42);
       }
       if (!chosen) {
         const b = this.nav.bounds;
@@ -398,8 +389,7 @@ class DuelBot {
           const idx = (strHash(this.seedKey) + this.wanderCount) % pts.length;
           this.wanderCount += 1;
           const p = pts[idx];
-          const pth = this.nav.findPath(self.x, self.z, p.x, p.z, self.r);
-          if (!pth) continue;
+          const pth = this.nav.directPath(p.x, p.z);
           chosen = { key: `w:${idx}:${this.wanderCount}`, x: p.x, z: p.z, dist: 0, value: 0, dynamic: false };
           pathPoints = pth;
           this.targetKey = chosen.key;
@@ -477,7 +467,7 @@ class DuelBot {
       const ang = baseAngle + delta;
       const dx = Math.cos(ang);
       const dz = Math.sin(ang);
-      const free = this.nav.rayFree(self.x, self.z, dx, dz, 3.0, self.r);
+      const free = this.nav.rayFree(self.x, self.z, dx, dz, 3.0);
       const freeFactor = Math.min(1, free / 2.8);
       const nx = self.x + dx * 2.2;
       const nz = self.z + dz * 2.2;
@@ -507,7 +497,7 @@ class DuelBot {
       const ang = cur + (deg * Math.PI) / 180;
       const dx = Math.cos(ang);
       const dz = Math.sin(ang);
-      const free = this.nav.rayFree(self.x, self.z, dx, dz, 3.0, self.r);
+      const free = this.nav.rayFree(self.x, self.z, dx, dz, 3.0);
       if (free > best + 1e-9) {
         best = free;
         bestX = dx;
@@ -1223,6 +1213,7 @@ function buildReport(layouts: Array<{ seed: number; version: string; mapVersion:
   out('- 局数：每个组合 = 种子数 × 2 次完整互换；完整配置下每组合 12 × 2 = **24 局**（5 组合共 120 局）。');
   out('- 正式房主口径与出生点轮换：每个种子每个组合的两局都使用未经重排的真实 `buildRoundLayout(seed)` 的**首对出生点 #1/#2**：r0 为 seat0=A（#1）、seat1=B（#2）；r1 为 seat0=B（#1）、seat1=A（#2），策略与出生点完整互换（与真实两真人无 AI 的 `server.ts` 只洗牌参与者、`Match` 取原布局 #1/#2 的方式一致）。逐种子断言两局 A/B 的 `Match` 第 0 帧真实初始坐标确实互换且等于原布局 #1/#2。此前按种子奇偶交替使用 #1/#2 与 #3/#4 的混合出生点数据不作为本报告正式结论。');
   out('- 双方完全共享：无 AI 补位；相同视野半径、相同决策频率、相同 Match 移动模型（只提交移动方向，无加速/瞬移/额外能力）；不主动拾取道具，金箱在落地激活后对双方均可见（忽略 85s 预告，不蹲点）。');
+  out('- 移动与导航：当前规则下黑洞可直穿场景物，仅受 `layout.bounds` 实际地图边界限位；脚本直线前往目标，仅在连续卡滞（主要贴边界）时改走切向脱困，不做旧静态障碍避让或寻路。');
   out(`- 脚本参数：视野 ${VISION} 格（可吃目标与对手观察半径）、思考间隔 ${THINK_EVERY} 帧（${(TICK_RATE / THINK_EVERY).toFixed(1)}Hz）、危险逃离触发距离 ${THREAT_REACT_DIST} 格、价值公式 \`(score + ${VALUE_GROWTH_WEIGHT} × growthArea(size)) / (distance + ${VALUE_DIST_PAD})\`（金箱 growthArea 项按 0）。`);
   out('- 统计口径：90s = 处理完倒数 30 秒开始前的最后一帧（对照运行时配置 `CHECK_90_FRAME`），终局 = 第 `LAST_FRAME` 帧结算；`90s 落后方` 仅在 90s 双方分数不同（非并列）时定义，90s 并列局单独计数、不进入落后/反超分母；`反超` = 90s 落后方终局分数严格高于 90s 领先方；`缩小差距` = 终局落后分差小于 90s 分差（包含追平/反超）；`换冠军` = 90s 唯一领先方终局分数严格低于另一方。');
   out('- 建筑口径：`house` / `building` / `tall` / `landmark` 均为建筑；90s 与终局剩余建筑由 `Match.getEntityStates()` 活跃建筑 ID 直接统计；末 30 秒吞楼区分累计事件次数与“最初一批建筑被吞去重数”，避免再生重复或负数；首楼 = 全局第一栋被吞建筑（归属与时间），并另给双方各自首楼达成率。');
@@ -1314,7 +1305,7 @@ function buildReport(layouts: Array<{ seed: number; version: string; mapVersion:
 
   out('## 6. 双方终局胜负与脚本行为自检');
   out();
-  out('| 组合 | A胜/B胜/平 | 策略A均终分 / 策略B均终分 | 策略A均名次 / 策略B均名次 | 场均决策(两侧合计) | 场均收集决策 | 场均逃离决策 | 场均截击决策 | 场均绕障决策 | 场均有效输入帧/侧 | 规则断言异常 |');
+  out('| 组合 | A胜/B胜/平 | 策略A均终分 / 策略B均终分 | 策略A均名次 / 策略B均名次 | 场均决策(两侧合计) | 场均收集决策 | 场均逃离决策 | 场均截击决策 | 场均边界脱困决策 | 场均有效输入帧/侧 | 规则断言异常 |');
   out('| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |');
   for (const s of summaries) {
     out(`| ${s.combo.id} | ${s.winsA}/${s.winsB}/${s.tiesFinal} | ${fmt(s.meanFinalA, 0)} / ${fmt(s.meanFinalB, 0)} | ${fmt(s.meanRankA, 2)} / ${fmt(s.meanRankB, 2)} | ${fmt(s.meanDecisions, 0)} | ${fmt(s.meanCollectDecisions, 0)} | ${fmt(s.meanFleeDecisions, 1)} | ${fmt(s.meanInterceptDecisions, 1)} | ${fmt(s.meanDetourDecisions, 1)} | ${fmt(s.meanNonzeroInputFrames, 0)} | ${s.violations.length} |`);
@@ -1322,7 +1313,7 @@ function buildReport(layouts: Array<{ seed: number; version: string; mapVersion:
   out();
   const allViolations = summaries.flatMap((s) => s.violations);
   out(`- 规则断言覆盖：完成帧数 ${FRAME_COUNT}、结算帧 ${LAST_FRAME}、金箱奖励 ${GOLD_CRATE_SCORE}、互吞奖励 ${OPPONENT_EAT_SCORE}、吞楼/金箱事件与结算计数一致、输入方向归一化；异常总数：${allViolations.length}${allViolations.length ? `（${allViolations.slice(0, 8).join('；')}）` : ''}。`);
-  out('- 有效输入帧/侧为单侧在一局中有非零移动方向的帧数（满帧 2400）；截击决策为截击型脚本在可吞对手且视野内时选择追向对手的思考次数（表中按全场合计，只有截击侧可能非零）。');
+  out('- 有效输入帧/侧为单侧在一局中有非零移动方向的帧数（满帧 2400）；截击决策为截击型脚本在可吞对手且视野内时选择追向对手的思考次数（表中按全场合计，只有截击侧可能非零）；边界脱困决策为脚本连续卡滞时改走切向方向的思考次数（主要发生在地图边界）。');
   out();
 
   out('## 7. 关键对比与解读');

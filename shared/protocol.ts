@@ -91,7 +91,8 @@ export const NET_RULES = {
 } as const;
 
 /** 可玩区域（服务端以布局 bounds 为准，默认与单机一致）。 */
-export const DEFAULT_PLAY_BOUNDS = { minX: -57, maxX: 76, minZ: -47.8, maxZ: 47.8 } as const;
+/** 与 src/game/sim/layout.ts 的 PLAY_BOUNDS 保持一致（由地图/边界一致性测试守护）。 */
+export const DEFAULT_PLAY_BOUNDS = { minX: -78, maxX: 76, minZ: -66, maxZ: 66 } as const;
 export interface Bounds {
   minX: number;
   maxX: number;
@@ -176,7 +177,7 @@ export interface RespawnPointDef {
 }
 
 export interface RoundLayout {
-  /** 地图版本文本标签（如 "bh-mapgen-2"）；客户端/服务端可校验。 */
+  /** 地图版本文本标签（如 "bh-mapgen-3"）；客户端/服务端可校验。 */
   version: string;
   /** 本局地图种子（同一房间下一局更换）；与 mapSeed 相同。 */
   seed: number;
@@ -752,7 +753,7 @@ export interface MovementHole {
 }
 
 /**
- * 客户端本地预演/共享移动一步（不含与建筑的大小碰撞；服务端在移动后额外做静物推出与边界钳制）。
+ * 客户端本地预演/共享移动一步（黑洞仅受可玩边界钳制，可自由穿过场景建筑与静物，不命中即不吞食）。
  * input 为原始输入（内部归一化）。frame 为要推进到的逻辑帧号。
  */
 export function stepMovement(

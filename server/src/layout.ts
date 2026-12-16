@@ -29,6 +29,8 @@ const MIN_FAR_STATIC = 4;
 const MIN_SPAWN_DIST = 8;
 /** 双人（前两席）优先从相距足够远的公平配对中选，避免两席挤在一起或资源悬殊。 */
 const PREFERRED_FIRST_PAIR_DIST = 28;
+/** 公平配对在找不到 >=28 距离组合时的次选距离下限（仍高于既有硬性下限 24）。 */
+const FAIR_FIRST_PAIR_MIN_DIST = 24;
 const MAX_SPAWN_CANDIDATES = 8;
 
 const FILTERED_KINDS = new Set<EntityKind>(['gold', 'cargo', 'drop']);
@@ -306,10 +308,92 @@ function minDistanceTo(c: SpawnCandidate, chosen: SpawnCandidate[]): number {
   return md;
 }
 
-/** 多起点贪心 + 字典序公平目标：最大化最小近距资源，再最大化最小间距/总资源。 */
+/**
+ * 选 8 个“贴近房内中位资源”且彼此分散的候选点：
+ * - 候选硬门槛：优先 items8>=3 且 base8>=30（不足时才退回 items8>=3 / 全部候选）；
+ * - 以候选池中位数 items8 / base8 为目标，用多种确定性排序贪心构图（不筛种子）；
+ * - 评分先最小化对中位数的总偏离，再最小化房间内 items8/base8 方差，最后才看重最低资源；
+ * - 这样首对仍从公平配对里选，后 6 席随机分配时各自均值都接近房间中位水平。
+ */
 function pickBalancedSpawnSet(candidates: SpawnCandidate[], count: number, minDist: number): SpawnCandidate[] | null {
   if (candidates.length < count) return null;
-  const compareKey = (a: number[], b: number[]): number => {
+  const baseOk = candidates.filter((c) => c.base8 >= 30 && c.items8 >= 3);
+  const nearOk = candidates.filter((c) => c.items8 >= 3);
+  const pool = baseOk.length >= count ? baseOk : nearOk.length >= count ? nearOk : candidates;
+  if (pool.length < count) return null;
+  const med = (arr: number[]): number => {
+    const s = [...arr].sort((a, b) => a - b);
+    return s[Math.floor(s.length / 2)];
+  };
+  const targetItems = med(pool.map((c) => c.items8));
+  const targetBase = med(pool.map((c) => c.base8));
+  const complete: SpawnCandidate[][] = [];
+  const consider = (set: SpawnCandidate[]): void => {
+    if (set.length === count) complete.push(set);
+  };
+  const greedyFrom = (order: SpawnCandidate[]): void => {
+    const chosen: SpawnCandidate[] = [];
+    for (const c of order) {
+      if (chosen.length >= count) break;
+      if (chosen.every((p) => candidateDistance(p, c) >= minDist - 1e-9)) chosen.push(c);
+    }
+    consider(chosen);
+  };
+  for (const wBase of [0, 0.05, 0.15, 0.3]) {
+    for (const tieMode of [0, 1, 2]) {
+      const order = [...pool].sort((a, b) => {
+        const da = Math.abs(a.items8 - targetItems) * 100 + Math.abs(a.base8 - targetBase) * wBase;
+        const db = Math.abs(b.items8 - targetItems) * 100 + Math.abs(b.base8 - targetBase) * wBase;
+        if (Math.abs(da - db) > 1e-9) return da - db;
+        if (tieMode === 1) return b.richness - a.richness;
+        if (tieMode === 2) return a.x - b.x || a.z - b.z;
+        return 0;
+      });
+      greedyFrom(order);
+      greedyFrom([...order].reverse());
+    }
+  }
+  for (const anchor of pool) {
+    const order = [...pool].sort((a, b) => {
+      const da =
+        Math.abs(a.items8 - anchor.items8) * 100 +
+        Math.abs(a.base8 - anchor.base8) * 0.2 +
+        Math.abs(a.richness - anchor.richness) * 0.01;
+      const db =
+        Math.abs(b.items8 - anchor.items8) * 100 +
+        Math.abs(b.base8 - anchor.base8) * 0.2 +
+        Math.abs(b.richness - anchor.richness) * 0.01;
+      return da - db;
+    });
+    greedyFrom(order);
+  }
+  if (complete.length === 0) return null;
+  const key = (set: SpawnCandidate[]): number[] => {
+    let itMean = 0;
+    let baMean = 0;
+    for (const c of set) {
+      itMean += c.items8;
+      baMean += c.base8;
+    }
+    itMean /= count;
+    baMean /= count;
+    let itVar = 0;
+    let baVar = 0;
+    let closeIt = 0;
+    let closeBa = 0;
+    let minBase = Infinity;
+    let minRich = Infinity;
+    for (const c of set) {
+      itVar += (c.items8 - itMean) ** 2;
+      baVar += (c.base8 - baMean) ** 2;
+      closeIt += Math.abs(c.items8 - targetItems);
+      closeBa += Math.abs(c.base8 - targetBase);
+      minBase = Math.min(minBase, c.base8);
+      minRich = Math.min(minRich, c.richness);
+    }
+    return [closeIt, itVar, closeBa, baVar, -minBase, -minRich];
+  };
+  const compare = (a: number[], b: number[]): number => {
     for (let i = 0; i < Math.max(a.length, b.length); i++) {
       const av = a[i] ?? 0;
       const bv = b[i] ?? 0;
@@ -317,63 +401,8 @@ function pickBalancedSpawnSet(candidates: SpawnCandidate[], count: number, minDi
     }
     return 0;
   };
-  const setKey = (set: SpawnCandidate[]): number[] => {
-    let minRich = Infinity;
-    let minNear = Infinity;
-    let minBase = Infinity;
-    let sumRich = 0;
-    let minPair = Infinity;
-    for (const c of set) {
-      minRich = Math.min(minRich, c.richness);
-      minNear = Math.min(minNear, c.items8);
-      minBase = Math.min(minBase, c.base8);
-      sumRich += c.richness;
-    }
-    for (let i = 0; i < set.length; i++) {
-      for (let j = i + 1; j < set.length; j++) {
-        minPair = Math.min(minPair, candidateDistance(set[i], set[j]));
-      }
-    }
-    const tie = -set.reduce((acc, c) => acc + c.x * 0.001 + c.z * 0.0001, 0);
-    return [minRich, minNear, minBase, minPair, sumRich, tie];
-  };
-  let best: SpawnCandidate[] | null = null;
-  let bestKey: number[] | null = null;
-  for (let firstIdx = 0; firstIdx < candidates.length; firstIdx++) {
-    const first = candidates[firstIdx];
-    const chosen: SpawnCandidate[] = [first];
-    const used = new Set<number>([firstIdx]);
-    let failed = false;
-    while (chosen.length < count) {
-      let bestNext = -1;
-      let bestScore = -Infinity;
-      for (let i = 0; i < candidates.length; i++) {
-        if (used.has(i)) continue;
-        const c = candidates[i];
-        const md = minDistanceTo(c, chosen);
-        if (md < minDist - 1e-9) continue;
-        // 资源与间距并重：高资源候选优先，同时不要为了资源把后续席位挤进贫瘠角落。
-        const score = c.richness + 4 * Math.min(md, 40);
-        if (score > bestScore + 1e-9) {
-          bestScore = score;
-          bestNext = i;
-        }
-      }
-      if (bestNext < 0) {
-        failed = true;
-        break;
-      }
-      used.add(bestNext);
-      chosen.push(candidates[bestNext]);
-    }
-    if (failed) continue;
-    const key = setKey(chosen);
-    if (!bestKey || compareKey(key, bestKey) > 0) {
-      bestKey = key;
-      best = chosen;
-    }
-  }
-  return best;
+  complete.sort((a, b) => compare(key(a), key(b)));
+  return complete[0];
 }
 
 /**
@@ -394,15 +423,35 @@ function orderSpawnSet(set: SpawnCandidate[], seed: number): RespawnPointDef[] {
       const d = candidateDistance(set[i], set[j]);
       const a = set[i];
       const b = set[j];
-      const fair = Math.abs(a.items8 - b.items8) * 1000 + Math.abs(a.base8 - b.base8) + 0.25 * Math.abs(a.richness - b.richness);
-      // 先尽量满足分散底线（距离>=min(28, 最大可选距离)），再最小化资源差异；平局取更远。
-      const key = [d >= pairDistFloor - 1e-9 ? 0 : 1, fair, -d];
-      const better =
-        !bestKey ||
-        key[0] < bestKey[0] - 1e-9 ||
-        (Math.abs(key[0] - bestKey[0]) <= 1e-9 &&
-          (key[1] < bestKey[1] - 1e-9 || (Math.abs(key[1] - bestKey[1]) <= 1e-9 && key[2] < bestKey[2] - 1e-9)));
-      if (better) {
+      const itemsGap = Math.abs(a.items8 - b.items8);
+      const baseGap = Math.abs(a.base8 - b.base8);
+      // 近处资源相近优先：可吞数量差 <=1 且 8 格基础分差 <=30 为合格公平组合。
+      const fairOk = itemsGap <= 1 && baseGap <= 30;
+      const overPenalty = (itemsGap > 1 ? (itemsGap - 1) * 1000 : 0) + (baseGap > 30 ? (baseGap - 30) * 100 : 0);
+      const fair = overPenalty + itemsGap * 40 + baseGap + 0.25 * Math.abs(a.richness - b.richness);
+      // 配对优先级：
+      //   0) 公平合格且距离 >=28（首选，兼顾分散）；
+      //   1) 公平合格且距离 >=24（首选的合规次选，避免为了凑 28 选到不公组合）；
+      //   2) 原保底路径：先保持距离底线 min(28, 最大可达距离)，再按资源接近度选。
+      let key: number[];
+      if (fairOk && d >= PREFERRED_FIRST_PAIR_DIST - 1e-9) {
+        key = [0, fair, -d];
+      } else if (fairOk && d >= FAIR_FIRST_PAIR_MIN_DIST - 1e-9) {
+        key = [1, fair, -d];
+      } else {
+        key = [2, d >= pairDistFloor - 1e-9 ? 0 : 1, fair, -d];
+      }
+      const keyBetter = (x: number[], y: number[] | null): boolean => {
+        if (!y) return true;
+        const n = Math.max(x.length, y.length);
+        for (let k = 0; k < n; k++) {
+          const xv = x[k] ?? 0;
+          const yv = y[k] ?? 0;
+          if (Math.abs(xv - yv) > 1e-9) return xv < yv;
+        }
+        return false;
+      };
+      if (keyBetter(key, bestKey)) {
         bestKey = key;
         bestI = i;
         bestJ = j;

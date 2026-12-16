@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type { EntityDef, EntityState, SimState } from '../sim/types';
 import { GeoBag, makeSprite, VERTEX_MAT } from './geom';
 import { signTexture } from './textures';
+import { buildDistrictProp } from './districtProps';
 import {
   SIGN_BG,
   SIGN_BORDER,
@@ -324,18 +325,20 @@ export function createPropView(def: EntityDef): EntityView {
   const group = new THREE.Group();
   const bag = new GeoBag();
   const extras: THREE.Object3D[] = [];
-  switch (def.variant) {
-    case 'lamp': buildLamp(bag, def); break;
-    case 'bench': buildBench(bag, def); break;
-    case 'trash': buildTrash(bag, def); break;
-    case 'hydrant': buildHydrant(bag, def); break;
-    case 'planter': buildPlanter(bag, def); break;
-    case 'cone': buildCone(bag, def); break;
-    case 'cart': buildCart(bag, def, extras); break;
-    case 'umbrella': buildUmbrella(bag, def); break;
-    case 'sandcastle': buildSandcastle(bag, def); break;
-    case 'beachball': buildBeachball(bag, def); break;
-    default: bag.box(0.6, 0.6, 0.6, def.color, 0, 0.3, 0);
+  if (!buildDistrictProp(bag, def)) {
+    switch (def.variant) {
+      case 'lamp': buildLamp(bag, def); break;
+      case 'bench': buildBench(bag, def); break;
+      case 'trash': buildTrash(bag, def); break;
+      case 'hydrant': buildHydrant(bag, def); break;
+      case 'planter': buildPlanter(bag, def); break;
+      case 'cone': buildCone(bag, def); break;
+      case 'cart': buildCart(bag, def, extras); break;
+      case 'umbrella': buildUmbrella(bag, def); break;
+      case 'sandcastle': buildSandcastle(bag, def); break;
+      case 'beachball': buildBeachball(bag, def); break;
+      default: bag.box(0.6, 0.6, 0.6, def.color, 0, 0.3, 0);
+    }
   }
   const mesh = bag.build();
   mesh.castShadow = true;

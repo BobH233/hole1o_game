@@ -4,6 +4,7 @@ import type {
   RouteDef,
   Vec2,
 } from './types';
+import { MAP_ZONE_RECTS, zonePointInRect } from './zones';
 
 // ---------------------------------------------------------------------------
 // Static world skeleton: coastline, road network, blocks, routes and stable IDs.
@@ -63,15 +64,85 @@ export const ROADS_Z = [
 
 export const VIEW_WORLD = {
   city: { x0: -74, x1: 58.4, z0: -62, z1: 62 },
-  boardwalk: { x0: 58.4, x1: 68.6, z0: -56, z1: 56, y: 0.13 },
-  beach: { x0: 68.6, x1: 81.5, z0: -59, z1: 59, y: 0.055 },
+  boardwalk: { x0: 58.4, x1: 68.6, z0: -66.5, z1: 66.5, y: 0.13 },
+  beach: { x0: 68.6, x1: 76, z0: -66.5, z1: 66.5, y: 0.055 },
   pier: { x: 72, z: 35.2, r: 5.8, y: 0.23 },
   ocean: { x0: 80.6, x1: 260, z0: -170, z1: 170, y: -0.14 },
   /** Deliberately larger than the logical playable circle so no edge is ever visible. */
   backdrop: { x0: -170, x1: 260, z0: -170, z1: 170 },
 };
 
-export const PLAY_BOUNDS = { minX: -57, maxX: 76, minZ: -47.8, maxZ: 47.8 };
+/**
+ * Playable field: the street grid plus the enterable outer park ring on the west/north/south
+ * and the existing boardwalk/beach strip on the east. The coast bound (maxX) is unchanged.
+ */
+export const PLAY_BOUNDS = { minX: -78, maxX: 76, minZ: -66, maxZ: 66 };
+
+/** Boundary wall specification: continuous toy-city wall with its foot shifted outward from the
+ * actual clamp line (initial hole radius 0.92 + view margin) and a light stone plinth filling
+ * the band from PLAY_BOUNDS to the wall inner face. */
+export const BOUNDARY_WALL = { gap: 1.12, thickness: 0.46, height: 0.8 } as const;
+
+/** Disjoint outer-park lawn pieces (top y = 0.015), shared by the renderer and layout tests. */
+export const OUTER_PARK_GROUND = {
+  west: { x0: -78.5, x1: -58, z0: -66.5, z1: 66.5 },
+  north: { x0: -58, x1: 58.4, z0: -66.5, z1: -48 },
+  south: { x0: -58, x1: 58.4, z0: 48, z1: 66.5 },
+} as const;
+
+/** Disjoint cream walking-loop pieces around the outer park (top y = 0.017). */
+export const OUTER_PARK_PATHS = {
+  west: { x0: -60.95, x1: -58.85, z0: -50.25, z1: 50.25 },
+  north: { x0: -58.85, x1: 58.4, z0: -50.25, z1: -48.15 },
+  south: { x0: -58.85, x1: 58.4, z0: 48.15, z1: 50.25 },
+} as const;
+
+export interface OuterParkTreeSpec {
+  x: number;
+  z: number;
+  variant: 'tree_round' | 'tree_cone' | 'tree_blossom';
+  color: string;
+  color2: string;
+  size: number;
+  score: number;
+}
+
+const OUTER_TREE_PALETTES: ReadonlyArray<readonly [string, string]> = [
+  ['#55c96b', '#8ce17a'],
+  ['#2fb98f', '#63d9b4'],
+  ['#ff9cc2', '#ffd0e2'],
+  ['#7bcf68', '#b7ed8e'],
+  ['#38c4a0', '#7ee3c5'],
+];
+
+function makeOuterParkTree(x: number, z: number, kind: number): OuterParkTreeSpec {
+  const pal = OUTER_TREE_PALETTES[kind % OUTER_TREE_PALETTES.length];
+  const variant: OuterParkTreeSpec['variant'] =
+    kind % 3 === 1 ? 'tree_cone' : kind % 5 === 2 ? 'tree_blossom' : 'tree_round';
+  return {
+    x,
+    z,
+    variant,
+    color: pal[0],
+    color2: pal[1],
+    size: variant === 'tree_blossom' ? 1.05 : variant === 'tree_round' ? 1.1 : 1.15,
+    score: variant === 'tree_blossom' ? 30 : 36,
+  };
+}
+
+/**
+ * Fixed outer-park trees (26): same positions, colours and cone/round/blossom mix as the old
+ * non-eatable backdrop treeline, emitted by mapgen as real edible tree entities.
+ */
+export const OUTER_PARK_TREES: OuterParkTreeSpec[] = (() => {
+  const out: OuterParkTreeSpec[] = [];
+  const westZ = [-53, -45, -37, -19, -11, 10, 18, 35, 43, 51];
+  westZ.forEach((z, i) => out.push(makeOuterParkTree(-64.2 - (i % 2) * 2.2, z, i)));
+  const tbX = [-54, -45, -28, -16, 15, 27, 44, 54];
+  tbX.forEach((x, i) => out.push(makeOuterParkTree(x, -53.6 - (i % 2) * 3.4, i + 1)));
+  tbX.forEach((x, i) => out.push(makeOuterParkTree(x, 53.6 + (i % 2) * 3.4, i + 3)));
+  return out;
+})();
 
 export const PIER_CENTER = { x: 72, z: 35.2, r: 5.8 };
 
@@ -84,13 +155,17 @@ export function pointInBlock(x: number, z: number): BlockDef | null {
   return null;
 }
 
+export type PlayableGroundKind = 'block' | 'road' | 'pier' | 'boardwalk' | 'beach' | 'zone' | 'outerLawn' | 'outerPath' | 'cityApron';
+
 /** Height of the visible top surface at a world position. */
 export function surfaceY(x: number, z: number): number {
   if (pointInBlock(x, z)) return BLOCK_TOP_Y;
   const p = VIEW_WORLD.pier;
   if (Math.hypot(x - p.x, z - p.z) <= p.r + 0.05) return p.y;
-  if (x >= 58.4 && x <= 68.6 && Math.abs(z) <= 56) return VIEW_WORLD.boardwalk.y;
-  if (x > 68.6 && x < 81.5 && Math.abs(z) < 59) return VIEW_WORLD.beach.y;
+  const bw = VIEW_WORLD.boardwalk;
+  if (x >= bw.x0 && x <= bw.x1 && z >= bw.z0 && z <= bw.z1) return bw.y;
+  const be = VIEW_WORLD.beach;
+  if (x > be.x0 && x <= be.x1 && z >= be.z0 && z <= be.z1) return be.y;
   for (const r of ROADS_X) {
     if (x >= r.x0 && x <= r.x1 && z >= r.z0 && z <= r.z1) return 0.035;
   }
@@ -99,6 +174,38 @@ export function surfaceY(x: number, z: number): number {
   }
   if (x < 58.4) return 0.02;
   return 0.03;
+}
+
+/**
+ * Which rendered ground surface covers a world point (null means a gap over the backdrop).
+ * Mirrors the ground pieces built in render/baseWorld.ts; used by map/boundary regression tests.
+ */
+export function playableGroundKind(x: number, z: number): PlayableGroundKind | null {
+  if (pointInBlock(x, z)) return 'block';
+  const p = VIEW_WORLD.pier;
+  if (Math.hypot(x - p.x, z - p.z) <= p.r + 0.05) return 'pier';
+  const bw = VIEW_WORLD.boardwalk;
+  if (x >= bw.x0 && x <= bw.x1 && z >= bw.z0 && z <= bw.z1) return 'boardwalk';
+  const be = VIEW_WORLD.beach;
+  if (x > be.x0 && x <= be.x1 && z >= be.z0 && z <= be.z1) return 'beach';
+  for (const r of ROADS_X) {
+    if (x >= r.x0 && x <= r.x1 && z >= r.z0 && z <= r.z1) return 'road';
+  }
+  for (const r of ROADS_Z) {
+    if (x >= r.x0 && x <= r.x1 && z >= -58 && z <= 58) return 'road';
+  }
+  for (const r of [OUTER_PARK_PATHS.west, OUTER_PARK_PATHS.north, OUTER_PARK_PATHS.south]) {
+    if (x >= r.x0 && x <= r.x1 && z >= r.z0 && z <= r.z1) return 'outerPath';
+  }
+  for (const r of Object.values(MAP_ZONE_RECTS)) {
+    if (zonePointInRect(r, x, z)) return 'zone';
+  }
+  for (const r of [OUTER_PARK_GROUND.west, OUTER_PARK_GROUND.north, OUTER_PARK_GROUND.south]) {
+    if (x >= r.x0 && x <= r.x1 && z >= r.z0 && z <= r.z1) return 'outerLawn';
+  }
+  const city = VIEW_WORLD.city;
+  if (x >= city.x0 && x <= city.x1 && z >= city.z0 && z <= city.z1) return 'cityApron';
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -158,21 +265,32 @@ const PED_ROUTES: Record<string, RouteInternal> = {
   ped_loop_west_x: rectRoute('ped_loop_west_x', -41.8, -5.4, -30.2, 5.4),
   ped_loop_north: rectRoute('ped_loop_north', -5.8, -31.4, 5.8, -20.6),
   ped_loop_south: rectRoute('ped_loop_south', -5.8, 20.6, 5.8, 31.4),
+  // Outer park promenades (enterable lawn ring): each loop stays clear of tree trunks,
+  // parked/moving lanes, road-end planters and the boundary hedges.
+  ped_loop_outer_south_w: rectRoute('ped_loop_outer_south_w', -31.5, 51.6, -6, 55.2),
+  ped_loop_outer_south_e: rectRoute('ped_loop_outer_south_e', 5.8, 51.6, 31.6, 55.2),
+  ped_loop_outer_north_w: rectRoute('ped_loop_outer_north_w', -31.5, -55.2, -6, -51.6),
+  ped_loop_outer_north_e: rectRoute('ped_loop_outer_north_e', 5.8, -55.2, 31.6, -51.6),
+  ped_loop_outer_west_s: rectRoute('ped_loop_outer_west_s', -61.4, 30.5, -59.2, 56.5),
+  ped_loop_outer_west_c: rectRoute('ped_loop_outer_west_c', -61.4, -21.5, -59.2, -5.5),
+  ped_loop_outer_west_n: rectRoute('ped_loop_outer_west_n', -61.4, -56.5, -59.2, -30.5),
 };
 
 // Car lanes. Right-hand traffic: vertical avenues keep southbound (+Z) on the west
 // half and northbound (-Z) on the east half, leaving outer kerb strips for parking.
+// West/north/south route ends tuck right up to the outer-park boundary planters so traffic
+// wraps at the visible edge instead of popping in/out mid-park.
 const CAR_ROUTES: Record<string, RouteInternal> = {
-  car_main_e1: lineRoute('car_main_e1', -66, 1.3, 57.6, 1.3),
-  car_main_e2: lineRoute('car_main_e2', -66, 2.75, 57.6, 2.75),
-  car_main_w1: lineRoute('car_main_w1', 57.6, -1.3, -66, -1.3),
-  car_main_w2: lineRoute('car_main_w2', 57.6, -2.75, -66, -2.75),
-  car_center_s: lineRoute('car_center_s', -1.4, -51.5, -1.4, 51.5),
-  car_center_n: lineRoute('car_center_n', 1.4, 51.5, 1.4, -51.5),
-  car_east_s: lineRoute('car_east_s', 34.9, -51.5, 34.9, 51.5),
-  car_east_n: lineRoute('car_east_n', 37.1, 51.5, 37.1, -51.5),
-  car_west_s: lineRoute('car_west_s', -37.1, -51.5, -37.1, 51.5),
-  car_west_n: lineRoute('car_west_n', -34.9, 51.5, -34.9, -51.5),
+  car_main_e1: lineRoute('car_main_e1', -66.78, 1.3, 57.6, 1.3),
+  car_main_e2: lineRoute('car_main_e2', -66.78, 2.75, 57.6, 2.75),
+  car_main_w1: lineRoute('car_main_w1', 57.6, -1.3, -66.78, -1.3),
+  car_main_w2: lineRoute('car_main_w2', 57.6, -2.75, -66.78, -2.75),
+  car_center_s: lineRoute('car_center_s', -1.4, -56.8, -1.4, 56.8),
+  car_center_n: lineRoute('car_center_n', 1.4, 56.8, 1.4, -56.8),
+  car_east_s: lineRoute('car_east_s', 34.9, -56.8, 34.9, 56.8),
+  car_east_n: lineRoute('car_east_n', 37.1, 56.8, 37.1, -56.8),
+  car_west_s: lineRoute('car_west_s', -37.1, -56.8, -37.1, 56.8),
+  car_west_n: lineRoute('car_west_n', -34.9, 56.8, -34.9, -56.8),
 };
 
 const ALL_ROUTES = new Map<string, RouteInternal>();
@@ -307,7 +425,22 @@ export const HOLE_DEFS: HoleDef[] = [
   },
 ];
 
-/** Pedestrian route distribution (stable IDs ped_001..ped_029 follow this order). */
+/**
+ * Pedestrian initial start position must stay at least this far from every reserved
+ * spawn point (single-player hole spawns, server respawn pool and friend-room candidates),
+ * so a hole that spawns and never moves cannot swallow a ped on frame 0 or on ped respawn,
+ * and newly spawned peds do not immediately startle. Routes/flee behaviour are unchanged.
+ */
+export const PED_SPAWN_CLEARANCE = 4.5;
+
+/** Minimum centre spacing between any two pedestrians at frame 0 (cross-route included). */
+export const PED_START_MIN_SPACING = 0.65;
+
+/**
+ * Pedestrian route distribution. The original 17 entries keep stable IDs ped_001..ped_029;
+ * density-boost entries appended below continue sequentially (ped_030+) on long/1-2-person
+ * routes, shopping corridors, the boardwalk and the new outer-park promenade loops.
+ */
 export const PED_ROUTE_PLAN: Array<{ routeId: string; count: number }> = [
   { routeId: 'ped_loop_b2', count: 2 },
   { routeId: 'ped_loop_c2', count: 2 },
@@ -326,6 +459,28 @@ export const PED_ROUTE_PLAN: Array<{ routeId: string; count: number }> = [
   { routeId: 'ped_loop_west_x', count: 2 },
   { routeId: 'ped_loop_north', count: 1 },
   { routeId: 'ped_loop_south', count: 1 },
+  // Density phase: extra pedestrians on existing city routes (stable old IDs unchanged).
+  { routeId: 'ped_loop_b2', count: 1 },
+  { routeId: 'ped_loop_c2', count: 1 },
+  { routeId: 'ped_loop_park', count: 1 },
+  { routeId: 'ped_loop_center', count: 1 },
+  { routeId: 'ped_loop_c1', count: 1 },
+  { routeId: 'ped_loop_d2', count: 1 },
+  { routeId: 'ped_loop_c4', count: 1 },
+  { routeId: 'ped_loop_d4', count: 1 },
+  { routeId: 'ped_loop_d1', count: 1 },
+  { routeId: 'ped_loop_a3', count: 1 },
+  { routeId: 'ped_loop_east_x', count: 1 },
+  { routeId: 'ped_loop_west_x', count: 1 },
+  { routeId: 'ped_loop_boardwalk', count: 1 },
+  // New outer-park pedestrian loops.
+  { routeId: 'ped_loop_outer_south_w', count: 2 },
+  { routeId: 'ped_loop_outer_south_e', count: 2 },
+  { routeId: 'ped_loop_outer_north_w', count: 2 },
+  { routeId: 'ped_loop_outer_north_e', count: 2 },
+  { routeId: 'ped_loop_outer_west_s', count: 1 },
+  { routeId: 'ped_loop_outer_west_c', count: 1 },
+  { routeId: 'ped_loop_outer_west_n', count: 1 },
 ];
 
 /** Moving traffic plan (stable IDs car_001..car_010 follow this order). */
@@ -364,6 +519,19 @@ export const STREET_LAMPS: Array<[number, number]> = [
   [-31.7, 4.85], [-5.0, 4.85], [5.0, 4.85], [31.7, 4.85], [40.3, 4.85], [56.8, 4.85],
   [-25.8, -29.86], [-11.0, -29.86], [-26.2, 29.86], [-11.7, 29.86], [9.9, 29.86], [27.2, 29.86],
   ...[-43, -31, -19, -7, 5, 17, 29, 43].map((z) => [59.95, z] as [number, number]),
+];
+
+/**
+ * Central-opening cone chains (4 cardinal spokes × 3 small cones). The first cone of each
+ * spoke sits near the intersection edge (<5m from the centre spawn), the rest run front-to-back
+ * on the double-yellow median beyond the zebra crossing (all within a straight 10m walk).
+ * Median strips are clear of every moving-car lane and all zebra/pedestrian crossings.
+ */
+export const CENTRAL_OPENING_CONES: ReadonlyArray<{ x: number; z: number }> = [
+  { x: 3.7, z: 0 }, { x: 7.6, z: 0 }, { x: 8.45, z: 0 },
+  { x: -3.7, z: 0 }, { x: -7.6, z: 0 }, { x: -8.45, z: 0 },
+  { x: 0, z: -3.84 }, { x: 0, z: -7.2 }, { x: 0, z: -8.8 },
+  { x: 0, z: 3.84 }, { x: 0, z: 7.2 }, { x: 0, z: 8.8 },
 ];
 
 /** Route helper used by the generator: entity defs carrying route data. */

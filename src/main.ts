@@ -35,6 +35,8 @@ import type { EntityDef, GameMode, HoleState, MapLayout, PickupType, SimEvent, S
 import { GameRenderer, type RenderQuality } from './game/render/renderer';
 import { preloadCanvasFonts } from './game/render/textures';
 import { GameUI } from './game/ui';
+import { createNearbyProjection } from './game/nearby';
+import { createMinimap } from './game/minimap';
 import {
   LobbyUI,
   OnlineSession,
@@ -86,6 +88,8 @@ async function boot(): Promise<void> {
   const audio = new AudioEngine();
   const input = new InputController(canvas);
   const ui = new GameUI();
+  const nearbyProjection = createNearbyProjection(renderer);
+  const minimap = createMinimap();
   let records: Records = loadRecords();
   let selectedMode: GameMode = 'race';
   let appPhase: AppPhase = 'menu';
@@ -163,6 +167,8 @@ async function boot(): Promise<void> {
     const w = appEl.clientWidth || window.innerWidth;
     const h = appEl.clientHeight || window.innerHeight;
     renderer.resize(w, h);
+    ui.invalidateNearbyLayout();
+    minimap.invalidateLayout();
   };
   resize();
   renderer.setQuality(fixedQuality ?? 'high');
@@ -312,7 +318,7 @@ async function boot(): Promise<void> {
     const pickups = layout.pickups.map((p) => ({ ...p }));
     const goldSpawns = Array.isArray(layout.goldSpawns) ? layout.goldSpawns : [];
     return {
-      version: typeof layout.mapVersion === 'number' ? layout.mapVersion : 2,
+      version: typeof layout.mapVersion === 'number' ? layout.mapVersion : MAPGEN_VERSION,
       mapSeed: (typeof layout.mapSeed === 'number' ? layout.mapSeed : layout.seed) >>> 0,
       entities,
       entityMap,
@@ -409,6 +415,7 @@ async function boot(): Promise<void> {
     setOnlineControlsActive(false);
     clearPendingPopup();
     renderer.setOnlineGoldPreview(null);
+    minimap.reset();
     if (wasOnline || appPhase !== 'menu') {
       audio.setPaused(false);
       audio.setBgmRunning(false);
@@ -439,6 +446,7 @@ async function boot(): Promise<void> {
 
   function handleOnlineRoundStart(_info: OnlineRoundInfo): void {
     // Round UI/renderer setup is driven lazily by the first display frame of the match.
+    minimap.reset();
   }
 
   function handleOnlineRoundEnd(_result: OnlineResultView): void {
@@ -477,6 +485,7 @@ async function boot(): Promise<void> {
     onlineResultShownFor = frame.roundId;
     clearPendingPopup();
     onlinePauseOpen = false;
+    minimap.hide();
     setOnlineControlsActive(false);
     ui.hideOnlinePause();
     ui.showOnlineBackdropResult();
@@ -492,6 +501,7 @@ async function boot(): Promise<void> {
     if (view.phase !== 'playing' || view.connection !== 'connected' || !av || av.phase !== 'playing') return;
     onlinePauseOpen = true;
     clearPendingPopup();
+    minimap.hide();
     setOnlineControlsActive(false);
     const score = av.holes[av.you.playerId]?.score ?? 0;
     const roomCode = av.roomId ?? view.room?.code ?? '';
@@ -522,6 +532,7 @@ async function boot(): Promise<void> {
 
   function leaveOnlineMatch(): void {
     if (onlinePauseOpen) closeOnlinePause(false, false);
+    minimap.hide();
     setOnlineControlsActive(false);
     audio.uiClick();
     online.leaveRoom();
@@ -529,7 +540,71 @@ async function boot(): Promise<void> {
     lobby.show();
   }
 
-  function handleOnlineFrame(frame: OnlineDisplayFrame, dt: number): void {
+  /** Nearby off-screen player arrows: live online play only, self alive, latest authoritative AI flags. */
+  function syncNearbyMarkers(frame: OnlineDisplayFrame | null): void {
+    if (!frame) {
+      ui.clearNearbyMarkers();
+      return;
+    }
+    const view = online.getViewState();
+    const av = online.getAuthoritativeView();
+    const active =
+      onlineInLiveUi &&
+      !onlinePauseOpen &&
+      frame.phase === 'playing' &&
+      !frame.spectator &&
+      view.phase === 'playing' &&
+      view.connection === 'connected' &&
+      Boolean(av && av.phase === 'playing' && !av.you.spectator && av.matchId === frame.roundId);
+    if (!active || !av) {
+      ui.clearNearbyMarkers();
+      return;
+    }
+    const selfHole = frame.sim.holes.find((h) => h.id === frame.selfHoleId);
+    if (!selfHole || !selfHole.alive) {
+      ui.clearNearbyMarkers();
+      return;
+    }
+    ui.updateNearbyMarkers({
+      roundId: frame.roundId,
+      selfHoleId: frame.selfHoleId,
+      seats: frame.seats,
+      holes: frame.sim.holes,
+      isAiControlled: (id) => av.holes[id]?.aiControlled === true,
+      projection: nearbyProjection,
+    });
+  }
+
+  /** Global minimap in online play: live connected human play only (no spectator/reconnect/pause/result). */
+  function syncOnlineMinimap(frame: OnlineDisplayFrame, layout: MapLayout | null, now: number): void {
+    const view = online.getViewState();
+    const av = online.getAuthoritativeView();
+    const active =
+      onlineInLiveUi &&
+      !onlinePauseOpen &&
+      frame.phase === 'playing' &&
+      !frame.spectator &&
+      view.phase === 'playing' &&
+      view.connection === 'connected' &&
+      Boolean(av && av.phase === 'playing' && !av.you.spectator && av.matchId === frame.roundId);
+    if (!active || !av || !layout) {
+      minimap.hide();
+      return;
+    }
+    const bounds = frame.map?.bounds ?? av.layout?.bounds ?? PLAY_BOUNDS;
+    minimap.updateOnline(
+      now,
+      frame.sim,
+      layout,
+      bounds,
+      frame.selfHoleId,
+      frame.seats,
+      av.holes,
+      !frame.goldActive && frame.goldPreview != null,
+    );
+  }
+
+  function handleOnlineFrame(frame: OnlineDisplayFrame, dt: number, now: number): void {
     onlineInLiveUi = true;
     activeSim = frame.sim;
     const layout = currentOnlineLayout(frame);
@@ -552,6 +627,8 @@ async function boot(): Promise<void> {
 
     if (ended) {
       setOnlineControlsActive(false);
+      ui.clearNearbyMarkers();
+      minimap.hide();
       if (frame.result) showOnlineResultOnce(frame);
       else ui.showOnlineBackdropResult();
       audio.tick();
@@ -573,6 +650,8 @@ async function boot(): Promise<void> {
         connection: view.connection,
         spectator: frame.spectator,
       });
+      syncOnlineMinimap(frame, layout, now);
+      syncNearbyMarkers(frame);
       audio.tick();
       adaptQuality(dt);
     }
@@ -610,6 +689,7 @@ async function boot(): Promise<void> {
     selectedMode = mode;
     audio.unlock();
     sim.reset(mode, 'playing', opts);
+    minimap.reset();
     appPhase = 'playing';
     accumulator = 0;
     lastFrame = performance.now();
@@ -641,6 +721,7 @@ async function boot(): Promise<void> {
     if (onlineInLiveUi || online.hasRound()) return;
     clearPendingPopup();
     appPhase = 'paused';
+    minimap.hide();
     input.setEnabled(false);
     input.clear();
     ui.hideJoystick();
@@ -707,6 +788,7 @@ async function boot(): Promise<void> {
     audio.uiClick();
     appPhase = 'menu';
     selectedMode = sim.state.mode;
+    minimap.reset();
     sim.reset(selectedMode, 'ready');
     renderer.setLayout(sim.layout);
     renderer.loadRound(sim.state, sim.layout);
@@ -737,6 +819,7 @@ async function boot(): Promise<void> {
   function finalizeRound(result: NonNullable<SimState['result']>): void {
     if (appPhase === 'result') return;
     clearPendingPopup();
+    minimap.hide();
     appPhase = 'result';
     startToastToken += 1;
     input.setEnabled(false);
@@ -990,7 +1073,7 @@ async function boot(): Promise<void> {
     // Online rounds (live or ended backdrop) own the screen whenever the server session has a view.
     const onlineFrame = online.sampleDisplay(now);
     if (onlineFrame) {
-      handleOnlineFrame(onlineFrame, dt);
+      handleOnlineFrame(onlineFrame, dt, now);
       return;
     }
     if (onlineInLiveUi) {
@@ -1039,6 +1122,7 @@ async function boot(): Promise<void> {
       if (appPhase === 'playing') {
         updateLandmarkPointers(sim.state);
         ui.updateHud(sim.state, records);
+        minimap.updateSingle(now, sim.state, sim.layout, PLAY_BOUNDS);
         adaptQuality(dt);
       }
       return;
@@ -1183,6 +1267,7 @@ async function boot(): Promise<void> {
     ui,
     online,
     lobby,
+    minimap,
     debug,
     startRound,
     pauseGame,

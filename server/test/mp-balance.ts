@@ -6,6 +6,8 @@
 // 边界：
 // - 只读调用真实 server/src/layout.ts 的 buildRoundLayout(seed) 与 server/src/match.ts 的 Match，
 //   调用方式与服务端一致：每帧把脚本真人的方向输入传给 Match.stepFrame，不改任何生产状态/数值/规则。
+// - 移动模型：当前黑洞可自由穿过场景物，仅受 layout.bounds 实际地图边界限位；脚本只按边界钳制、
+//   直线前往目标并处理边界卡滞，不做旧静态障碍避让或 A* 寻路。
 // - 真人席位由确定性输入脚本占据（有限视野、有限思考频率、只发送移动方向），与 AI 补位严格区分；
 //   脚本结果不是真人玩家数据，也不据此报告真人胜率。
 // - 输出：重写 docs/mp-balance.md（完整报告），原始 JSON 写到系统临时目录。
@@ -207,281 +209,46 @@ function compRanks(scores: number[]): number[] {
 }
 
 // ---------------------------------------------------------------------------
-// 静态地图导航（仅由 buildRoundLayout 的公开布局数据构建；不复制生成器）
+// 地图边界导航（黑洞可自由穿过场景物，仅受 layout.bounds 实际边界限位）
 // ---------------------------------------------------------------------------
-
-interface SolidObstacle {
-  id: string;
-  x: number;
-  z: number;
-  solidR: number;
-  size: number;
-}
 
 interface Waypoint {
   x: number;
   z: number;
 }
 
-class NumHeap {
-  private f: number[] = [];
-  private v: number[] = [];
-  get size(): number {
-    return this.v.length;
-  }
-  clear(): void {
-    this.f.length = 0;
-    this.v.length = 0;
-  }
-  push(f: number, v: number): void {
-    const fs = this.f;
-    const vs = this.v;
-    let i = vs.length;
-    fs.push(f);
-    vs.push(v);
-    while (i > 0) {
-      const p = (i - 1) >> 1;
-      if (fs[p] <= f) break;
-      fs[i] = fs[p];
-      vs[i] = vs[p];
-      i = p;
-    }
-    fs[i] = f;
-    vs[i] = v;
-  }
-  pop(): number {
-    const fs = this.f;
-    const vs = this.v;
-    const top = vs[0];
-    const lastF = fs.pop()!;
-    const lastV = vs.pop()!;
-    const n = vs.length;
-    if (n > 0) {
-      let i = 0;
-      while (true) {
-        let c = i * 2 + 1;
-        if (c >= n) break;
-        if (c + 1 < n && fs[c + 1] < fs[c]) c += 1;
-        if (fs[c] >= lastF) break;
-        fs[i] = fs[c];
-        vs[i] = vs[c];
-        i = c;
-      }
-      fs[i] = lastF;
-      vs[i] = lastV;
-    }
-    return top;
-  }
-}
-
 export class LayoutNav {
   readonly layout: RoundLayout;
   readonly bounds: RoundLayout['bounds'];
-  readonly obstacles: SolidObstacle[];
-  readonly cell = 2.0;
-  readonly bin = 4.0;
-  private readonly cols: number;
-  private readonly rows: number;
-  private readonly grids = new Map<number, Uint8Array>();
-  private readonly bins = new Map<string, SolidObstacle[]>();
-  private readonly gScore: Float32Array;
-  private readonly came: Int32Array;
-  private readonly seen: Uint32Array;
-  private readonly closed: Uint32Array;
-  private searchId = 0;
-  private readonly heap = new NumHeap();
 
   constructor(layout: RoundLayout) {
     this.layout = layout;
     this.bounds = layout.bounds;
-    const b = layout.bounds;
-    this.cols = Math.max(1, Math.floor((b.maxX - b.minX) / this.cell));
-    this.rows = Math.max(1, Math.floor((b.maxZ - b.minZ) / this.cell));
-    const n = this.cols * this.rows;
-    this.gScore = new Float32Array(n);
-    this.came = new Int32Array(n);
-    this.seen = new Uint32Array(n);
-    this.closed = new Uint32Array(n);
-    this.obstacles = layout.entities
-      .filter((d) => d.solidR > 0 && d.kind !== 'gold' && !d.routeId)
-      .map((d) => ({ id: d.id, x: d.x, z: d.z, solidR: d.solidR, size: d.size }));
-    for (const o of this.obstacles) {
-      const reach = o.solidR + MAX_RADIUS * 0.38 + 0.3;
-      const c0 = Math.floor((o.x - reach - b.minX) / this.bin);
-      const c1 = Math.floor((o.x + reach - b.minX) / this.bin);
-      const r0 = Math.floor((o.z - reach - b.minZ) / this.bin);
-      const r1 = Math.floor((o.z + reach - b.minZ) / this.bin);
-      for (let rr = r0; rr <= r1; rr++) {
-        for (let cc = c0; cc <= c1; cc++) {
-          const key = `${cc},${rr}`;
-          let list = this.bins.get(key);
-          if (!list) {
-            list = [];
-            this.bins.set(key, list);
-          }
-          list.push(o);
-        }
-      }
-    }
   }
 
-  private bucketAt(x: number, z: number): SolidObstacle[] | undefined {
-    const cc = Math.floor((x - this.bounds.minX) / this.bin);
-    const rr = Math.floor((z - this.bounds.minZ) / this.bin);
-    return this.bins.get(`${cc},${rr}`);
-  }
-
-  /** 从 (x,z) 沿单位方向 (dx,dz) 未被静态不可吞障碍阻挡的自由长度（上限 maxDist）。 */
-  rayFree(x: number, z: number, dx: number, dz: number, maxDist: number, r: number): number {
-    const step = 0.4;
+  /** 将坐标钳制到实际地图边界内。 */
+  clamp(x: number, z: number): Waypoint {
     const b = this.bounds;
-    for (let d = step; d <= maxDist + EPS; d += step) {
-      const px = x + dx * d;
-      const pz = z + dz * d;
-      if (px < b.minX + 0.2 || px > b.maxX - 0.2 || pz < b.minZ + 0.2 || pz > b.maxZ - 0.2) {
-        return Math.max(0, d - step);
-      }
-      const list = this.bucketAt(px, pz);
-      if (!list) continue;
-      for (const o of list) {
-        if (o.size <= r * EAT_RATIO + EPS) continue; // 可吞目标不阻挡
-        const rr = o.solidR + r * 0.38 + 0.15;
-        const ex = px - o.x;
-        const ez = pz - o.z;
-        if (ex * ex + ez * ez < rr * rr) return Math.max(0, d - step);
-      }
-    }
-    return maxDist;
-  }
-
-  private gridFor(r: number): Uint8Array {
-    const bucket = Math.max(0, Math.floor(r * 4));
-    const cached = this.grids.get(bucket);
-    if (cached) return cached;
-    const rUsed = Math.max(NET_START_RADIUS, bucket / 4);
-    const blocked = new Uint8Array(this.cols * this.rows);
-    const b = this.bounds;
-    for (const o of this.obstacles) {
-      if (o.size <= rUsed * EAT_RATIO + EPS) continue;
-      const R = o.solidR + rUsed * 0.38 + 0.5;
-      const c0 = Math.max(0, Math.floor((o.x - R - b.minX) / this.cell));
-      const c1 = Math.min(this.cols - 1, Math.floor((o.x + R - b.minX) / this.cell));
-      const r0 = Math.max(0, Math.floor((o.z - R - b.minZ) / this.cell));
-      const r1 = Math.min(this.rows - 1, Math.floor((o.z + R - b.minZ) / this.cell));
-      for (let rr = r0; rr <= r1; rr++) {
-        for (let cc = c0; cc <= c1; cc++) {
-          const cx = b.minX + (cc + 0.5) * this.cell;
-          const cz = b.minZ + (rr + 0.5) * this.cell;
-          const ex = cx - o.x;
-          const ez = cz - o.z;
-          if (ex * ex + ez * ez <= R * R) blocked[rr * this.cols + cc] = 1;
-        }
-      }
-    }
-    this.grids.set(bucket, blocked);
-    return blocked;
-  }
-
-  private cellOf(x: number, z: number): { c: number; r: number } {
-    const c = Math.min(this.cols - 1, Math.max(0, Math.floor((x - this.bounds.minX) / this.cell)));
-    const r = Math.min(this.rows - 1, Math.max(0, Math.floor((z - this.bounds.minZ) / this.cell)));
-    return { c, r };
-  }
-
-  private nearestFreeCell(c0: number, r0: number, blocked: Uint8Array, maxRing: number): number {
-    const inBounds = (c: number, r: number) => c >= 0 && c < this.cols && r >= 0 && r < this.rows;
-    if (inBounds(c0, r0) && !blocked[r0 * this.cols + c0]) return r0 * this.cols + c0;
-    let best = -1;
-    let bestD = Infinity;
-    for (let rr = Math.max(0, r0 - maxRing); rr <= Math.min(this.rows - 1, r0 + maxRing); rr++) {
-      for (let cc = Math.max(0, c0 - maxRing); cc <= Math.min(this.cols - 1, c0 + maxRing); cc++) {
-        if (blocked[rr * this.cols + cc]) continue;
-        const d = (cc - c0) * (cc - c0) + (rr - r0) * (rr - r0);
-        if (d < bestD) {
-          bestD = d;
-          best = rr * this.cols + cc;
-        }
-      }
-    }
-    return best;
-  }
-
-  /** 粗网格 A*（2 格）寻路；返回路径点（含最终目标点），不可达返回 null。 */
-  findPath(sx: number, sz: number, tx: number, tz: number, r: number): Waypoint[] | null {
-    const b = this.bounds;
-    const ctx = Math.min(b.maxX, Math.max(b.minX, tx));
-    const ctz = Math.min(b.maxZ, Math.max(b.minZ, tz));
-    const blocked = this.gridFor(r);
-    const sc = this.cellOf(sx, sz);
-    const gc = this.cellOf(ctx, ctz);
-    const start = this.nearestFreeCell(sc.c, sc.r, blocked, 2);
-    const goal = this.nearestFreeCell(gc.c, gc.r, blocked, 3);
-    if (start < 0 || goal < 0) return null;
-    if (start === goal) return [{ x: ctx, z: ctz }];
-    const cols = this.cols;
-    const rows = this.rows;
-    const id = ++this.searchId;
-    const heap = this.heap;
-    heap.clear();
-    const gr = Math.floor(goal / cols);
-    const gcc = goal % cols;
-    const h = (node: number) => {
-      const nr = Math.floor(node / cols);
-      const nc = node % cols;
-      const dx = Math.abs(nc - gcc);
-      const dz = Math.abs(nr - gr);
-      return Math.max(dx, dz) + 0.41421356 * Math.min(dx, dz);
+    return {
+      x: Math.min(b.maxX, Math.max(b.minX, x)),
+      z: Math.min(b.maxZ, Math.max(b.minZ, z)),
     };
-    this.gScore[start] = 0;
-    this.came[start] = -1;
-    this.seen[start] = id;
-    heap.push(h(start), start);
-    let found = false;
-    let expanded = 0;
-    while (heap.size > 0) {
-      const node = heap.pop();
-      if (this.closed[node] === id) continue;
-      this.closed[node] = id;
-      if (node === goal) {
-        found = true;
-        break;
-      }
-      if (++expanded > 2800) break;
-      const nr = Math.floor(node / cols);
-      const nc = node % cols;
-      const g0 = this.gScore[node];
-      for (let dr = -1; dr <= 1; dr++) {
-        for (let dc = -1; dc <= 1; dc++) {
-          if (dr === 0 && dc === 0) continue;
-          const tr = nr + dr;
-          const tc = nc + dc;
-          if (tr < 0 || tr >= rows || tc < 0 || tc >= cols) continue;
-          const nn = tr * cols + tc;
-          if (blocked[nn]) continue;
-          if (dr !== 0 && dc !== 0) {
-            if (blocked[nr * cols + tc] || blocked[tr * cols + nc]) continue;
-          }
-          const step = dr !== 0 && dc !== 0 ? 1.41421356 : 1;
-          const ng = g0 + step;
-          if (this.seen[nn] === id && ng >= this.gScore[nn] - 1e-9) continue;
-          this.seen[nn] = id;
-          this.gScore[nn] = ng;
-          this.came[nn] = node;
-          heap.push(ng + h(nn), nn);
-        }
-      }
-    }
-    if (!found) return null;
-    const cells: number[] = [];
-    for (let cur = goal; cur !== -1 && cur !== start; cur = this.came[cur]) cells.push(cur);
-    cells.reverse();
-    const out: Waypoint[] = cells.map((node) => {
-      const rr = Math.floor(node / cols);
-      const cc = node % cols;
-      return { x: b.minX + (cc + 0.5) * this.cell, z: b.minZ + (rr + 0.5) * this.cell };
-    });
-    out.push({ x: ctx, z: ctz });
-    return out;
+  }
+
+  /** 从 (x,z) 沿单位方向 (dx,dz) 到实际地图边界前的自由长度（上限 maxDist）；场景物不阻挡。 */
+  rayFree(x: number, z: number, dx: number, dz: number, maxDist: number): number {
+    const b = this.bounds;
+    let free = maxDist;
+    if (dx > EPS) free = Math.min(free, (b.maxX - x) / dx);
+    else if (dx < -EPS) free = Math.min(free, (b.minX - x) / dx);
+    if (dz > EPS) free = Math.min(free, (b.maxZ - z) / dz);
+    else if (dz < -EPS) free = Math.min(free, (b.minZ - z) / dz);
+    return Math.max(0, free);
+  }
+
+  /** 直线路径：目标点钳制到地图边界内；场景物不阻挡，无需旧静态避障寻路。 */
+  directPath(tx: number, tz: number): Waypoint[] {
+    return [this.clamp(tx, tz)];
   }
 }
 
@@ -608,7 +375,7 @@ class ScriptBot {
       return;
     }
 
-    // 2) 连续卡滞时在思考帧改走切向绕行，避免长时间顶墙。
+    // 2) 连续卡滞时在思考帧改走切向方向，避免长时间贴地图边界卡住。
     if (this.stuckFrames >= 8) {
       if (this.targetKey) this.ignoreUntil.set(this.targetKey, frame + 40);
       const dir = this.detourDirection(self);
@@ -697,11 +464,7 @@ class ScriptBot {
           pathPoints = this.path;
           break;
         }
-        const pathFound = this.nav.findPath(self.x, self.z, c.x, c.z, self.r);
-        if (!pathFound) {
-          this.ignoreUntil.set(c.key, frame + 60);
-          continue;
-        }
+        const pathFound = this.nav.directPath(c.x, c.z);
         chosen = c;
         pathPoints = pathFound;
         this.targetKey = c.key;
@@ -730,19 +493,15 @@ class ScriptBot {
       }
       if (bestExplore) {
         const key = `e:${bestExplore.def.id}`;
-        const pathFound = this.nav.findPath(self.x, self.z, bestExplore.st.x, bestExplore.st.z, self.r);
-        if (pathFound) {
-          chosen = { key, kind: 'entity', x: bestExplore.st.x, z: bestExplore.st.z, value: 0, dynamic: !!bestExplore.def.routeId };
-          this.targetKey = key;
-          this.targetKind = 'entity';
-          this.targetX = bestExplore.st.x;
-          this.targetZ = bestExplore.st.z;
-          this.path = pathFound;
-          this.pathIdx = 0;
-          this.pathRefreshAt = frame + (chosen.dynamic ? 5 : 42);
-        } else {
-          this.ignoreUntil.set(key, frame + 60);
-        }
+        const pathFound = this.nav.directPath(bestExplore.st.x, bestExplore.st.z);
+        chosen = { key, kind: 'entity', x: bestExplore.st.x, z: bestExplore.st.z, value: 0, dynamic: !!bestExplore.def.routeId };
+        this.targetKey = key;
+        this.targetKind = 'entity';
+        this.targetX = bestExplore.st.x;
+        this.targetZ = bestExplore.st.z;
+        this.path = pathFound;
+        this.pathIdx = 0;
+        this.pathRefreshAt = frame + (chosen.dynamic ? 5 : 42);
       }
       if (!chosen) {
         const b = this.nav.bounds;
@@ -757,8 +516,7 @@ class ScriptBot {
           this.wanderCount += 1;
           const p = pts[idx];
           const key = `w:${idx}:${this.wanderCount}`;
-          const pathFound = this.nav.findPath(self.x, self.z, p.x, p.z, self.r);
-          if (!pathFound) continue;
+          const pathFound = this.nav.directPath(p.x, p.z);
           chosen = { key, kind: 'wander', x: p.x, z: p.z, value: 0, dynamic: false };
           this.targetKey = key;
           this.targetKind = 'wander';
@@ -833,7 +591,7 @@ class ScriptBot {
       const ang = baseAngle + delta;
       const dx = Math.cos(ang);
       const dz = Math.sin(ang);
-      const free = nav.rayFree(self.x, self.z, dx, dz, 3.0, self.r);
+      const free = nav.rayFree(self.x, self.z, dx, dz, 3.0);
       const freeFactor = Math.min(1, free / 2.8);
       let minGain = Infinity;
       for (const t of threats) {
@@ -865,7 +623,7 @@ class ScriptBot {
       const ang = cur + (deg * Math.PI) / 180;
       const dx = Math.cos(ang);
       const dz = Math.sin(ang);
-      const free = this.nav.rayFree(self.x, self.z, dx, dz, 3.0, self.r);
+      const free = this.nav.rayFree(self.x, self.z, dx, dz, 3.0);
       if (free > best + 1e-9) {
         best = free;
         bestX = dx;
@@ -1888,7 +1646,7 @@ export function buildReport(layouts: LayoutLog[], runs: RunResult[], meta?: RunM
   const seedList = layouts.map((l) => l.seed);
   out(`- 种子（${seedList.length} 个${seedList.length < SEEDS.length ? `；调试小批量，完整配置为 ${SEEDS.length} 个` : ''}）：\`${seedList.join(', ')}\`；同一地图上三类房间分别运行，并循环轮换所有参与者占据每个席位（2 人房 2 次、8 席房 8 次）。`);
   out('- 三类房间：' + CATEGORIES.map((c) => `\`${c.id}\`=${c.label}`).join('；') + '。');
-  out('- 脚本真人：只读取公开状态/地图数据，只向 `Match.stepFrame` 提交归一化移动方向；有限视野、每 3~6 帧思考一次、带危险规避/寻食/卡滞绕行。AI 席位由 `Match` 内置 AI 控制（`isHuman=false`）。');
+  out('- 脚本真人：只读取公开状态/地图数据，只向 `Match.stepFrame` 提交归一化移动方向；有限视野、每 3~6 帧思考一次、带危险规避/寻食/边界卡滞脱困；黑洞可直穿场景物，仅受实际地图边界限位，脚本不做静态障碍避让或寻路。AI 席位由 `Match` 内置 AI 控制（`isHuman=false`）。');
   out(`- 时间点：85s（处理完第 1699 帧）、90s（处理完第 1799 帧，最后 30 秒起点）、120s（第 2399 帧结算）。事件时刻 = (帧号+1)/20 秒。`);
   const initBuildingVals = [...new Set(layouts.map((l) => l.buildings))].sort((a, b) => a - b);
   const landmarkVals = [...new Set(layouts.map((l) => l.counts.landmark ?? 0))].sort((a, b) => a - b);
@@ -1933,7 +1691,7 @@ export function buildReport(layouts: LayoutLog[], runs: RunResult[], meta?: RunM
   const allEdible8 = allSpawnStats.map((s) => s.edible8);
   out(`- 全部种子出生点（n=${allSpawnStats.length}）：初始半径可吃目标数 4 格内 ${fmt(Math.min(...allEdible4), 0)}~${fmt(Math.max(...allEdible4), 0)}（均 ${fmt(mean(allEdible4), 1)}），8 格内 ${fmt(Math.min(...allEdible8), 0)}~${fmt(Math.max(...allEdible8), 0)}（均 ${fmt(mean(allEdible8), 1)}）；8 格可吃基础分 ${fmt(Math.min(...allSpawnStats.map((s) => s.score8)), 0)}~${fmt(Math.max(...allSpawnStats.map((s) => s.score8)), 0)}。`);
   const allIssues = layouts.flatMap((l) => l.issues.map((x) => `种子 ${l.seed}：${x}`));
-  out(`- 布局静态检查问题数：${allIssues.length}。` + (allIssues.length ? `示例：${allIssues.slice(0, 8).join('；')}${allIssues.length > 8 ? ' …' : ''}` : '未发现金箱数量/分值/出生点卡障碍等问题。'));
+  out(`- 布局静态检查问题数：${allIssues.length}。` + (allIssues.length ? `示例：${allIssues.slice(0, 8).join('；')}${allIssues.length > 8 ? ' …' : ''}` : '未发现金箱数量/分值/出生点与障碍重叠等问题。'));
   out(`- 出生可吃资源口径：逐个种子构造真实 \`Match\` 后、未推进任何帧（tick=-1）调用 \`getEntityStates()\`，按真实初始坐标与 \`active\`、\`size <= NET_START_RADIUS(${NET_START_RADIUS}) × EAT_RATIO(${EAT_RATIO})\` 判定可吃，再统计出生点 4/8 格内数量与基础分；路线行人/车辆采用其路线起点真实坐标，不使用 \`EntityDef.x/z\` 占位，也不依赖生产选点自带计数。`);
   out();
   out('| 种子 | 非金指纹 | 建筑 | 小件/车/行人 | 道具 | 出生点 | 8格可吃(席1..N) | 金箱最小间距 | 布局问题 |');
@@ -2018,7 +1776,7 @@ export function buildReport(layouts: LayoutLog[], runs: RunResult[], meta?: RunM
   if (botNonzero < 0.5) qualityWarnings.push('脚本移动输入帧占比过低（<50%）');
   if (slowSpellBots / Math.max(1, botRuns) > 0.1) qualityWarnings.push('出现 ≥1 秒卡滞的脚本样本超过 10%');
   if (meanSlowSpells > 0.5) qualityWarnings.push('场均 ≥1 秒卡滞超过 0.5 次');
-  out('- 自检结论：' + (qualityWarnings.length ? `**需关注**：${qualityWarnings.join('；')}。` : '脚本能持续收集且未出现普遍性长时间卡墙；仍只是规则化脚本，不等同真人。'));
+  out('- 自检结论：' + (qualityWarnings.length ? `**需关注**：${qualityWarnings.join('；')}。` : '脚本能持续收集且未出现普遍性长时间卡滞（含边界卡滞）；仍只是规则化脚本，不等同真人。'));
   const personaIds = [...new Set(allScriptSeats.map((s) => s.personaId).filter((x): x is string => !!x))];
   out();
   out('| 脚本 | 样本 | 均决策/场 | 均吞物 | 均分 | 均名次 | 首屋达成 | 最高级达成 | 均被吞 | 连死/场 | 金箱/场 | 有≥1s卡滞样本 |');
@@ -2435,7 +2193,7 @@ export function buildReport(layouts: LayoutLog[], runs: RunResult[], meta?: RunM
   out();
   out('- **高分路线与规避策略局限**：脚本按分值/成长/连击/双倍/金箱选择高分路线，并在危险时优先规避，不主动追猎更小的洞。因此低互吞/低死亡、建筑快速清空、金箱落地即被取走等现象都带有该策略印记；结果不能直接外推为真人行为，也不构成“必须强制互吞”或“必须增加死亡”的依据。');
   out('- **互吞是可选得分手段**：规则中吞楼、金箱、互吞都可得分；本报告不把 0 互吞或低互吞解读为设计缺陷或必须强制互吞。若产品目标是休闲竞速，0 互吞可以接受；若目标是强化对抗互动，应另设真人实验与对抗型脚本验证。');
-  out('- 真人席位由确定性输入脚本占据，虽然具备有限视野、思考频率、躲危险、寻食与绕障，但不具备真人情绪、语音协作、误导/反追击心理与学习适应；结果是“脚本代理下的玩法评估”，不能当作真人胜率或真人体验的直接测量。');
+  out('- 真人席位由确定性输入脚本占据，虽然具备有限视野、思考频率、躲危险、寻食与边界脱困（黑洞可直穿场景物，仅受地图边界限位），但不具备真人情绪、语音协作、误导/反追击心理与学习适应；结果是“脚本代理下的玩法评估”，不能当作真人胜率或真人体验的直接测量。');
   out(`- 每个种子只做循环轮换席位（每名参与者遍历每个席位一次），不是所有排列的完整枚举；结论受限于这 ${SEEDS.length} 个固定种子与本次源码版本（见第 1 节哈希）。`);
   out('- 扣除金箱分后的排名是静态计分对照，不是路线/行为反事实重跑。');
   out('- 金箱是全局预告目标，脚本对金箱的感知不受普通食物视野半径限制；且脚本在预告后会主动前往落点并原地等待（脚本策略），这会压低拿箱延迟；真人可能选择继续吞楼而不守点，具体延迟与归属统计见 4.5。');
@@ -2480,7 +2238,7 @@ function buildBlockedReport(errorText: string): string {
     '## 测试口径',
     '',
     `- 固定 ${SEEDS.length} 个种子：\`${SEEDS.join(', ')}\`；三类房间（2 脚本真人、2 脚本真人+6 AI、8 脚本真人），同一地图轮换全部席位。`,
-    '- 脚本真人只提交归一化移动方向，有限视野与有限思考频率，具备危险规避、寻食与卡滞绕行；与 `Match` 内置 AI 区分。',
+    '- 脚本真人只提交归一化移动方向，有限视野与有限思考频率，具备危险规避、寻食与边界卡滞脱困；黑洞可直穿场景物，仅受实际地图边界限位；与 `Match` 内置 AI 区分。',
     '- 输出：完整报告覆盖本文件；原始逐场 JSON 写入系统临时目录的 `bh-mp-balance-results.json`（报告不记录机器专属路径）。',
     '',
   ].join('\n');

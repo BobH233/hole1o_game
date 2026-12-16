@@ -13,6 +13,7 @@ import {
 import { LANDMARK_IDS } from './sim/layout';
 import { formatElapsed, formatScore, formatTime, type ModeRecord, type RecordUpdate, type Records } from './records';
 import type { JoystickFrame } from './input';
+import { NearbyMarkerLayer, type NearbyRect, type NearbyUpdateInput } from './nearby';
 import { PICKUP_DURATION_FRAMES, TICK_RATE } from '../../shared/protocol';
 
 export interface OnlineSeatHud {
@@ -133,6 +134,9 @@ export class GameUI {
   private readonly eventsEl = $('hud-events');
   private readonly pointersEl = $('landmark-pointers');
   private pointerSignature = '';
+  private readonly nearby: NearbyMarkerLayer;
+  private joystickObstacle: NearbyRect | null = null;
+  private nearbyLayoutTimer: number | null = null;
   private readonly lbRowsEl = $('lb-rows');
   private readonly growthFill = $('hud-growth-fill');
   private readonly scoreEl = $('hud-score');
@@ -157,8 +161,11 @@ export class GameUI {
   private respawnCountEl: HTMLElement | null = null;
   private powerupSignature = '';
   private muted = false;
+  private onlineRttShown: number | null = null;
+  private onlineRttShownAt = -Infinity;
 
   constructor() {
+    this.nearby = new NearbyMarkerLayer($('nearby-markers'));
     this.showMenu();
   }
 
@@ -197,6 +204,8 @@ export class GameUI {
     this.hideToast();
     this.hideRespawn();
     this.clearLandmarkPointers();
+    this.clearNearbyMarkers();
+    this.invalidateNearbyLayout();
     this.hideOnlineStatus();
   }
 
@@ -211,6 +220,8 @@ export class GameUI {
     this.clearPopups();
     this.hideToast();
     this.hideRespawn();
+    this.clearNearbyMarkers();
+    this.invalidateNearbyLayout();
     this.hideOnlineStatus();
     this.cache.clear();
     this.powerupSignature = '';
@@ -232,6 +243,9 @@ export class GameUI {
     this.hideToast();
     this.hideRespawn();
     this.clearLandmarkPointers();
+    this.clearNearbyMarkers();
+    this.invalidateNearbyLayout();
+    this.hideOnlineStatus();
     this.cache.clear();
     this.powerupSignature = '';
     this.powerupsEl.innerHTML = '';
@@ -251,6 +265,8 @@ export class GameUI {
     this.clearPopups();
     this.hideToast();
     this.clearLandmarkPointers();
+    this.clearNearbyMarkers();
+    this.invalidateNearbyLayout();
     this.hideOnlineStatus();
   }
 
@@ -267,6 +283,8 @@ export class GameUI {
     this.hideRespawn();
     this.clearPopups();
     this.clearLandmarkPointers();
+    this.clearNearbyMarkers();
+    this.invalidateNearbyLayout();
   }
 
   showOnlinePause(roomCode: string, score: number): void {
@@ -279,10 +297,13 @@ export class GameUI {
     this.toastEl.classList.add('is-hidden');
     this.hideJoystick();
     this.clearPopups();
+    this.clearNearbyMarkers();
+    this.invalidateNearbyLayout();
   }
 
   hideOnlinePause(): void {
     this.onlinePause.classList.add('is-hidden');
+    this.invalidateNearbyLayout();
   }
 
   isOnlinePauseOpen(): boolean {
@@ -290,20 +311,61 @@ export class GameUI {
   }
 
   updateOnlineStatus(info: OnlineStatusInfo): void {
-    // The room code already sits in the top-left score card; the bottom-left chip only carries
-    // the connection lamp + latency (or reconnect / spectator state).
+    // The room code already sits in the top-left score card; this chip under the ranking card
+    // only carries the signal icon + latency (and spectator / reconnect state when relevant).
+    const connected = info.connection === 'connected';
+    const rawRtt = connected && info.rttMs !== null && Number.isFinite(info.rttMs) ? Math.max(0, Math.round(info.rttMs)) : null;
+    if (rawRtt === null) {
+      // Never keep an old number across reconnect or missing samples.
+      this.onlineRttShown = null;
+      this.onlineRttShownAt = -Infinity;
+    } else {
+      const now = performance.now();
+      const firstSample = this.onlineRttShown === null;
+      const changed = this.onlineRttShown !== rawRtt;
+      // Hold the displayed integer briefly between changes so live RTT jitter stays readable.
+      if (firstSample || (changed && now - this.onlineRttShownAt >= 1000)) {
+        this.onlineRttShown = rawRtt;
+        this.onlineRttShownAt = now;
+      }
+    }
+    const shownRtt = connected ? this.onlineRttShown : null;
     const parts: string[] = [];
     if (info.spectator) parts.push('观战中');
-    if (info.connection !== 'connected') parts.push('重连中');
-    else if (info.rttMs !== null) parts.push(`${Math.max(0, Math.round(info.rttMs))} ms`);
-    else parts.push('已连接');
+    if (!connected) parts.push('重连中');
+    else if (shownRtt !== null) parts.push(`延迟 ${shownRtt} ms`);
+    else parts.push('延迟 -- ms');
     const text = parts.join(' · ');
-    if (this.setCached('onlineStatus', text)) this.onlineTextEl.textContent = text;
-    this.onlineEl.classList.toggle('is-warn', info.connection !== 'connected' || info.spectator);
+    const tone =
+      !connected ? 'reconnecting'
+        : shownRtt === null ? 'idle'
+          : shownRtt < 80 ? 'low'
+            : shownRtt < 150 ? 'mid'
+              : 'high';
+    // Cache the whole visible state (text + tone + spectator) so unchanged frames skip every DOM write.
+    const signature = `${text}\u0000${tone}\u0000${info.spectator ? '1' : '0'}`;
+    if (this.setCached('onlineStatus', signature)) {
+      this.onlineTextEl.textContent = text;
+      for (const state of ['low', 'mid', 'high', 'idle', 'reconnecting']) {
+        this.onlineEl.classList.toggle(`is-${state}`, state === tone);
+      }
+      this.onlineEl.classList.toggle('is-warn', !connected);
+      this.onlineEl.classList.toggle('is-spectator', info.spectator);
+      this.onlineEl.dataset.tone = tone;
+      this.invalidateNearbyLayout();
+    }
   }
 
   hideOnlineStatus(): void {
-    this.onlineEl.classList.remove('is-warn');
+    this.onlineRttShown = null;
+    this.onlineRttShownAt = -Infinity;
+    this.cache.delete('onlineStatus');
+    this.onlineTextEl.textContent = '';
+    for (const state of ['low', 'mid', 'high', 'idle', 'reconnecting', 'is-warn', 'is-spectator']) {
+      this.onlineEl.classList.remove(state.startsWith('is-') ? state : `is-${state}`);
+    }
+    delete this.onlineEl.dataset.tone;
+    this.invalidateNearbyLayout();
   }
 
   showPause(state: SimState): void {
@@ -315,11 +377,14 @@ export class GameUI {
     this.hud.classList.add('is-hidden');
     this.clearLandmarkPointers();
     this.clearPopups();
+    this.clearNearbyMarkers();
+    this.invalidateNearbyLayout();
   }
 
   hidePause(): void {
     this.pause.classList.add('is-hidden');
     this.hud.classList.remove('is-hidden');
+    this.invalidateNearbyLayout();
   }
 
   showResult(result: RoundResult, update: RecordUpdate): void {
@@ -329,6 +394,8 @@ export class GameUI {
     this.hideRespawn();
     this.hideToast();
     this.clearLandmarkPointers();
+    this.clearNearbyMarkers();
+    this.invalidateNearbyLayout();
     this.clearPopups();
     const win = result.outcome === 'win';
     const panel = $('result-panel');
@@ -523,10 +590,16 @@ export class GameUI {
         return `<span class="obj-dot${done ? ' is-done' : ''}">${i + 1}</span>`;
       }).join('');
       const objHtml = `<span class="obj-label">地标</span>${dots}<span class="obj-done-text">${state.landmarksEaten}/3</span>`;
-      if (this.setCached('objective', objHtml)) this.objectiveEl.innerHTML = objHtml;
+      if (this.setCached('objective', objHtml)) {
+        this.objectiveEl.innerHTML = objHtml;
+        this.invalidateNearbyLayout();
+      }
       this.objectiveEl.classList.remove('is-hidden');
     } else {
-      if (this.setCached('objective', '')) this.objectiveEl.innerHTML = '';
+      if (this.setCached('objective', '')) {
+        this.objectiveEl.innerHTML = '';
+        this.invalidateNearbyLayout();
+      }
       this.objectiveEl.classList.add('is-hidden');
     }
 
@@ -562,13 +635,17 @@ export class GameUI {
       const cm = comboMultiplier(player.combo);
       badges += `<span class="event-badge combo">连吞 ×${cm}<i>${player.combo} 连</i></span>`;
     }
-    if (this.setCached('events', badges)) this.eventsEl.innerHTML = badges;
+    if (this.setCached('events', badges)) {
+      this.eventsEl.innerHTML = badges;
+      this.invalidateNearbyLayout();
+    }
 
     // power-up chips
     const active = PU_ORDER.filter((t) => player[PU_KEYS[t]] > now);
     const sig = active.join(',');
     if (sig !== this.powerupSignature) {
       this.powerupSignature = sig;
+      this.invalidateNearbyLayout();
       this.powerupsEl.innerHTML = active
         .map(
           (t) =>
@@ -670,6 +747,31 @@ export class GameUI {
     }
   }
 
+  /**
+   * Cache HUD obstacle geometry again on the next nearby-pointer update (never per-frame).
+   * HUD badges/chips pop in with a short CSS scale/translate animation, so schedule one
+   * deferred re-measure after the animation settles instead of polling per frame.
+   */
+  invalidateNearbyLayout(): void {
+    this.nearby.invalidateLayout();
+    if (typeof window === 'undefined') return;
+    if (this.nearbyLayoutTimer !== null) window.clearTimeout(this.nearbyLayoutTimer);
+    this.nearbyLayoutTimer = window.setTimeout(() => {
+      this.nearbyLayoutTimer = null;
+      this.nearby.invalidateLayout();
+    }, 380);
+  }
+
+  /** Update nearby off-screen player arrows (call after renderer.sync so the camera/matrices are live). */
+  updateNearbyMarkers(input: NearbyUpdateInput): void {
+    this.nearby.update(input, this.joystickObstacle);
+  }
+
+  /** Remove every nearby pointer (round state changes, pause, death, result, leave, single-player). */
+  clearNearbyMarkers(): void {
+    this.nearby.clear();
+  }
+
   private setCached(key: string, value: string): boolean {
     if (this.cache.get(key) === value) return false;
     this.cache.set(key, value);
@@ -688,6 +790,7 @@ export class GameUI {
       ` · <em>0.0s</em> 后重生`;
     this.respawnCountEl = this.respawnTextEl.querySelector('em');
     this.respawnEl.classList.remove('is-hidden');
+    this.invalidateNearbyLayout();
   }
 
   /** Neutral restart countdown restored from authoritative state (no killer name, no penalty). */
@@ -696,12 +799,14 @@ export class GameUI {
     this.respawnTextEl.innerHTML = '重生中 · <em>0.0s</em> 后重生';
     this.respawnCountEl = this.respawnTextEl.querySelector('em');
     this.respawnEl.classList.remove('is-hidden');
+    this.invalidateNearbyLayout();
   }
 
   hideRespawn(): void {
     this.respawnInfo = null;
     this.respawnCountEl = null;
     this.respawnEl.classList.add('is-hidden');
+    this.invalidateNearbyLayout();
   }
 
   // -----------------------------------------------------------------------
@@ -718,9 +823,11 @@ export class GameUI {
     void this.toastEl.offsetWidth;
     this.toastEl.className = `toast${variant ? ` ${variant}` : ''}`;
     this.toastEl.textContent = text;
+    this.invalidateNearbyLayout();
     this.toastTimer = window.setTimeout(() => {
       this.toastEl.classList.add('is-hidden');
       this.toastTimer = null;
+      this.invalidateNearbyLayout();
     }, duration);
   }
 
@@ -730,6 +837,7 @@ export class GameUI {
       this.toastTimer = null;
     }
     this.toastEl.classList.add('is-hidden');
+    this.invalidateNearbyLayout();
   }
 
   private clampPopup(x: number, y: number): { x: number; y: number } {
@@ -809,9 +917,17 @@ export class GameUI {
   setJoystick(frame: JoystickFrame): void {
     if (!frame.active) {
       this.joystickEl.classList.add('is-hidden');
+      this.joystickObstacle = null;
       return;
     }
     this.joystickEl.classList.remove('is-hidden');
+    // #joy-base is 116x116 centered on (startX, startY) via CSS margins; keep arrows clear of it.
+    this.joystickObstacle = {
+      left: frame.startX - 58,
+      top: frame.startY - 58,
+      right: frame.startX + 58,
+      bottom: frame.startY + 58,
+    };
     this.joyBase.style.left = `${frame.startX}px`;
     this.joyBase.style.top = `${frame.startY}px`;
     this.joyBase.style.width = '116px';
@@ -822,6 +938,7 @@ export class GameUI {
 
   hideJoystick(): void {
     this.joystickEl.classList.add('is-hidden');
+    this.joystickObstacle = null;
   }
 }
 

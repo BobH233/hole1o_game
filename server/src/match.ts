@@ -3,7 +3,7 @@
 // 每帧顺序（帧 f = 0..2399）：
 //   1. 帧初到期：道具/连击/复活/保护、行人车辆再生、道具再生、1700 金箱预告、1800 金箱落地
 //   2. 保存本帧判定快照：r0、保护、boost/double/magnet 状态
-//   3. 行驶车辆沿路线前进；玩家按输入/AI 移动（含静物推出与边界钳制）；行人行走/受惊/逃离/回路线
+//   3. 行驶车辆沿路线前进；玩家按输入/AI 移动（仅边界钳制，可自由穿过场景物）；行人行走/受惊/逃离/回路线
 //   4. 玩家互吞：按帧初半径降序逐组处理；同目标先半径大、再中心近、最后席位；已死亡者不得争抢
 //   5. 城市物品 / 金箱争抢：最近的合格幸存者，等距按席位号；积分与成长此时统一更新
 //   6. 道具争抢：最近的合格幸存者，等距按席位号；T+1 帧起生效
@@ -50,6 +50,11 @@ import {
   normalizeMoveInput,
   targetVelocityFor,
 } from '../../shared/protocol';
+import {
+  SupplyManager,
+  isSmallPropDef,
+  type SupplyStats,
+} from './supply';
 import type {
   DeltaMessage,
   EntityDef,
@@ -91,6 +96,8 @@ export interface MatchOptions {
   layout: RoundLayout;
   /** 已按开局抽定的固定席位顺序排列（索引即 seat）。 */
   seats: MatchSeatConfig[];
+  /** 仅基准/回归对照用：false 关闭权威小物补给（默认开启）。 */
+  supplyEnabled?: boolean;
 }
 
 export interface AIState {
@@ -106,6 +113,8 @@ export interface AIState {
   speed: number;
   stuckFrames: number;
   pushing: boolean;
+  lastX: number;
+  lastZ: number;
   lastPreyId: string | null;
   lastPreyAt: number;
 }
@@ -227,6 +236,8 @@ const SMALL_KINDS = new Set<EntityKind>(['ped', 'prop', 'tree', 'car']);
 const BUILDING_KINDS = new Set<EntityKind>(['house', 'building', 'tall', 'landmark']);
 const DT = TICK_MS / 1000;
 const EPS = 1e-9;
+/** 复活选点：威胁距离差在此容差内视作安全性相当，优先附近仍有可吞小物的候选。 */
+const RESPAWN_SAFETY_TOL = 2.0;
 
 /** 仅用于输出快照的数值量化（内部模拟保持完整精度）。 */
 function q(v: number, digits: number): number {
@@ -307,6 +318,7 @@ export class Match {
   private readonly pedObstacles: PedObstacle[] = [];
   private readonly routes: Map<string, RouteInternal> = new Map();
   private readonly goldSpawns: GoldSpawnDef[];
+  private readonly supply: SupplyManager;
   private rngState: number;
 
   constructor(opts: MatchOptions) {
@@ -436,6 +448,7 @@ export class Match {
       };
       return seat;
     });
+    this.supply = new SupplyManager(opts.layout, this.seed, this.seats.length, opts.supplyEnabled !== false);
   }
 
   // -------------------------------------------------------------------------
@@ -469,6 +482,8 @@ export class Match {
       speed: p.speed,
       stuckFrames: 0,
       pushing: false,
+      lastX: x,
+      lastZ: z,
       lastPreyId: null,
       lastPreyAt: -1000,
     };
@@ -689,6 +704,19 @@ export class Match {
         changedPickups.add(def.id);
       }
     }
+    // 小物滚动补给（每 1 秒一次极小批量；独立确定性随机流，不消耗主 RNG）
+    const supplyOut = this.supply.tick(frame, this.entities, this.seats);
+    for (const a of supplyOut.activated) {
+      const st = this.entities[a.id];
+      if (!st || st.active) continue;
+      st.active = true;
+      // 回原出生位（即使实体被磁铁/测试移动到别处，也强制归位）
+      st.x = a.x;
+      st.z = a.z;
+      st.rotY = a.rotY;
+      st.respawnAt = 0;
+      changedEntities.add(a.id);
+    }
     // 金箱预告 / 落地
     let goldPreviewChanged: GoldCratePosition[] | undefined;
     let goldActiveChanged: boolean | undefined;
@@ -766,7 +794,8 @@ export class Match {
       }
       s.x += s.vx * DT;
       s.z += s.vz * DT;
-      this.resolveSolidCollisions(s, r0[s.index]);
+      s.x = clamp(s.x, this.bounds.minX, this.bounds.maxX);
+      s.z = clamp(s.z, this.bounds.minZ, this.bounds.maxZ);
     }
     // AI 卡住检测（移动与推出后）
     for (const s of this.seats) {
@@ -916,7 +945,8 @@ export class Match {
             : 240 + Math.floor(this.rand() * 121); // 12.0–18.0s
         st.respawnAt = frame + delay;
       } else {
-        st.respawnAt = 0;
+        // 低分小 prop 交给权威补给滚动回收（写入最早可回归帧）；其余静态物仍永久消失。
+        st.respawnAt = this.supply.noteEaten(def.id, frame) ?? 0;
       }
       changedEntities.add(def.id);
 
@@ -1407,38 +1437,6 @@ export class Match {
     }
   }
 
-  private resolveSolidCollisions(s: MatchSeat, r0: number): void {
-    const b = this.bounds;
-    s.x = clamp(s.x, b.minX, b.maxX);
-    s.z = clamp(s.z, b.minZ, b.maxZ);
-    for (let iter = 0; iter < 2; iter++) {
-      for (const def of this.entityDefs) {
-        if (!def.solidR || def.kind === 'gold') continue;
-        if (def.size <= r0 * EAT_RATIO + EPS) continue; // 可吞的不阻挡
-        const st = this.entities[def.id];
-        if (!st.active) continue;
-        const dx = s.x - st.x;
-        const dz = s.z - st.z;
-        const minDist = def.solidR + r0 * 0.38;
-        const d2 = dx * dx + dz * dz;
-        if (d2 >= minDist * minDist) continue;
-        const d = Math.sqrt(d2);
-        const nx = d < 1e-4 ? 1 : dx / d;
-        const nz = d < 1e-4 ? 0 : dz / d;
-        const push = minDist - d;
-        s.x += nx * push;
-        s.z += nz * push;
-        const vn = s.vx * nx + s.vz * nz;
-        if (vn < 0) {
-          s.vx -= vn * nx;
-          s.vz -= vn * nz;
-        }
-      }
-      s.x = clamp(s.x, b.minX, b.maxX);
-      s.z = clamp(s.z, b.minZ, b.maxZ);
-    }
-  }
-
   // -------------------------------------------------------------------------
   // AI（与单机行为模型对齐，适配 20Hz 帧与多人）
   // -------------------------------------------------------------------------
@@ -1603,55 +1601,97 @@ export class Match {
         hasDir = true;
       }
     }
-    ai.pushing = hasDir;
     if (hasDir) {
       const wob = Math.sin(frame * DT * 2.1 + h.x * 0.23) * 0.08;
       const nx = dx - dz * wob;
       const nz = dz + dx * wob;
-      const v = approachVelocity(h.vx, h.vz, nx * speed, nz * speed, balancedAIAccel() * DT);
-      h.vx = v.vx;
-      h.vz = v.vz;
+      const steer = this.steerAIBoundary(h, nx, nz);
+      ai.pushing = steer.hasDir;
+      if (steer.hasDir) {
+        const v = approachVelocity(h.vx, h.vz, steer.dx * speed, steer.dz * speed, balancedAIAccel() * DT);
+        h.vx = v.vx;
+        h.vz = v.vz;
+      } else {
+        const v = approachVelocity(h.vx, h.vz, 0, 0, 40 * DT);
+        h.vx = v.vx;
+        h.vz = v.vz;
+      }
     } else {
+      ai.pushing = false;
       const v = approachVelocity(h.vx, h.vz, 0, 0, 40 * DT);
       h.vx = v.vx;
       h.vz = v.vz;
     }
   }
 
+  /** 与单机一致：靠近边界时去掉朝墙外的分量，沿切线滑行（角落转向场内），避免 AI 贴墙卡死。 */
+  private steerAIBoundary(h: MatchSeat, dx: number, dz: number): { dx: number; dz: number; hasDir: boolean } {
+    const b = this.bounds;
+    const margin = 0.85;
+    const nearMinX = h.x <= b.minX + margin;
+    const nearMaxX = h.x >= b.maxX - margin;
+    const nearMinZ = h.z <= b.minZ + margin;
+    const nearMaxZ = h.z >= b.maxZ - margin;
+    let x = dx;
+    let z = dz;
+    if (nearMinX && x < 0) x = 0;
+    if (nearMaxX && x > 0) x = 0;
+    if (nearMinZ && z < 0) z = 0;
+    if (nearMaxZ && z > 0) z = 0;
+    const len = Math.hypot(x, z);
+    if (len < 0.05) {
+      const atX = nearMinX || nearMaxX;
+      const atZ = nearMinZ || nearMaxZ;
+      if (atX && atZ) {
+        const cx = (b.minX + b.maxX) * 0.5 - h.x;
+        const cz = (b.minZ + b.maxZ) * 0.5 - h.z;
+        const cl = Math.hypot(cx, cz) || 1;
+        return { dx: cx / cl, dz: cz / cl, hasDir: true };
+      }
+      if (atX) {
+        const sz = Math.abs(dz) > 0.05 ? Math.sign(dz) : Math.sin(h.z * 0.37 + h.x * 0.11) >= 0 ? 1 : -1;
+        return { dx: 0, dz: sz, hasDir: true };
+      }
+      if (atZ) {
+        const sx = Math.abs(dx) > 0.05 ? Math.sign(dx) : Math.sin(h.x * 0.29 + h.z * 0.13) >= 0 ? 1 : -1;
+        return { dx: sx, dz: 0, hasDir: true };
+      }
+      return { dx: 0, dz: 0, hasDir: false };
+    }
+    return { dx: x / len, dz: z / len, hasDir: true };
+  }
+
   private postMoveAIStuck(h: MatchSeat, frame: number): void {
     const ai = h.ai;
     if (!ai) return;
+    const moved = Math.hypot(h.x - ai.lastX, h.z - ai.lastZ);
+    ai.lastX = h.x;
+    ai.lastZ = h.z;
     const actual = Math.hypot(h.vx, h.vz);
-    if (ai.pushing && actual < 1.1) ai.stuckFrames += 1;
+    if (ai.pushing && moved < Math.max(0.012, actual * DT * 0.25)) ai.stuckFrames += 1;
     else ai.stuckFrames = Math.max(0, ai.stuckFrames - 0.5);
     if (ai.stuckFrames * DT < 0.55) return;
-    let nx = 0;
-    let nz = 0;
-    let nearest = Infinity;
-    for (const def of this.entityDefs) {
-      if (!def.solidR || def.kind === 'gold') continue;
-      if (def.size <= h.r * EAT_RATIO + EPS) continue;
-      const st = this.entities[def.id];
-      if (!st.active) continue;
-      const ddx = h.x - st.x;
-      const ddz = h.z - st.z;
-      const d = Math.hypot(ddx, ddz);
-      if (d < def.solidR + h.r * 0.38 + 1.2 && d < nearest) {
-        nearest = d;
-        nx = ddx / (d || 1);
-        nz = ddz / (d || 1);
-      }
+    const b = this.bounds;
+    let inwardX = 0;
+    let inwardZ = 0;
+    if (h.x < b.minX + 1.5) inwardX += 1;
+    if (h.x > b.maxX - 1.5) inwardX -= 1;
+    if (h.z < b.minZ + 1.5) inwardZ += 1;
+    if (h.z > b.maxZ - 1.5) inwardZ -= 1;
+    let ang: number;
+    if (inwardX !== 0 || inwardZ !== 0) {
+      const base = Math.atan2(inwardZ, inwardX);
+      const side = this.rand() < 0.5 ? 1 : -1;
+      ang = base + side * 0.95;
+    } else {
+      const nx0 = this.rand() * Math.PI * 2;
+      const side = this.rand() < 0.5 ? 1 : -1;
+      ang = nx0 + side * 0.4;
     }
-    if (nearest === Infinity) {
-      const ang = this.rand() * Math.PI * 2;
-      nx = Math.cos(ang);
-      nz = Math.sin(ang);
-    }
-    const side = this.rand() < 0.5 ? 1 : -1;
-    const tx = -nz * side;
-    const tz = nx * side;
-    ai.wanderX = clamp(h.x + tx * 11, this.bounds.minX + 2, this.bounds.maxX - 2);
-    ai.wanderZ = clamp(h.z + tz * 11, this.bounds.minZ + 2, this.bounds.maxZ - 2);
+    const tx = Math.cos(ang);
+    const tz = Math.sin(ang);
+    ai.wanderX = clamp(h.x + tx * 11, b.minX + 2, b.maxX - 2);
+    ai.wanderZ = clamp(h.z + tz * 11, b.minZ + 2, b.maxZ - 2);
     ai.targetId = null;
     ai.chaseId = null;
     ai.thinkAt = frame + 6;
@@ -1732,34 +1772,63 @@ export class Match {
     const threats = this.seats.filter(
       (o) => o !== s && o.alive && o.r + EPS >= newR * HOLE_EAT_RATIO,
     );
-    let best: { id: string; x: number; z: number } = candidates[0];
-    let bestThreat = -1;
-    let bestFood = -1;
-    for (const c of candidates) {
+    const measured = candidates.map((c) => {
       let nearestThreat = Infinity;
       for (const t of threats) {
         nearestThreat = Math.min(nearestThreat, Math.hypot(c.x - t.x, c.z - t.z));
       }
       let food = 0;
+      let smallCount = 0;
+      let smallScore = 0;
       for (const def of this.entityDefs) {
         if (def.kind === 'gold') continue;
         const st = this.entities[def.id];
         if (!st.active) continue;
         if (def.size > newR * EAT_RATIO + EPS) continue;
-        if (Math.hypot(st.x - c.x, st.z - c.z) <= 3 * newR + EPS) food += def.score;
+        if (Math.hypot(st.x - c.x, st.z - c.z) <= 3 * newR + EPS) {
+          food += def.score;
+          if (isSmallPropDef(def)) {
+            smallCount += 1;
+            smallScore += def.score;
+          }
+        }
       }
-      const better =
-        bestThreat < 0 ||
-        nearestThreat > bestThreat + EPS ||
-        (Math.abs(nearestThreat - bestThreat) <= EPS &&
-          (food > bestFood || (food === bestFood && c.id < best.id)));
-      if (better) {
-        best = c;
-        bestThreat = nearestThreat;
-        bestFood = food;
+      return { c, nearestThreat, food, smallCount, smallScore };
+    });
+    // 保持“优先远离大洞”：只在距最安全候选威胁距离差 <= RESPAWN_SAFETY_TOL 的
+    // 可比安全档内，先按 3r 内全部可吞物总分（不因补给低分过滤漏算高分小 prop），
+    // 其次附近小物数量/分值，再次威胁距离，最后候选 id；无威胁时 Infinity 视作等距。
+    const maxThreat = measured.reduce((m, x) => Math.max(m, x.nearestThreat), -Infinity);
+    const safetyBand = maxThreat === Infinity ? -Infinity : maxThreat - RESPAWN_SAFETY_TOL;
+    const inBand = (x: (typeof measured)[number]) => x.nearestThreat >= safetyBand - EPS;
+    let best = measured[0];
+    for (let i = 1; i < measured.length; i++) {
+      const c = measured[i];
+      const cb = inBand(c);
+      const bb = inBand(best);
+      if (cb !== bb) {
+        if (cb) best = c;
+        continue;
       }
+      let better: boolean;
+      if (c.food !== best.food) better = c.food > best.food;
+      else if (c.smallCount !== best.smallCount) better = c.smallCount > best.smallCount;
+      else if (c.smallScore !== best.smallScore) better = c.smallScore > best.smallScore;
+      else if (
+        c.nearestThreat !== best.nearestThreat &&
+        !(
+          Number.isFinite(c.nearestThreat) &&
+          Number.isFinite(best.nearestThreat) &&
+          Math.abs(c.nearestThreat - best.nearestThreat) <= EPS
+        )
+      ) {
+        better = c.nearestThreat > best.nearestThreat;
+      } else {
+        better = c.c.id < best.c.id;
+      }
+      if (better) best = c;
     }
-    const spot = best;
+    const spot = best.c;
     s.x = spot.x;
     s.z = spot.z;
     s.vx = 0;
@@ -1959,6 +2028,10 @@ export class Match {
       colorB: s.colorB,
       colorC: s.colorC,
     }));
+  }
+
+  getSupplyStats(): SupplyStats {
+    return this.supply.stats(this.entities, this.seats);
   }
 
   buildFull(you: FullYouInfo, acks: Record<string, number>): FullSnapshot {

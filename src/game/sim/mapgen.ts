@@ -16,17 +16,21 @@ import {
   BLOCKS,
   BLOCK_TOP_Y,
   CAR_ROUTE_PLAN,
+  CENTRAL_OPENING_CONES,
   COAST_PALMS,
   FERRIS_POS,
   GOLD_IDS,
   HOLE_DEFS,
   LANDMARK_IDS,
   LIGHTHOUSE_POS,
+  OUTER_PARK_TREES,
   PARKED_CAR_IDS,
   PARK_HUB,
   PARK_PATH,
   PARK_POND,
   PED_ROUTE_PLAN,
+  PED_SPAWN_CLEARANCE,
+  PED_START_MIN_SPACING,
   PICKUP_IDS,
   PIER_CENTER,
   PLAY_BOUNDS,
@@ -42,6 +46,16 @@ import {
   surfaceY,
   type BlockDef,
 } from './layout';
+import {
+  MAP_ZONE_RECTS,
+  NEW_PROP_META,
+  NEW_PROP_PALETTES,
+  NEW_PROP_VARIANTS,
+  zonePointInRect,
+  type NewPropPalette,
+  type NewPropVariant,
+  type ZoneRect,
+} from './zones';
 import type {
   EntityDef,
   HoleDef,
@@ -65,7 +79,7 @@ import type {
  * single-player rules; the multiplayer server must keep its own 3-gold-crate rule and must not
  * inject these single-player gold IDs into shared rooms.
  */
-export const MAPGEN_VERSION = 2;
+export const MAPGEN_VERSION = 3;
 const MAX_ATTEMPTS = 24;
 /** Fixed seed used by the last-resort playable fallback (deterministic, validated). */
 export const FALLBACK_MAP_SEED = 0x5eed1234;
@@ -227,6 +241,9 @@ const SAFE_SPAWN_POOL: Vec2[] = [
 ];
 
 /** Pickup pad pool (open road medians / side streets / boardwalk). */
+/** Every spawn point any actual single-player / friend-room candidate can originate from. */
+const SPAWN_RESERVED_POINTS: Vec2[] = [...SPAWN_POOL, ...SAFE_SPAWN_POOL, { x: 0, z: 0 }];
+
 const PICKUP_POOL: Vec2[] = [
   { x: 0, z: 11.2 }, { x: 0, z: -11.5 }, { x: 12.5, z: 0 }, { x: -12.5, z: 0 }, { x: 24, z: 0 }, { x: -24, z: 0 },
   { x: -29.5, z: -25.8 }, { x: -18.5, z: -25.8 }, { x: 29.5, z: -25.8 }, { x: 18.5, z: -25.8 },
@@ -354,6 +371,76 @@ function orientedGap(px: number, pz: number, cx: number, cz: number, rotY: numbe
 
 const TAU = Math.PI * 2;
 const normRot = (r: number): number => ((r % TAU) + TAU) % TAU;
+
+// ---------------------------------------------------------------------------
+// Pedestrian initial phase selection: keep every initial pose clear of every
+// reserved spawn point (single-player holes, respawn pool, friend-room candidates).
+// Routes and flee/walk behaviour are untouched; only startDist changes.
+// ---------------------------------------------------------------------------
+const PED_PHASE_STEP = 0.2;
+const pedPhaseCache = new Map<string, number[]>();
+
+function pedPhaseReservedClear(x: number, z: number): boolean {
+  for (const s of SPAWN_RESERVED_POINTS) {
+    if (Math.hypot(x - s.x, z - s.z) < PED_SPAWN_CLEARANCE) return false;
+  }
+  return true;
+}
+
+function legalPedPhases(routeId: string, len: number): number[] {
+  const cached = pedPhaseCache.get(routeId);
+  if (cached) return cached;
+  const out: number[] = [];
+  const n = Math.max(1, Math.round(len / PED_PHASE_STEP));
+  const stride = len / n;
+  for (let i = 0; i < n; i++) {
+    const d = i * stride;
+    const pose = sampleRoute(routeId, d);
+    if (pedPhaseReservedClear(pose.x, pose.z)) out.push(d);
+  }
+  pedPhaseCache.set(routeId, out);
+  return out;
+}
+
+function choosePedStartDist(
+  routeId: string,
+  len: number,
+  ideal: number,
+  chosen: Vec2[],
+): { dist: number; pose: Vec2 } {
+  const allowed = legalPedPhases(routeId, len);
+  if (allowed.length === 0) {
+    const dist = ((ideal % len) + len) % len;
+    const pose = sampleRoute(routeId, dist);
+    return { dist, pose: { x: pose.x, z: pose.z } };
+  }
+  let best = allowed[0];
+  let bestPose = sampleRoute(routeId, best);
+  let bestScore = Infinity;
+  for (const d of allowed) {
+    const pose = sampleRoute(routeId, d);
+    let delta = Math.abs(d - ideal);
+    if (delta > len / 2) delta = len - delta;
+    // Keep opening centres apart across every route (only the frame-0 pose; no runtime
+    // ped-ped collision is added). Hard-penalise anything below the minimum spacing.
+    let spacing = 0;
+    for (const p of chosen) {
+      const gap = Math.hypot(pose.x - p.x, pose.z - p.z);
+      if (gap < PED_START_MIN_SPACING) {
+        spacing += 1e6 + (PED_START_MIN_SPACING - gap) * 1e5;
+      } else if (gap < 1.1) {
+        spacing += (1.1 - gap) * 20;
+      }
+    }
+    const score = delta + spacing;
+    if (score < bestScore - 1e-9) {
+      bestScore = score;
+      best = d;
+      bestPose = pose;
+    }
+  }
+  return { dist: best, pose: { x: bestPose.x, z: bestPose.z } };
+}
 
 // Fixed road furniture derived from the road network (markings in baseWorld).
 const CROSSWALK_RECTS: Rect[] = [
@@ -927,6 +1014,17 @@ function buildMap(mapSeed: number, attempt: number): MapLayout {
       color: palm.color, color2: palm.color2,
     });
   }
+  // Outer park treeline: real edible trees at the old backdrop tree positions (kept after the
+  // handcrafted coast palms so existing city/coast entity ids and seeded city rolls stay stable).
+  for (const t of OUTER_PARK_TREES) {
+    treeDefsSpecs.push({ variant: t.variant, x: t.x, z: t.z, color: t.color, color2: t.color2 });
+    defs.push({
+      id: nextId('tree'), kind: 'tree', variant: t.variant, x: t.x, z: t.z,
+      rotY: Math.abs(t.x * 13.1 + t.z * 7.7) % 6.28,
+      size: t.size, score: t.score, solidR: 0.34, baseY: surfaceY(t.x, t.z),
+      color: t.color, color2: t.color2,
+    });
+  }
 
   // ---- 11. Props -------------------------------------------------------------
   const propRect = takenParkedRects;
@@ -947,7 +1045,7 @@ function buildMap(mapSeed: number, attempt: number): MapLayout {
     if (opts.pads !== false) {
       for (const p of pickupDefs) if (Math.hypot(p.x - x, p.z - z) < r + 1.15) return false;
       for (const g of goldSpots) if (Math.hypot(g.x - x, g.z - z) < r + 1.2) return false;
-      for (const s of SAFE_SPAWN_POOL) if (Math.hypot(s.x - x, s.z - z) < r + 1.25) return false;
+      for (const s of SPAWN_RESERVED_POINTS) if (Math.hypot(s.x - x, s.z - z) < r + 1.25) return false;
     }
     if (Math.hypot(x - TRUCK_POS.x, z - TRUCK_POS.z) < r + 2.0) return false;
     for (const lm of defs) {
@@ -971,6 +1069,13 @@ function buildMap(mapSeed: number, attempt: number): MapLayout {
   // Street lamps: stable rhythm on main corners + boardwalk.
   for (const [x,z] of STREET_LAMPS) {
     pushProp('lamp', x, z, { size: 0.42, score: 15, solidR: 0.18, color: '#2d486e', color2: '#ffe58a' }, 0.2);
+  }
+
+  // Central opening cone chains: compliant median/intersection-edge clusters so a hole
+  // leaving the centre spawn can eat continuously along four straight spokes.
+  for (const c of CENTRAL_OPENING_CONES) {
+    if (!propClearAll(c.x, c.z, 0.22)) continue;
+    pushProp('cone', c.x, c.z, { size: 0.3, score: 8, solidR: 0.22, color: '#ff7a3d', color2: '#fff6e5' }, 0.22);
   }
 
   // Sidewalk furniture candidates around every block interior sidewalk ring (inset 1.42).
@@ -997,11 +1102,11 @@ function buildMap(mapSeed: number, attempt: number): MapLayout {
       placed += 1;
     }
   };
-  pickSidewalk('bench', 12, 0.42, (rotY) => ({ size: 0.55, score: 22, solidR: 0.42, rotY, color: '#c9844d', color2: '#ffb36b' }));
-  pickSidewalk('trash', 12, 0.28, () => ({ size: 0.38, score: 12, solidR: 0.28, color: '#2f9f9b', color2: '#fff1d6' }));
-  pickSidewalk('hydrant', 8, 0.24, () => ({ size: 0.32, score: 12, solidR: 0.24, color: '#ff5a5a', color2: '#ffd166' }));
-  pickSidewalk('planter', 8, 0.34, () => ({ size: 0.48, score: 18, solidR: 0.34, color: '#ff9c6b', color2: '#59cc72' }));
-  pickSidewalk('cone', 8, 0.22, () => ({ size: 0.3, score: 8, solidR: 0.22, color: '#ff7a3d', color2: '#fff6e5' }));
+  pickSidewalk('bench', 20, 0.42, (rotY) => ({ size: 0.55, score: 22, solidR: 0.42, rotY, color: '#c9844d', color2: '#ffb36b' }));
+  pickSidewalk('trash', 18, 0.28, () => ({ size: 0.38, score: 12, solidR: 0.28, color: '#2f9f9b', color2: '#fff1d6' }));
+  pickSidewalk('hydrant', 14, 0.24, () => ({ size: 0.32, score: 12, solidR: 0.24, color: '#ff5a5a', color2: '#ffd166' }));
+  pickSidewalk('planter', 14, 0.34, () => ({ size: 0.48, score: 18, solidR: 0.34, color: '#ff9c6b', color2: '#59cc72' }));
+  pickSidewalk('cone', 14, 0.22, () => ({ size: 0.3, score: 8, solidR: 0.22, color: '#ff7a3d', color2: '#fff6e5' }));
 
   // Starter clusters: a handful of small sidewalk edibles near every AI spawn so each
   // district opens with comparable easy food (player spawn keeps its busy central plaza).
@@ -1049,9 +1154,9 @@ function buildMap(mapSeed: number, attempt: number): MapLayout {
 
   // Beach set: umbrellas, sandcastles, beach balls.
   const beachCands: PropCand[] = [];
-  for (const x of [70.4, 73.2, 75.9]) {
+  for (const x of [69.8, 72.2, 74.4]) {
     for (let z = -43; z <= 43; z += 5.3) {
-      const zz = z + (Math.abs(x - 73.2) < 0.5 ? 2.1 : 0);
+      const zz = z + (Math.abs(x - 72.2) < 0.5 ? 2.1 : 0);
       if (Math.hypot(x - PIER_CENTER.x, zz - PIER_CENTER.z) < 7.4) continue;
       beachCands.push({ x, z: zz, rotY: rng.range(0, TAU) });
     }
@@ -1086,20 +1191,381 @@ function buildMap(mapSeed: number, attempt: number): MapLayout {
     placedB += 1;
   }
 
+  // Outer park small items (new): promenade benches / bins / planters / cones on the
+  // enterable lawn ring. They respect trees, new ped loops, bounds and spawn clearances.
+  const outerPropCands: PropCand[] = [];
+  for (const sz of [-1, 1]) {
+    for (let x = -54; x <= 54.01; x += 4.5) {
+      if ((x > -40.5 && x < -31.5) || (x > -5.5 && x < 5.5) || (x > 31.5 && x < 40.5)) continue;
+      outerPropCands.push({ x, z: sz * 50.75, rotY: sz > 0 ? Math.PI : 0 });
+    }
+  }
+  for (let z = -52.5; z <= 52.51; z += 5.25) {
+    if (Math.abs(z) < 5.5 || Math.abs(Math.abs(z) - 26) < 4.5) continue;
+    outerPropCands.push({ x: -62.4, z, rotY: -Math.PI / 2 });
+  }
+  const outerPotCols = ['#ff9c6b', '#ffb36b', '#ff8fb1', '#b79cff'];
+  const placeOuterProps = (
+    variant: string,
+    count: number,
+    r: number,
+    make: (rotY: number, idx: number) => Partial<Omit<EntityDef, 'id' | 'variant' | 'x' | 'z'>> & { size: number; score: number; solidR: number; color: string },
+  ): void => {
+    let placed = 0;
+    for (const c of rng.shuffle(outerPropCands)) {
+      if (placed >= count) break;
+      if (!propClearAll(c.x, c.z, r)) continue;
+      pushProp(variant, c.x, c.z, make(c.rotY, placed), r, c.rotY);
+      placed += 1;
+    }
+  };
+  placeOuterProps('bench', 10, 0.42, (rotY) => ({ size: 0.55, score: 22, solidR: 0.42, rotY, color: '#c9844d', color2: '#ffb36b' }));
+  placeOuterProps('trash', 8, 0.28, () => ({ size: 0.38, score: 12, solidR: 0.28, color: '#2f9f9b', color2: '#fff1d6' }));
+  placeOuterProps('planter', 12, 0.34, (_rotY, idx) => ({ size: 0.48, score: 18, solidR: 0.34, color: outerPotCols[idx % outerPotCols.length], color2: '#59cc72' }));
+  placeOuterProps('cone', 6, 0.22, () => ({ size: 0.3, score: 8, solidR: 0.22, color: '#ff7a3d', color2: '#fff6e5' }));
+
   // Parked ice-cream truck on the boardwalk (stable id).
   defs.push({
     id: 'truck_01', kind: 'car', variant: 'truck', x: TRUCK_POS.x, z: TRUCK_POS.z, rotY: Math.PI / 2,
     size: 1.55, score: 160, solidR: 0.95, baseY: 0.13, color: '#ff8fb1', color2: '#fff1c1', accent: '#36c8c8', label: '冰淇淋',
   });
 
+  // ---- 11b. Expanded-map themed zones (independent PRNG stream) --------------
+  // The existing city rolls above are left byte-identical; every new region and
+  // prop below draws only from zoneRng, and is appended after all old city props.
+  const zoneRng = new Rng(mixSeed(mapSeed ^ Math.imul(attempt + 1, 0x51ed270b), 0x5a4f5a4e));
+
+  // Fixed swallowable park pond replaces the old static pond decoration (B1).
+  defs.push({
+    id: 'park_pond', kind: 'prop', variant: 'pond', x: PARK_POND.x, z: PARK_POND.z, rotY: 0,
+    size: 2.15, score: 180, solidR: 2.1, baseY: surfaceY(PARK_POND.x, PARK_POND.z),
+    color: '#4fc3e8', color2: '#bfeef5', accent: '#f7d9a3',
+  });
+  placedProps.push({ x: PARK_POND.x, z: PARK_POND.z, r: 2.15, id: 'park_pond' });
+
+  const insideZone = (r: ZoneRect, x: number, z: number, rad: number): boolean =>
+    x >= r.x0 + rad + 0.05 && x <= r.x1 - rad - 0.05 && z >= r.z0 + rad + 0.05 && z <= r.z1 - rad - 0.05;
+  const newLaneClear = (x: number, z: number, rad: number): boolean => {
+    for (const s of LANE_SAMPLES) {
+      if (Math.hypot(x - s.x, z - s.z) < LANE_HALF + rad + 0.25) return false;
+    }
+    return true;
+  };
+  const canNew = (variant: NewPropVariant, x: number, z: number, rect?: ZoneRect): boolean => {
+    const m = NEW_PROP_META[variant];
+    if (rect && !insideZone(rect, x, z, m.placeR)) return false;
+    if (!newLaneClear(x, z, m.placeR)) return false;
+    return propClearAll(x, z, m.placeR);
+  };
+  const putNew = (
+    variant: NewPropVariant,
+    x: number,
+    z: number,
+    rotY: number,
+    pal: NewPropPalette,
+    rect?: ZoneRect,
+  ): boolean => {
+    if (!canNew(variant, x, z, rect)) return false;
+    const m = NEW_PROP_META[variant];
+    pushProp(
+      variant,
+      x,
+      z,
+      { size: m.size, score: m.score, solidR: m.solidR, color: pal.color, color2: pal.color2, accent: pal.accent },
+      m.placeR,
+      rotY,
+    );
+    placedProps[placedProps.length - 1].r = m.placeR;
+    return true;
+  };
+  const tryLine = (
+    variant: NewPropVariant,
+    cx: number,
+    cz: number,
+    stepX: number,
+    stepZ: number,
+    count: number,
+    rect?: ZoneRect,
+    pal?: NewPropPalette,
+    rotBase = 0,
+  ): boolean => {
+    const m = NEW_PROP_META[variant];
+    const pts: Array<{ x: number; z: number }> = [];
+    for (let i = 0; i < count; i++) {
+      const t = i - (count - 1) / 2;
+      pts.push({ x: cx + stepX * t, z: cz + stepZ * t });
+    }
+    for (let i = 0; i < pts.length; i++) {
+      if (!canNew(variant, pts[i].x, pts[i].z, rect)) return false;
+      for (let j = 0; j < i; j++) {
+        if (Math.hypot(pts[i].x - pts[j].x, pts[i].z - pts[j].z) < m.placeR * 2 + 0.18) return false;
+      }
+    }
+    const chosenPal = pal ?? zoneRng.pick(NEW_PROP_PALETTES[variant]);
+    for (const p of pts) {
+      putNew(variant, p.x, p.z, rotBase + zoneRng.range(-0.25, 0.25), chosenPal, rect);
+    }
+    return true;
+  };
+  const placeRandomInRect = (
+    variant: NewPropVariant,
+    count: number,
+    rect: ZoneRect,
+    tries = 260,
+  ): number => {
+    const m = NEW_PROP_META[variant];
+    let placed = 0;
+    let guard = 0;
+    while (placed < count && guard++ < tries) {
+      const x = rect.x0 + m.placeR + 0.1 + zoneRng.next() * Math.max(0.01, rect.x1 - rect.x0 - 2 * (m.placeR + 0.1));
+      const z = rect.z0 + m.placeR + 0.1 + zoneRng.next() * Math.max(0.01, rect.z1 - rect.z0 - 2 * (m.placeR + 0.1));
+      if (putNew(variant, x, z, zoneRng.range(0, TAU), zoneRng.pick(NEW_PROP_PALETTES[variant]), rect)) placed += 1;
+    }
+    return placed;
+  };
+
+  // ---- North market: 6 seeded stall pairs + crates in front, boardwalk stalls/ends.
+  const northR = MAP_ZONE_RECTS.northMarket;
+  const northSlots = [-70.5, -55, -39.5, -24, -8.5, 7, 22.5, 38, 53.5];
+  const chosenNorthSlots = zoneRng.shuffle(northSlots).slice(0, 6).sort((a, b) => a - b);
+  for (const sx of chosenNorthSlots) {
+    const pal = zoneRng.pick(NEW_PROP_PALETTES.market_stall);
+    const sz = -63.5 + zoneRng.range(-0.12, 0.16);
+    for (const off of [-1.45, 1.45]) {
+      putNew('market_stall', sx + off, sz, 0, pal, northR);
+    }
+  }
+  // Crates: 5 per chosen cluster in front of the two stalls (30 land crates).
+  for (let ci = 0; ci < chosenNorthSlots.length; ci++) {
+    const slot = chosenNorthSlots[ci];
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const cz = -61.45 + zoneRng.range(-0.1, 0.1) + attempt * 0.16;
+      if (tryLine('fruit_crate', slot, cz, 1.12, 0, 5, northR)) break;
+    }
+  }
+  // North boardwalk end: 2 stalls + 2 crates each + ice cart + mailbox.
+  const nbwR = MAP_ZONE_RECTS.northBoardwalkEnd;
+  for (const sx of [61.4, 64.2]) {
+    const pal = zoneRng.pick(NEW_PROP_PALETTES.market_stall);
+    putNew('market_stall', sx, -63.5, 0, pal, nbwR);
+    tryLine('fruit_crate', sx, -61.55, 1.12, 0, 2, nbwR, zoneRng.pick(NEW_PROP_PALETTES.fruit_crate));
+  }
+  placeRandomInRect('ice_cart', 1, nbwR);
+  placeRandomInRect('mailbox', 1, nbwR);
+  // North beach end: 2 fruit crates + 3 beach balls.
+  const nbeR = MAP_ZONE_RECTS.northBeachEnd;
+  tryLine('fruit_crate', 72.0, -62.4, 1.12, 0, 2, nbeR);
+  tryLine('beach_ball', 72.0, -64.55, 1.1, 0, 3, nbeR);
+  // North land extras: 1 ice cart + 1 mailbox (seeded random spot).
+  placeRandomInRect('ice_cart', 1, northR);
+  placeRandomInRect('mailbox', 1, northR);
+
+  // ---- South picnic water garden: pond + fountain anchors, picnic lines, ends.
+  const southR = MAP_ZONE_RECTS.southGarden;
+  const waterAnchors = [-69, -52, -35, -18, -1, 16, 33, 50];
+  const shuffledWater = zoneRng.shuffle(waterAnchors);
+  let pondX: number | null = null;
+  for (const ax of shuffledWater) {
+    if (putNew('pond', ax, 62.6, zoneRng.range(0, TAU), zoneRng.pick(NEW_PROP_PALETTES.pond), southR)) {
+      pondX = ax;
+      break;
+    }
+  }
+  if (pondX === null && placeRandomInRect('pond', 1, southR) === 1) {
+    pondX = defs.find((d) => d.id.startsWith('prop_pond_'))?.x ?? null;
+  }
+  let fountainOk = false;
+  for (const ax of shuffledWater) {
+    if (pondX !== null && Math.abs(ax - pondX) < 12) continue;
+    if (putNew('fountain', ax, 62.5, zoneRng.range(0, TAU), zoneRng.pick(NEW_PROP_PALETTES.fountain), southR)) {
+      fountainOk = true;
+      break;
+    }
+  }
+  if (!fountainOk) placeRandomInRect('fountain', 1, southR);
+  // 20 picnic baskets in seeded 3/4-basket lines.
+  const southAnchors: Array<{ x: number; z: number }> = [];
+  for (const z of [60.8, 64.4]) {
+    for (let x = -73; x <= 54; x += 4.6) southAnchors.push({ x, z });
+  }
+  const shuffledSouth = zoneRng.shuffle(southAnchors);
+  const basketGroups = [4, 4, 3, 3, 3, 3];
+  let basketCursor = 0;
+  for (const gs of basketGroups) {
+    let ok = false;
+    let tries = 0;
+    while (!ok && tries++ < shuffledSouth.length) {
+      const a = shuffledSouth[basketCursor++ % shuffledSouth.length];
+      ok = tryLine('picnic_basket', a.x, a.z, 1.15, 0, gs, southR, zoneRng.pick(NEW_PROP_PALETTES.picnic_basket));
+    }
+  }
+  // 3 garden beach balls in one line; mailbox x2 and ice cart x1 elsewhere in garden.
+  {
+    let ok = false;
+    const anchors = zoneRng.shuffle(southAnchors);
+    for (const a of anchors) {
+      if (tryLine('beach_ball', a.x, a.z, 1.08, 0, 3, southR)) {
+        ok = true;
+        break;
+      }
+    }
+  }
+  placeRandomInRect('mailbox', 2, southR);
+  placeRandomInRect('ice_cart', 1, southR);
+  // South boardwalk end: 3 picnic baskets + ice cart.
+  const sbwR = MAP_ZONE_RECTS.southBoardwalkEnd;
+  {
+    let ok = false;
+    for (let attempt = 0; attempt < 12 && !ok; attempt++) {
+      const z = 61.6 + zoneRng.range(-0.5, 0.9);
+      const x = 63.6 + zoneRng.range(-0.6, 0.6);
+      ok = tryLine('picnic_basket', x, z, 1.15, 0, 3, sbwR, zoneRng.pick(NEW_PROP_PALETTES.picnic_basket));
+    }
+  }
+  placeRandomInRect('ice_cart', 1, sbwR);
+  // South beach end: 3 picnic baskets + 2 beach balls.
+  const sbeR = MAP_ZONE_RECTS.southBeachEnd;
+  tryLine('picnic_basket', 71.8, 62.4, 1.15, 0, 3, sbeR);
+  tryLine('beach_ball', 71.8, 64.7, 1.1, 0, 2, sbeR);
+
+  // ---- West sports/playground strip: court-side skateboard lines + play balls.
+  const westR = MAP_ZONE_RECTS.westSports;
+  const westZSlots: number[] = [];
+  for (let z = -53; z <= 53; z += 6.6) westZSlots.push(z);
+  {
+    const groups = [4, 4, 3, 3];
+    const shuffledZ = zoneRng.shuffle(westZSlots);
+    let cursor = 0;
+    for (const gs of groups) {
+      let ok = false;
+      let tries = 0;
+      while (!ok && tries++ < shuffledZ.length) {
+        const az = shuffledZ[cursor++ % shuffledZ.length];
+        const ax = -74.3 + zoneRng.range(-1.0, 1.3);
+        ok = tryLine('skateboard', ax, az, 0, 1.25, gs, westR, zoneRng.pick(NEW_PROP_PALETTES.skateboard), zoneRng.range(0, TAU));
+      }
+    }
+    const ballAnchors = zoneRng.shuffle(westZSlots);
+    for (let g = 0; g < 2; g++) {
+      let ok = false;
+      for (let tries = 0; tries < ballAnchors.length && !ok; tries++) {
+        const az = ballAnchors[(g * 5 + tries) % ballAnchors.length];
+        const ax = -73.3 + zoneRng.range(-0.8, 0.8);
+        ok = tryLine('beach_ball', ax, az, 1.1, 0, 3, westR, zoneRng.pick(NEW_PROP_PALETTES.beach_ball));
+      }
+    }
+  }
+  placeRandomInRect('mailbox', 2, westR);
+
+  // ---- Scattered new clutter in old city / beach / outer park (seeded, light).
+  const reserveClearFar = (x: number, z: number, r: number): boolean => {
+    for (const s of SPAWN_RESERVED_POINTS) {
+      if (Math.hypot(s.x - x, s.z - z) < r + 8.0) return false;
+    }
+    return true;
+  };
+  const canNewFarSpawn = (variant: NewPropVariant, x: number, z: number, rect?: ZoneRect): boolean => {
+    const m = NEW_PROP_META[variant];
+    if (!reserveClearFar(x, z, m.placeR)) return false;
+    return canNew(variant, x, z, rect);
+  };
+  const placeScatter = (
+    variant: NewPropVariant,
+    count: number,
+    cands: Array<{ x: number; z: number; rotY?: number }>,
+    rect?: ZoneRect,
+    requireFar = true,
+  ): number => {
+    let placed = 0;
+    for (const c of cands) {
+      if (placed >= count) break;
+      if (requireFar ? !canNewFarSpawn(variant, c.x, c.z, rect) : !canNew(variant, c.x, c.z, rect)) continue;
+      const m = NEW_PROP_META[variant];
+      const pal = zoneRng.pick(NEW_PROP_PALETTES[variant]);
+      pushProp(
+        variant,
+        c.x,
+        c.z,
+        {
+          size: m.size,
+          score: m.score,
+          solidR: m.solidR,
+          color: pal.color,
+          color2: pal.color2,
+          accent: pal.accent,
+        },
+        m.placeR,
+        c.rotY ?? zoneRng.range(0, TAU),
+      );
+      placed += 1;
+    }
+    return placed;
+  };
+  const extraCityCands: Array<{ x: number; z: number; rotY: number }> = [];
+  for (const b of BLOCKS) {
+    for (const inset of [0.95, 2.15]) {
+      for (const f of [0.05, 0.14, 0.23, 0.32, 0.41, 0.5, 0.59, 0.68, 0.77, 0.86, 0.95]) {
+        const x = b.x0 + inset + f * (b.x1 - b.x0 - 2 * inset);
+        extraCityCands.push({ x, z: b.z0 + inset, rotY: Math.PI });
+        extraCityCands.push({ x, z: b.z1 - inset, rotY: 0 });
+        const z = b.z0 + inset + f * (b.z1 - b.z0 - 2 * inset);
+        extraCityCands.push({ x: b.x0 + inset, z, rotY: Math.PI / 2 });
+        extraCityCands.push({ x: b.x1 - inset, z, rotY: -Math.PI / 2 });
+      }
+    }
+  }
+  const allCityCands = [...sidewalkCands, ...extraCityCands];
+  const centralCands = zoneRng.shuffle(allCityCands.filter((c) => Math.hypot(c.x, c.z) <= 14));
+  const sidewalkFar = zoneRng.shuffle(
+    allCityCands.filter(
+      (c) => Math.hypot(c.x, c.z) > 14 && SPAWN_RESERVED_POINTS.every((s) => Math.hypot(c.x - s.x, c.z - s.z) >= 8.0),
+    ),
+  );
+  // Centre neighbourhood: small varied group (mailbox x2, ball, skateboard, fruit crate, picnic basket).
+  // Uses normal prop clearance (r+1.25 from every reserved spawn) so it never auto-eats at spawn.
+  placeScatter('mailbox', 2, centralCands, undefined, false);
+  placeScatter('beach_ball', 1, centralCands, undefined, false);
+  placeScatter('skateboard', 1, centralCands, undefined, false);
+  placeScatter('fruit_crate', 1, centralCands, undefined, false);
+  placeScatter('picnic_basket', 1, centralCands, undefined, false);
+  const otherCityCands = sidewalkFar;
+  // Old city non-central: mailbox x1, ball x1, skateboards x2.
+  placeScatter('mailbox', 1, otherCityCands);
+  placeScatter('beach_ball', 1, otherCityCands);
+  placeScatter('skateboard', 2, otherCityCands);
+  // Old beach: 4 beach balls, 1 ice cart, 1 mailbox.
+  const beachScatterCands: Array<{ x: number; z: number }> = [];
+  for (const x of [70.2, 72.4, 74.3]) {
+    for (let z = -52; z <= 52; z += 5.2) {
+      if (Math.hypot(x - PIER_CENTER.x, z - PIER_CENTER.z) < 7.6) continue;
+      beachScatterCands.push({ x, z: z + zoneRng.range(-1.4, 1.4) });
+    }
+  }
+  placeScatter('ice_cart', 1, zoneRng.shuffle(beachScatterCands));
+  placeScatter('beach_ball', 4, zoneRng.shuffle(beachScatterCands));
+  placeScatter('mailbox', 1, zoneRng.shuffle(beachScatterCands));
+  // Old outer park: 3 skateboards on free promenade/lawn spots.
+  const outerScatterCands: Array<{ x: number; z: number }> = [];
+  for (const c of outerPropCands) outerScatterCands.push({ x: c.x, z: c.z });
+  for (let z = -52; z <= 52; z += 6.5) {
+    for (const x of [-66.8, -61.8, -59.9]) outerScatterCands.push({ x, z });
+  }
+  placeScatter('skateboard', 3, zoneRng.shuffle(outerScatterCands));
+
   // ---- 12. Pedestrians --------------------------------------------------------
   let pedCount = 0;
+  const chosenPedPoses: Vec2[] = [];
   for (const plan of PED_ROUTE_PLAN) {
     const len = routeLength(plan.routeId);
     const jitter = rng.range(0, 1 / plan.count);
     for (let k = 0; k < plan.count; k++) {
       const frac = (k + 0.35 + jitter + ((pedCount * 0.37) % 1) * 0.25) / plan.count;
-      const startDist = (((frac % 1) + 1) % 1) * len;
+      const idealDist = (((frac % 1) + 1) % 1) * len;
+      // Snap to the nearest legal route phase: clear of every spawn point and of every
+      // already-placed pedestrian (including other routes) at frame 0.
+      const chosen = choosePedStartDist(plan.routeId, len, idealDist, chosenPedPoses);
+      const startDist = chosen.dist;
+      chosenPedPoses.push(chosen.pose);
       const c = PED_COLORS[(pedCount + rng.int(PED_COLORS.length)) % PED_COLORS.length];
       defs.push({
         id: nextId('ped'), kind: 'ped', variant: PED_VARIANTS[pedCount % PED_VARIANTS.length],
@@ -1121,11 +1587,11 @@ function buildMap(mapSeed: number, attempt: number): MapLayout {
     if (plan.routeId === 'car_center_s') {
       const zAt = -6.4 - rng.range(0, 3.2); // heading +Z
       const z0 = zAt - speed * 0.35;
-      fraction = (z0 + 51.5) / len;
+      fraction = (z0 + 56.8) / len;
     } else if (plan.routeId === 'car_center_n') {
       const zAt = 5.4 + rng.range(0, 3.0); // heading -Z
       const z0 = zAt + speed * 0.35;
-      fraction = (51.5 - z0) / len;
+      fraction = (56.8 - z0) / len;
     } else if (plan.routeId === 'car_main_w2') {
       const xAt = -7.5 - rng.range(0, 3.5);
       const x0 = xAt + speed * 0.35;
@@ -1216,7 +1682,7 @@ export function validateMap(layout: MapLayout): string[] {
   for (const d of defs) {
     if (seen.has(d.id)) issues.push(`duplicate entity id ${d.id}`);
     seen.add(d.id);
-    if (!/^[a-z]+(_[a-z0-9]+)*_\d+$|^landmark_[a-z]+$|^truck_\d+$/.test(d.id)) issues.push(`unexpected id format ${d.id}`);
+    if (!/^[a-z]+(_[a-z0-9]+)*_\d+$|^landmark_[a-z]+$|^truck_\d+$|^park_pond$/.test(d.id)) issues.push(`unexpected id format ${d.id}`);
     if (!Number.isFinite(d.x) || !Number.isFinite(d.z)) issues.push(`${d.id} non-finite position`);
   }
   const count = (fn: (d: EntityDef) => boolean): number => defs.filter(fn).length;
@@ -1346,11 +1812,35 @@ export function validateMap(layout: MapLayout): string[] {
       }
     }
   }
-  // initial peds should not start inside a hole's local panic ring
+  // fixed routes must stay inside the playable field
+  for (const r of Object.values(ROUTES)) {
+    for (const [x, z] of r.points) {
+      if (x < PLAY_BOUNDS.minX || x > PLAY_BOUNDS.maxX || z < PLAY_BOUNDS.minZ || z > PLAY_BOUNDS.maxZ) {
+        issues.push(`route ${r.id} point (${x},${z}) outside bounds`);
+        break;
+      }
+    }
+  }
+  // initial peds should not start inside a hole's local panic ring or near any reserved spawn point
+  const pedStartPoses: Vec2[] = [];
   for (const p of peds) {
     const pose = sampleRoute(p.routeId!, p.startDist ?? 0);
+    pedStartPoses.push({ x: pose.x, z: pose.z });
     for (const h of layout.holes) {
       if (Math.hypot(pose.x - h.spawnX, pose.z - h.spawnZ) < 4.15) issues.push(`${p.id} starts next to ${h.id}`);
+    }
+    for (const s of SPAWN_RESERVED_POINTS) {
+      if (Math.hypot(pose.x - s.x, pose.z - s.z) < PED_SPAWN_CLEARANCE - 1e-6) {
+        issues.push(`${p.id} starts near reserved spawn (${s.x},${s.z})`);
+        break;
+      }
+    }
+  }
+  for (let i = 0; i < pedStartPoses.length; i++) {
+    for (let j = i + 1; j < pedStartPoses.length; j++) {
+      if (Math.hypot(pedStartPoses[i].x - pedStartPoses[j].x, pedStartPoses[i].z - pedStartPoses[j].z) < PED_START_MIN_SPACING - 1e-6) {
+        issues.push(`${peds[i].id}/${peds[j].id} start too close (${Math.hypot(pedStartPoses[i].x - pedStartPoses[j].x, pedStartPoses[i].z - pedStartPoses[j].z).toFixed(2)})`);
+      }
     }
   }
 
@@ -1496,9 +1986,113 @@ export function validateMap(layout: MapLayout): string[] {
     if (late.drops.filter((d) => d.zone === z && d.kind === 'drop').length !== 2) issues.push(`zone ${z} drop count`);
   }
 
+  // ---- outer park treeline (real edible trees on the enterable park ring) --
+  for (const spec of OUTER_PARK_TREES) {
+    const matches = defs.filter(
+      (d) => d.kind === 'tree' && Math.abs(d.x - spec.x) < 1e-6 && Math.abs(d.z - spec.z) < 1e-6,
+    );
+    if (matches.length !== 1) {
+      issues.push(`outer park tree missing/duplicate at (${spec.x},${spec.z})`);
+      continue;
+    }
+    const d = matches[0];
+    if (d.variant !== spec.variant) issues.push(`${d.id} outer tree variant mismatch`);
+    if (d.color !== spec.color || d.color2 !== spec.color2) issues.push(`${d.id} outer tree color mismatch`);
+    if (Math.abs(d.size - spec.size) > 1e-6 || d.score !== spec.score) issues.push(`${d.id} outer tree stats mismatch`);
+    if (d.solidR !== 0.34 || d.routeId) issues.push(`${d.id} outer tree collision/route invalid`);
+    if (Math.abs(d.baseY - surfaceY(d.x, d.z)) > 1e-6) issues.push(`${d.id} outer tree baseY mismatch`);
+    if (d.x < PLAY_BOUNDS.minX || d.x > PLAY_BOUNDS.maxX || d.z < PLAY_BOUNDS.minZ || d.z > PLAY_BOUNDS.maxZ) {
+      issues.push(`${d.id} outer tree outside bounds`);
+    }
+  }
+
+  // ---- central opening cone chains -----------------------------------------
+  for (const spec of CENTRAL_OPENING_CONES) {
+    const hits = defs.filter(
+      (d) => d.kind === 'prop' && d.variant === 'cone' && Math.abs(d.x - spec.x) < 1e-6 && Math.abs(d.z - spec.z) < 1e-6,
+    );
+    if (hits.length !== 1) {
+      issues.push(`central opening cone missing/duplicate at (${spec.x},${spec.z})`);
+      continue;
+    }
+    const d = hits[0];
+    if (d.size !== 0.3 || d.score !== 8 || d.solidR !== 0.22) issues.push(`${d.id} central cone stats mismatch`);
+    if (Math.abs(d.baseY - surfaceY(d.x, d.z)) > 1e-6) issues.push(`${d.id} central cone baseY mismatch`);
+  }
+  const outerProps = defs.filter((d) => d.kind === 'prop' && (d.x < -58 || Math.abs(d.z) > 48));
+  if (outerProps.length < 30) issues.push(`too few outer park props (${outerProps.length})`);
+
+  // ---- park pond + expanded-map themed props --------------------------------
+  const parkPonds = defs.filter((d) => d.id === 'park_pond');
+  if (parkPonds.length !== 1) {
+    issues.push(`park_pond count ${parkPonds.length} != 1`);
+  } else {
+    const pond = parkPonds[0];
+    if (pond.kind !== 'prop' || pond.variant !== 'pond') issues.push('park_pond must be kind prop variant pond');
+    if (Math.abs(pond.x - PARK_POND.x) > 1e-6 || Math.abs(pond.z - PARK_POND.z) > 1e-6) issues.push('park_pond moved');
+    if (pond.size !== 2.15 || pond.solidR !== 2.1 || pond.score !== 180) issues.push('park_pond stats mismatch');
+    if (Math.abs(pond.baseY - surfaceY(pond.x, pond.z)) > 1e-6) issues.push('park_pond baseY mismatch');
+  }
+  const newVariantSet = new Set<string>(NEW_PROP_VARIANTS);
+  const newProps = defs.filter((d) => d.kind === 'prop' && newVariantSet.has(d.variant));
+  if (newProps.length < 100 || newProps.length > 150) issues.push(`new themed prop count ${newProps.length} outside 100..150`);
+  for (const variant of NEW_PROP_VARIANTS) {
+    if (!newProps.some((d) => d.variant === variant)) issues.push(`missing new prop variant ${variant}`);
+  }
+  const newWater = newProps.filter((d) => d.variant === 'pond' || d.variant === 'fountain');
+  if (newWater.length < 2 || newWater.length > 3) issues.push(`new water feature count ${newWater.length} invalid`);
+  const zoneKeys = Object.keys(MAP_ZONE_RECTS) as Array<keyof typeof MAP_ZONE_RECTS>;
+  for (const key of zoneKeys) {
+    const r = MAP_ZONE_RECTS[key];
+    const inZone = newProps.filter((d) => zonePointInRect(r, d.x, d.z)).length;
+    if (inZone < 2) issues.push(`zone ${key} has too few new props (${inZone})`);
+  }
+  for (const d of newProps) {
+    const meta = NEW_PROP_META[d.variant as keyof typeof NEW_PROP_META];
+    if (!meta || d.size !== meta.size || d.solidR !== meta.solidR) issues.push(`${d.id} new prop meta mismatch`);
+    if (d.x < PLAY_BOUNDS.minX || d.x > PLAY_BOUNDS.maxX || d.z < PLAY_BOUNDS.minZ || d.z > PLAY_BOUNDS.maxZ) issues.push(`${d.id} new prop outside bounds`);
+    if (Math.abs(d.baseY - surfaceY(d.x, d.z)) > 1e-6) issues.push(`${d.id} new prop baseY mismatch`);
+    for (const r of ALL_PED_ROUTES) {
+      let blocked = false;
+      for (const s of r.segs) {
+        if (pointSegDist(d.x, d.z, s[0], s[1], s[2], s[3]) < 0.23 + d.solidR + 0.05) {
+          issues.push(`${d.id} new prop blocks ped route ${r.id}`);
+          blocked = true;
+          break;
+        }
+      }
+      if (blocked) break;
+    }
+    if (Math.abs(d.z) < 58 && d.x > -70 && d.x < 59) {
+      for (const s of LANE_SAMPLES) {
+        if (Math.hypot(d.x - s.x, d.z - s.z) < LANE_HALF + d.solidR + 0.05) {
+          issues.push(`${d.id} new prop too close to moving lane`);
+          break;
+        }
+      }
+    }
+  }
+
+  // ---- opening edible static density (single-player initial r=0.92) ----------
+  const openingEdibleStatic = defs.filter(
+    (d) =>
+      !d.routeId &&
+      d.kind !== 'ped' &&
+      d.kind !== 'tree' &&
+      d.kind !== 'car' &&
+      d.kind !== 'gold' &&
+      d.kind !== 'cargo' &&
+      d.kind !== 'drop' &&
+      d.kind !== 'landmark' &&
+      d.size <= START_RADIUS + 1e-9,
+  ).length;
+  if (openingEdibleStatic < 275 || openingEdibleStatic > 350) {
+    issues.push(`opening edible static count ${openingEdibleStatic} outside 275..350`);
+  }
+
   // ---- sanity on counts -----------------------------------------------------
-  if (count((d) => d.kind === 'prop') < 45) issues.push('too few props');
-  if (count((d) => d.kind === 'tree') < 26) issues.push('too few trees');
+  if (count((d) => d.kind === 'prop') < 315) issues.push(`too few props (${count((d) => d.kind === 'prop')})`);
+  if (count((d) => d.kind === 'tree') < 26 + OUTER_PARK_TREES.length) issues.push('too few trees');
   return issues;
 }
 

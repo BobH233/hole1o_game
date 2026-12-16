@@ -150,7 +150,7 @@ try {
   // short spawn shield). Every gesture therefore:
   //   1. waits until the local seat is alive, non-spectator, connected, input
   //      enabled/ticking, prediction settled, and the pressed direction has
-  //      bounds/obstacle clearance for the original displacement threshold;
+  //      authoritative round-bounds clearance for the original displacement threshold;
   //   2. captures a fresh baseline AFTER respawn/settle so respawn teleport is
   //      never counted as keyboard movement;
   //   3. records before/after alive, spectator, tick, pose, ack, wire input
@@ -256,7 +256,7 @@ try {
     const s = window.__live.session;
     const v = s.getAuthoritativeView();
     const local = v && v.you ? v.holes[v.you.playerId] : null;
-    if (!v || !v.layout || !local) return null;
+    if (!v || !v.layout || !v.layout.bounds || !local) return null;
     const b = v.layout.bounds;
     const runways = {};
     for (const key of Object.keys(dirs)) {
@@ -267,36 +267,8 @@ try {
       else if (dx < -1e-9) bound = Math.min(bound, (local.x - b.minX) / -dx);
       if (dz > 1e-9) bound = Math.min(bound, (b.maxZ - local.z) / dz);
       else if (dz < -1e-9) bound = Math.min(bound, (local.z - b.minZ) / -dz);
-      bound = Math.max(0, bound);
-      let obstacle = Infinity;
-      let nearest = null;
-      for (const def of v.layout.entities) {
-        if (!def || !def.solidR || def.kind === 'gold') continue;
-        if (def.size <= local.r + 1e-9) continue; // edible objects do not obstruct the hole
-        const st = v.entities ? v.entities[def.id] : null;
-        if (st && st.active === false) continue;
-        const ox = st && Number.isFinite(st.x) ? st.x : def.x;
-        const oz = st && Number.isFinite(st.z) ? st.z : def.z;
-        const radius = def.solidR + local.r * 0.38; // server resolveSolidCollisions: solidR + r0 * 0.38
-        const relX = ox - local.x;
-        const relZ = oz - local.z;
-        const proj = relX * dx + relZ * dz;
-        if (proj <= 0) continue;
-        const perpSq = relX * relX + relZ * relZ - proj * proj;
-        if (perpSq >= radius * radius) continue;
-        const hit = Math.max(0, proj - Math.sqrt(radius * radius - perpSq));
-        if (hit < obstacle) {
-          obstacle = hit;
-          nearest = { id: def.id, kind: def.kind, x: Math.round(ox * 1000) / 1000, z: Math.round(oz * 1000) / 1000, size: def.size, solidR: def.solidR };
-        }
-      }
-      obstacle = Math.max(0, obstacle);
-      runways[key] = {
-        clearance: Math.round(Math.min(bound, obstacle) * 1000) / 1000,
-        boundClearance: Math.round(bound * 1000) / 1000,
-        obstacleClearance: Math.round(obstacle * 1000) / 1000,
-        nearestObstacle: nearest,
-      };
+      bound = Math.round(Math.max(0, bound) * 1000) / 1000;
+      runways[key] = { clearance: bound, boundClearance: bound };
     }
     return runways;
   }, dirs);

@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type {
   EntityDef,
   MapLayout,
+  PickupDef,
   PickupType,
   SimEvent,
   SimState,
@@ -41,6 +42,29 @@ interface EntityRuntime {
   pop: number;
   ySmooth: number;
   sink: SinkAnim | null;
+  /** Last transform written to the view group (skip redundant stable-frame writes). */
+  poseValid: boolean;
+  appliedX: number;
+  appliedY: number;
+  appliedZ: number;
+  appliedRotY: number;
+  /** Last simulation XZ sampled for surfaceY; avoids recomputing an unchanged ground height. */
+  seenX: number;
+  seenZ: number;
+  targetY: number;
+  tiltActive: boolean;
+  scaleSettled: boolean;
+}
+
+interface BoundEntity {
+  def: EntityDef;
+  view: EntityView;
+  rt: EntityRuntime;
+}
+
+interface BoundPickup {
+  def: PickupDef;
+  view: PickupView;
 }
 
 interface HoleAbsorb {
@@ -58,12 +82,18 @@ interface HoleAbsorb {
 interface OccluderBox {
   id: string;
   view: EntityView;
-  minX: number;
-  maxX: number;
+  rt: EntityRuntime;
+  cx: number;
+  cz: number;
+  hx: number;
+  hz: number;
+  /** World XZ rotation of the footprint (matches the entity view's rotation.y). */
+  cosY: number;
+  sinY: number;
   minY: number;
   maxY: number;
-  minZ: number;
-  maxZ: number;
+  /** Round towers/plaza pads use a tighter vertical-cylinder footprint instead of the box. */
+  radius?: number;
 }
 
 const SUN_OFFSET = new THREE.Vector3(-46, 82, -34);
@@ -84,24 +114,37 @@ function hashId(id: string): number {
   return h;
 }
 
-function rayBoxEntry(
+function rayOccluderEntry(
   ox: number, oy: number, oz: number,
   dx: number, dy: number, dz: number,
   b: OccluderBox,
 ): number {
-  let tmin = 0;
-  let tmax = Infinity;
-  const axes: Array<[number, number, number, number]> = [
-    [ox, dx, b.minX, b.maxX],
-    [oy, dy, b.minY, b.maxY],
-    [oz, dz, b.minZ, b.maxZ],
-  ];
-  for (const [o, d, mn, mx] of axes) {
-    if (Math.abs(d) < 1e-7) {
-      if (o < mn || o > mx) return Infinity;
+  if (b.radius !== undefined) {
+    const rx = ox - b.cx;
+    const rz = oz - b.cz;
+    const r = b.radius;
+    let tmin = 0;
+    let tmax = Infinity;
+    const a = dx * dx + dz * dz;
+    if (a < 1e-12) {
+      if (rx * rx + rz * rz > r * r) return Infinity;
     } else {
-      let t1 = (mn - o) / d;
-      let t2 = (mx - o) / d;
+      const bq = 2 * (rx * dx + rz * dz);
+      const cq = rx * rx + rz * rz - r * r;
+      const disc = bq * bq - 4 * a * cq;
+      if (disc < 0) return Infinity;
+      const sq = Math.sqrt(disc);
+      const t1 = (-bq - sq) / (2 * a);
+      const t2 = (-bq + sq) / (2 * a);
+      if (t1 > tmin) tmin = t1;
+      if (t2 < tmax) tmax = t2;
+      if (tmin > tmax) return Infinity;
+    }
+    if (Math.abs(dy) < 1e-7) {
+      if (oy < b.minY || oy > b.maxY) return Infinity;
+    } else {
+      let t1 = (b.minY - oy) / dy;
+      let t2 = (b.maxY - oy) / dy;
       if (t1 > t2) {
         const tmp = t1;
         t1 = t2;
@@ -111,8 +154,70 @@ function rayBoxEntry(
       if (t2 < tmax) tmax = t2;
       if (tmin > tmax) return Infinity;
     }
+    return tmin;
+  }
+  // Rotate the ray into the occluder's local XZ frame so rotated landmarks
+  // (e.g. the ferris wheel) use a tight oriented footprint.
+  const rx = ox - b.cx;
+  const rz = oz - b.cz;
+  const lox = rx * b.cosY - rz * b.sinY;
+  const loz = rx * b.sinY + rz * b.cosY;
+  const ldx = dx * b.cosY - dz * b.sinY;
+  const ldz = dx * b.sinY + dz * b.cosY;
+  let tmin = 0;
+  let tmax = Infinity;
+  if (Math.abs(ldx) < 1e-7) {
+    if (lox < -b.hx || lox > b.hx) return Infinity;
+  } else {
+    let t1 = (-b.hx - lox) / ldx;
+    let t2 = (b.hx - lox) / ldx;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tmin) tmin = t1;
+    if (t2 < tmax) tmax = t2;
+    if (tmin > tmax) return Infinity;
+  }
+  if (Math.abs(dy) < 1e-7) {
+    if (oy < b.minY || oy > b.maxY) return Infinity;
+  } else {
+    let t1 = (b.minY - oy) / dy;
+    let t2 = (b.maxY - oy) / dy;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tmin) tmin = t1;
+    if (t2 < tmax) tmax = t2;
+    if (tmin > tmax) return Infinity;
+  }
+  if (Math.abs(ldz) < 1e-7) {
+    if (loz < -b.hz || loz > b.hz) return Infinity;
+  } else {
+    let t1 = (-b.hz - loz) / ldz;
+    let t2 = (b.hz - loz) / ldz;
+    if (t1 > t2) {
+      const tmp = t1;
+      t1 = t2;
+      t2 = tmp;
+    }
+    if (t1 > tmin) tmin = t1;
+    if (t2 < tmax) tmax = t2;
+    if (tmin > tmax) return Infinity;
   }
   return tmin;
+}
+
+function inOccluderFootprint(x: number, z: number, b: OccluderBox): boolean {
+  const rx = x - b.cx;
+  const rz = z - b.cz;
+  if (b.radius !== undefined) return rx * rx + rz * rz <= b.radius * b.radius;
+  const lx = rx * b.cosY - rz * b.sinY;
+  const lz = rx * b.sinY + rz * b.cosY;
+  return lx >= -b.hx && lx <= b.hx && lz >= -b.hz && lz <= b.hz;
 }
 
 export class GameRenderer {
@@ -134,7 +239,11 @@ export class GameRenderer {
   private readonly holeViews = new Map<string, HoleView>();
   private readonly views = new Map<string, EntityView>();
   private readonly entityRuntime = new Map<string, EntityRuntime>();
+  /** Pre-bound layout order for the per-frame entity loop (avoids Map.get per entity). */
+  private readonly entityEntries: BoundEntity[] = [];
+  private readonly goldEntries: BoundEntity[] = [];
   private readonly pickupViews = new Map<string, PickupView>();
+  private readonly pickupEntries: BoundPickup[] = [];
   private readonly landingMarkers: EntityView[] = [];
   private occluderBoxes: OccluderBox[] = [];
   private readonly occludedUntil = new Map<string, number>();
@@ -162,6 +271,8 @@ export class GameRenderer {
   private viewportH = 1;
   private tmpDir = new THREE.Vector3();
   private tmpRight = new THREE.Vector3();
+  private readonly screenVec = new THREE.Vector3();
+  private shadowHalf = Number.NaN;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -267,7 +378,10 @@ export class GameRenderer {
     this.fx.clear();
     this.views.clear();
     this.entityRuntime.clear();
+    this.entityEntries.length = 0;
+    this.goldEntries.length = 0;
     this.pickupViews.clear();
+    this.pickupEntries.length = 0;
     this.landmarkViews.length = 0;
     this.landingMarkers.length = 0;
     this.lateMarkerPulse.length = 0;
@@ -290,12 +404,26 @@ export class GameRenderer {
       view.group.position.set(st.x, y, st.z);
       view.group.rotation.y = st.rotY;
       view.group.visible = st.active;
-      this.entityRuntime.set(def.id, {
+      const rt: EntityRuntime = {
         simActive: st.active,
         pop: 0,
         ySmooth: y,
         sink: null,
-      });
+        poseValid: false,
+        appliedX: st.x,
+        appliedY: y,
+        appliedZ: st.z,
+        appliedRotY: st.rotY,
+        seenX: st.x,
+        seenZ: st.z,
+        targetY: y,
+        tiltActive: false,
+        scaleSettled: true,
+      };
+      this.entityRuntime.set(def.id, rt);
+      const entry: BoundEntity = { def, view, rt };
+      this.entityEntries.push(entry);
+      if (def.kind === 'gold') this.goldEntries.push(entry);
       if (view.target) view.setTargetVisible?.(false);
       if (def.kind === 'landmark') this.landmarkViews.push(view);
       if (def.kind === 'house' || def.kind === 'building' || def.kind === 'tall') {
@@ -303,16 +431,71 @@ export class GameRenderer {
         const d = def.d ?? 4;
         const h = def.h ?? 6;
         const topExtra = def.kind === 'tall' ? 1.3 : def.kind === 'building' ? (def.variant === 'large' ? 2.3 : 1.0) : 0.35;
+        const rot = def.rotY ?? 0;
         this.occluderBoxes.push({
           id: def.id,
           view,
-          minX: def.x - w / 2 - 0.25,
-          maxX: def.x + w / 2 + 0.25,
+          rt,
+          cx: def.x,
+          cz: def.z,
+          hx: w / 2 + 0.25,
+          hz: d / 2 + 0.25,
+          cosY: Math.cos(rot),
+          sinY: Math.sin(rot),
           minY: 0.2,
-          maxY: h + topExtra,
-          minZ: def.z - d / 2 - 0.25,
-          maxZ: def.z + d / 2 + 0.25,
+          maxY: (def.baseY ?? 0) + h + topExtra,
         });
+      } else if (def.kind === 'landmark') {
+        const baseY = def.baseY ?? surfaceY(def.x, def.z);
+        const height = def.h ?? 10;
+        if (def.variant === 'landmark_ferris') {
+          // Thin oriented wheel/A-frame volume + the low round plaza pad whose top
+          // sits above the flat hole disk while the hole is directly on the pad.
+          const rot = def.rotY ?? 0;
+          this.occluderBoxes.push({
+            id: def.id,
+            view,
+            rt,
+            cx: def.x,
+            cz: def.z,
+            hx: Math.max((def.w ?? 9) / 2, 4.95),
+            hz: Math.max((def.d ?? 3.2) / 2, 1.5),
+            cosY: Math.cos(rot),
+            sinY: Math.sin(rot),
+            minY: 0.2,
+            maxY: baseY + height + 0.4,
+          });
+          this.occluderBoxes.push({
+            id: def.id,
+            view,
+            rt,
+            cx: def.x,
+            cz: def.z,
+            hx: 3.68,
+            hz: 3.68,
+            cosY: 1,
+            sinY: 0,
+            minY: 0.2,
+            maxY: baseY + 0.35,
+            radius: 3.68,
+          });
+        } else {
+          const visualRadius = def.variant === 'landmark_cupcake' ? 3.35 : 3.3;
+          this.occluderBoxes.push({
+            id: def.id,
+            view,
+            rt,
+            cx: def.x,
+            cz: def.z,
+            hx: visualRadius,
+            hz: visualRadius,
+            cosY: 1,
+            sinY: 0,
+            minY: 0.2,
+            maxY: baseY + height + 0.4,
+            radius: visualRadius,
+          });
+        }
       }
       view.resetVisual?.();
       view.update?.(0, 0, st, state);
@@ -321,6 +504,7 @@ export class GameRenderer {
     for (const pdef of L.pickups) {
       const pv = new PickupView(pdef);
       this.pickupViews.set(pdef.id, pv);
+      this.pickupEntries.push({ def: pdef, view: pv });
       this.objectsLayer.add(pv.group);
       pv.sync(state.pickups[pdef.id].active, 0);
     }
@@ -504,6 +688,7 @@ export class GameRenderer {
     const rt = this.entityRuntime.get(def.id);
     if (!rt) return;
     if (view.occluded) view.setOccluded(false);
+    this.occludedUntil.delete(def.id);
     let dur = 0.38;
     let depth = 1.4;
     let spin = 7.5;
@@ -579,6 +764,9 @@ export class GameRenderer {
     };
     rt.simActive = false;
     rt.pop = 0;
+    rt.poseValid = false;
+    rt.tiltActive = false;
+    rt.scaleSettled = true;
     view.group.rotation.x = 0;
     view.group.rotation.z = 0;
   }
@@ -704,6 +892,7 @@ export class GameRenderer {
         if (ev.holeId === localHoleId) this.holeViews.get(localHoleId)?.triggerPulse();
       } else if (ev.type === 'holeEat') {
         this.startHoleAbsorb(ev.victimId, ev.toX, ev.toZ, ev, localHoleId);
+        if (ev.victimId === localHoleId) this.releaseOccluders();
         this.holeViews.get(ev.eaterId)?.triggerPulse();
       } else if (ev.type === 'pickup') {
         this.spawnPickupFx(ev.pickupType, ev.x, ev.z, state.holes.find((h) => h.isHuman)?.r ?? 1);
@@ -749,6 +938,10 @@ export class GameRenderer {
         const h = state.holes.find((x) => x.id === id);
         const hv = this.holeViews.get(id);
         this.holeAnims.delete(id);
+        if (id === localHoleId) {
+          this.releaseOccluders();
+          this.occlCheckAt = 0;
+        }
         if (h && hv) {
           const gy = surfaceY(ev.x, ev.z) + 0.03;
           hv.resetForRound(ev.x, ev.z, ev.r, gy);
@@ -779,11 +972,11 @@ export class GameRenderer {
         }
         this.shake = Math.max(this.shake, 0.14);
       } else if (ev.type === 'goldRushEnd') {
-        for (const id of [...this.views.keys()]) {
-          if (!id.startsWith('gold_')) continue;
-          const rt = this.entityRuntime.get(id);
-          const st = state.entities[id];
-          if (rt?.simActive && st) {
+        for (const entry of this.goldEntries) {
+          if (!entry.def.id.startsWith('gold_')) continue;
+          const rt = entry.rt;
+          const st = state.entities[entry.def.id];
+          if (rt.simActive && st) {
             const gy = surfaceY(st.x, st.z);
             this.fx.burst(st.x, gy + 0.7, st.z, ['#ffd23f', '#fff3b0', '#ff9f2e'], 8, {
               speed: 3.2, up: 3.6, size: 0.22, life: 0.5, gravity: 8, radius: 0.4,
@@ -794,18 +987,20 @@ export class GameRenderer {
     }
 
     // ---- entities ---------------------------------------------------------
-    for (const def of this.layout?.entities ?? []) {
-      const view = this.views.get(def.id);
-      const rt = this.entityRuntime.get(def.id);
-      if (!view || !rt) continue;
-      const st = state.entities[def.id];
+    const entities = state.entities;
+    for (let ei = 0; ei < this.entityEntries.length; ei++) {
+      const entry = this.entityEntries[ei];
+      const def = entry.def;
+      const view = entry.view;
+      const rt = entry.rt;
+      const st = entities[def.id];
+      if (!st) continue;
 
       if (rt.sink) {
         rt.sink.t += worldDt;
         const k = Math.min(1, rt.sink.t / rt.sink.dur);
         const s = rt.sink;
         const group = view.group;
-        const eOut = easeOutCubic(k);
         group.position.x = lerp(s.fromX, s.toX, k * k);
         group.position.z = lerp(s.fromZ, s.toZ, k * k);
         group.position.y = s.fromY + Math.sin(k * Math.PI) * 0.35 * Math.min(2.5, 0.5 + s.fromScale) - s.depth * Math.pow(k, 2.4);
@@ -814,48 +1009,94 @@ export class GameRenderer {
         group.rotation.z = s.spinDir * k * s.tip * 0.65;
         const sc = s.fromScale * (1 - 0.84 * Math.pow(k, 1.7));
         group.scale.setScalar(Math.max(0.03, sc));
-        void eOut;
         if (k >= 1) {
           rt.sink = null;
-          group.visible = false;
+          view.group.visible = false;
           group.scale.setScalar(1);
           group.rotation.x = 0;
           group.rotation.z = 0;
+          rt.poseValid = false;
+          rt.tiltActive = false;
+          rt.scaleSettled = true;
         }
         continue;
       }
 
       if (st.active) {
+        const group = view.group;
         if (!rt.simActive) {
           rt.simActive = true;
           rt.pop = 0.34;
-          view.group.visible = true;
-          view.group.scale.setScalar(0.05);
+          group.visible = true;
+          group.scale.setScalar(0.05);
+          rt.scaleSettled = false;
           // y snaps to the new spawn surface when reactivated
           rt.ySmooth = surfaceY(st.x, st.z);
+          rt.targetY = rt.ySmooth;
+          rt.seenX = st.x;
+          rt.seenZ = st.z;
+          group.rotation.x = 0;
+          group.rotation.z = 0;
+          rt.tiltActive = false;
+          rt.poseValid = false;
           view.resetVisual?.();
-        } else if (!view.group.visible) {
-          view.group.visible = true;
+        } else if (!group.visible) {
+          group.visible = true;
+          rt.poseValid = false;
         }
-        view.group.position.x = st.x;
-        view.group.position.z = st.z;
-        const targetY = surfaceY(st.x, st.z);
-        rt.ySmooth += (targetY - rt.ySmooth) * Math.min(1, Math.max(0, worldDt) * 14);
-        view.group.position.y = rt.ySmooth;
-        view.group.rotation.y = st.rotY;
+        // Static / settled entities keep their cached transform unless the synced state changes.
+        if (st.x !== rt.seenX || st.z !== rt.seenZ) {
+          rt.seenX = st.x;
+          rt.seenZ = st.z;
+          rt.targetY = surfaceY(st.x, st.z);
+        }
+        if (rt.ySmooth !== rt.targetY) {
+          rt.ySmooth += (rt.targetY - rt.ySmooth) * Math.min(1, Math.max(0, worldDt) * 14);
+          if (Math.abs(rt.targetY - rt.ySmooth) < 1e-5) rt.ySmooth = rt.targetY;
+        }
+        if (!rt.poseValid) {
+          group.position.set(st.x, rt.ySmooth, st.z);
+          group.rotation.y = st.rotY;
+          rt.appliedX = st.x;
+          rt.appliedY = rt.ySmooth;
+          rt.appliedZ = st.z;
+          rt.appliedRotY = st.rotY;
+          rt.poseValid = true;
+        } else {
+          if (rt.appliedX !== st.x) {
+            group.position.x = st.x;
+            rt.appliedX = st.x;
+          }
+          if (rt.appliedZ !== st.z) {
+            group.position.z = st.z;
+            rt.appliedZ = st.z;
+          }
+          if (rt.appliedY !== rt.ySmooth) {
+            group.position.y = rt.ySmooth;
+            rt.appliedY = rt.ySmooth;
+          }
+          if (rt.appliedRotY !== st.rotY) {
+            group.rotation.y = st.rotY;
+            rt.appliedRotY = st.rotY;
+          }
+        }
         if (rt.pop > 0) {
           rt.pop = Math.max(0, rt.pop - Math.max(0, worldDt));
           const pk = 1 - rt.pop / 0.34;
-          view.group.scale.setScalar(Math.max(0.04, 0.1 + 0.9 * easeOutCubic(pk)));
-        } else if (view.group.scale.x !== 1) {
-          view.group.scale.setScalar(1);
+          group.scale.setScalar(Math.max(0.04, 0.1 + 0.9 * easeOutCubic(pk)));
+          rt.scaleSettled = rt.pop <= 0;
+        } else if (!rt.scaleSettled) {
+          group.scale.setScalar(1);
+          rt.scaleSettled = true;
         }
         if (st.grabbed && def.kind !== 'ped' && def.kind !== 'car') {
-          view.group.rotation.z = Math.sin(t * 17 + st.x * 1.3 + st.z) * 0.055;
-          view.group.rotation.x = Math.cos(t * 15 + st.z * 0.9) * 0.05;
-        } else {
-          view.group.rotation.x = 0;
-          view.group.rotation.z = 0;
+          group.rotation.z = Math.sin(t * 17 + st.x * 1.3 + st.z) * 0.055;
+          group.rotation.x = Math.cos(t * 15 + st.z * 0.9) * 0.05;
+          rt.tiltActive = true;
+        } else if (rt.tiltActive) {
+          group.rotation.x = 0;
+          group.rotation.z = 0;
+          rt.tiltActive = false;
         }
         view.update?.(t, worldDt, st, state);
         if (view.target) {
@@ -866,10 +1107,18 @@ export class GameRenderer {
         // already emitted their sparkle puff, so just hide.
         rt.simActive = false;
         rt.pop = 0;
-        view.group.visible = false;
-        view.group.scale.setScalar(1);
-        view.group.rotation.x = 0;
-        view.group.rotation.z = 0;
+        rt.poseValid = false;
+        const group = view.group;
+        if (group.visible) group.visible = false;
+        if (!rt.scaleSettled) {
+          group.scale.setScalar(1);
+          rt.scaleSettled = true;
+        }
+        if (rt.tiltActive) {
+          group.rotation.x = 0;
+          group.rotation.z = 0;
+          rt.tiltActive = false;
+        }
       }
     }
 
@@ -879,9 +1128,10 @@ export class GameRenderer {
     }
 
     // ---- pickups ----------------------------------------------------------
-    for (const pdef of this.layout?.pickups ?? []) {
-      const pv = this.pickupViews.get(pdef.id);
-      if (pv) pv.sync(state.pickups[pdef.id].active, t);
+    for (let i = 0; i < this.pickupEntries.length; i++) {
+      const entry = this.pickupEntries[i];
+      const ps = state.pickups[entry.def.id];
+      if (ps) entry.view.sync(ps.active, t);
     }
 
     // ---- holes ------------------------------------------------------------
@@ -939,7 +1189,10 @@ export class GameRenderer {
     // golden sparkles drifting from crates during gold rush
     if (state.goldRushActive && state.phase === 'playing' && t >= this.goldSparkAt) {
       this.goldSparkAt = t + 0.05;
-      const crates = (this.layout?.entities ?? []).filter((d) => d.kind === 'gold' && state.entities[d.id].active);
+      const crates: EntityDef[] = [];
+      for (const entry of this.goldEntries) {
+        if (state.entities[entry.def.id]?.active) crates.push(entry.def);
+      }
       if (crates.length > 0) {
         const def = crates[Math.floor(Math.random() * crates.length)];
         const st = state.entities[def.id];
@@ -1017,31 +1270,44 @@ export class GameRenderer {
     const cx = menu ? 10 : this.focusX;
     const cz = menu ? 4 : this.focusZ;
     const shadow = this.sun.shadow;
-    shadow.camera.left = -half;
-    shadow.camera.right = half;
-    shadow.camera.top = half;
-    shadow.camera.bottom = -half;
-    shadow.camera.near = 1;
-    shadow.camera.far = 230;
-    shadow.camera.updateProjectionMatrix();
+    if (half !== this.shadowHalf) {
+      this.shadowHalf = half;
+      shadow.camera.left = -half;
+      shadow.camera.right = half;
+      shadow.camera.top = half;
+      shadow.camera.bottom = -half;
+      shadow.camera.near = 1;
+      shadow.camera.far = 230;
+      shadow.camera.updateProjectionMatrix();
+    }
     this.sun.position.set(cx + SUN_OFFSET.x, SUN_OFFSET.y, cz + SUN_OFFSET.z);
     this.sun.target.position.set(cx, 0, cz);
     this.sun.target.updateMatrixWorld();
   }
 
+  private releaseOccluders(): void {
+    this.occludedUntil.clear();
+    for (const b of this.occluderBoxes) {
+      if (b.view.occluded) b.view.setOccluded(false);
+    }
+  }
+
   private updateOcclusion(state: SimState, dt: number): void {
     if (state.phase === 'ready') {
       // clear all fades in the menu / attract scene
-      if (this.occludedUntil.size > 0) {
-        this.occludedUntil.clear();
-        for (const b of this.occluderBoxes) b.view.setOccluded(false);
-      }
+      this.releaseOccluders();
+      return;
+    }
+    const player = state.holes.find((h) => h.isHuman) ?? state.holes[0];
+    const localHoleId = localHoleIdOf(state);
+    if (!player || !player.alive || this.holeAnims.has(localHoleId)) {
+      this.releaseOccluders();
+      this.occlCheckAt = 0;
       return;
     }
     this.occlCheckAt -= dt;
-    const player = state.holes.find((h) => h.isHuman) ?? state.holes[0];
     const checkNow = this.occlCheckAt <= 0;
-    if (checkNow && player.alive) {
+    if (checkNow) {
       this.occlCheckAt = 0.09;
       // camera right vector on the ground plane
       this.tmpRight.setFromMatrixColumn(this.camera.matrixWorld, 0);
@@ -1052,33 +1318,50 @@ export class GameRenderer {
       const oy = this.camera.position.y;
       const oz = this.camera.position.z;
       const sampleOffsets = [-0.62, 0, 0.62];
+      const reach = Math.max(1, player.r);
       for (const b of this.occluderBoxes) {
-        const rt = this.entityRuntime.get(b.id);
-        if (!rt || !rt.simActive || rt.sink) continue;
-        let blocks = false;
-        for (const off of sampleOffsets) {
-          const tx = player.x + this.tmpRight.x * off * Math.max(1, player.r);
-          const tz = player.z + this.tmpRight.z * off * Math.max(1, player.r);
-          const ty = 0.65;
-          let dx = tx - ox;
-          let dy = ty - oy;
-          let dz = tz - oz;
-          const dist = Math.hypot(dx, dy, dz);
-          if (dist < 1e-4) continue;
-          dx /= dist;
-          dy /= dist;
-          dz /= dist;
-          const tEntry = rayBoxEntry(ox, oy, oz, dx, dy, dz, b);
-          if (tEntry < dist - 1.2) {
-            blocks = true;
-            break;
+        const rt = b.rt;
+        if (!rt.simActive || rt.sink) continue;
+        // The hole itself under/inside the footprint must fade even when the camera
+        // ray enters a near wall inside the old 1.2-unit target dead zone.
+        let blocks = inOccluderFootprint(player.x, player.z, b);
+        if (!blocks) {
+          for (const off of sampleOffsets) {
+            const tx = player.x + this.tmpRight.x * off * reach;
+            const tz = player.z + this.tmpRight.z * off * reach;
+            if (inOccluderFootprint(tx, tz, b)) {
+              blocks = true;
+              break;
+            }
+            const ty = 0.65;
+            let dx = tx - ox;
+            let dy = ty - oy;
+            let dz = tz - oz;
+            const dist = Math.hypot(dx, dy, dz);
+            if (dist < 1e-4) continue;
+            dx /= dist;
+            dy /= dist;
+            dz /= dist;
+            const tEntry = rayOccluderEntry(ox, oy, oz, dx, dy, dz, b);
+            if (tEntry < dist - 1.2) {
+              blocks = true;
+              break;
+            }
           }
         }
         if (blocks) this.occludedUntil.set(b.id, this.ambientTime + 0.24);
       }
     }
     for (const b of this.occluderBoxes) {
-      const should = (this.occludedUntil.get(b.id) ?? -1) > this.ambientTime;
+      const rt = b.rt;
+      const active = rt.simActive && !rt.sink;
+      const until = this.occludedUntil.get(b.id);
+      const should = active && until !== undefined && until > this.ambientTime;
+      if (!active) {
+        this.occludedUntil.delete(b.id);
+      } else if (until !== undefined && until <= this.ambientTime) {
+        this.occludedUntil.delete(b.id);
+      }
       if (b.view.occluded !== should) b.view.setOccluded(should);
     }
   }
@@ -1102,7 +1385,7 @@ export class GameRenderer {
 
   /** Project a world-space point to CSS pixels of the viewport. */
   worldToScreen(x: number, y: number, z: number): { x: number; y: number; visible: boolean } {
-    const v = new THREE.Vector3(x, y, z).project(this.camera);
+    const v = this.screenVec.set(x, y, z).project(this.camera);
     return {
       x: (v.x * 0.5 + 0.5) * this.viewportW,
       y: (-v.y * 0.5 + 0.5) * this.viewportH,

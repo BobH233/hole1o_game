@@ -54,7 +54,7 @@ export interface EntityDef {
   /** Eat threshold rank. An object can be swallowed when size <= hole radius * EAT_RATIO. */
   size: number;
   score: number;
-  /** Collision radius used while the object is still too large for a hole. */
+  /** Footprint radius for pedestrian avoidance and layout spacing (holes pass freely through scene props). */
   solidR: number;
   baseY: number;
   color: string;
