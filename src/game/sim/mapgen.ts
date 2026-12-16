@@ -497,13 +497,14 @@ const LANE_SAMPLES: Array<{ x: number; z: number }> = (() => {
   const out: Array<{ x: number; z: number }> = [];
   for (const plan of CAR_ROUTE_PLAN) {
     const r = ROUTES[plan.routeId];
-    const a = r.points[0];
-    const b = r.points[1];
-    const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
-    const n = Math.ceil(len / 0.3);
-    for (let k = 0; k <= n; k++) {
-      const t = k / n;
-      out.push({ x: a[0] + (b[0] - a[0]) * t, z: a[1] + (b[1] - a[1]) * t });
+    // Opposing routes share a loop. Each contributes its outbound lane and far turn.
+    for (let i = 0; i < r.points.length / 2; i++) {
+      const [x, z] = r.points[i];
+      const [endX, endZ] = r.points[i + 1];
+      const n = Math.ceil(Math.hypot(endX - x, endZ - z) / 0.3);
+      for (let k = 0; k <= n; k++) {
+        out.push({ x: x + (endX - x) * (k / n), z: z + (endZ - z) * (k / n) });
+      }
     }
   }
   return out;
@@ -1568,6 +1569,52 @@ function buildMap(mapSeed: number, attempt: number): MapLayout {
   }
   placeScatter('skateboard', 3, zoneRng.shuffle(outerScatterCands));
 
+  // Furnish vacant courtyards after the main layout has reserved buildings, drops and routes.
+  const courtyardRng = new Rng(mixSeed(mapSeed, 0x434f5552));
+  for (const b of BLOCKS) {
+    if (themes[b.id] === 'park') continue;
+    const spots: Vec2[] = [];
+    for (let x = b.x0 + 3.5; x <= b.x1 - 3.5; x += 2) {
+      for (let z = b.z0 + 3.5; z <= b.z1 - 3.5; z += 2) {
+        if (Math.hypot(x - sweetCenter.x, z - sweetCenter.z) >= 7.5) spots.push({ x, z });
+      }
+    }
+    const candidates = courtyardRng.shuffle(spots);
+    const centre = blockCenter(b);
+    const trees = b.x1 - b.x0 > 20 ? 2 : 1;
+    let planted = 0;
+    for (const { x, z } of candidates) {
+      if (!treeClear(x, z, 1.05) || !propClearAll(x, z, 1.05)) continue;
+      const look = courtyardRng.pick(TREE_LOOKS);
+      treeDefsSpecs.push({ ...look, x, z });
+      const blossom = look.variant === 'tree_blossom';
+      defs.push({ ...look, id: nextId('tree'), kind: 'tree', x, z, baseY: surfaceY(x, z),
+        rotY: courtyardRng.range(0, TAU), size: blossom ? 1.05 : look.variant === 'tree_round' ? 1.1 : 1.15,
+        score: blossom ? 30 : 36, solidR: 0.34 });
+      if (++planted === trees) break;
+    }
+    // Face each bench into the courtyard, with a flower pot at one end.
+    for (const { x, z } of candidates) {
+      if (!propClearAll(x, z, 1.05)) continue;
+      const alongX = Math.abs(z - centre.z) >= Math.abs(x - centre.x);
+      const rotY = alongX ? (z < centre.z ? 0 : Math.PI) : (x < centre.x ? Math.PI / 2 : -Math.PI / 2);
+      const inward = (alongX ? centre.x - x : centre.z - z) >= 0 ? 1.65 : -1.65;
+      let pot: Vec2 | undefined;
+      for (const offset of [inward, -inward]) {
+        const px = alongX ? x + offset : x;
+        const pz = alongX ? z : z + offset;
+        if (px < b.x0 + 2.5 || px > b.x1 - 2.5 || pz < b.z0 + 2.5 || pz > b.z1 - 2.5) continue;
+        if (Math.hypot(px - sweetCenter.x, pz - sweetCenter.z) < 7 || !propClearAll(px, pz, 0.55)) continue;
+        pot = { x: px, z: pz };
+        break;
+      }
+      if (!pot) continue;
+      pushProp('bench', x, z, { size: 0.55, score: 22, solidR: 0.42, color: '#c9844d', color2: '#ffb36b' }, 1.05, rotY);
+      pushProp('planter', pot.x, pot.z, { size: 0.48, score: 18, solidR: 0.34, color: courtyardRng.pick(outerPotCols), color2: '#59cc72' }, 0.55);
+      break;
+    }
+  }
+
   // ---- 12. Pedestrians --------------------------------------------------------
   let pedCount = 0;
   const chosenPedPoses: Vec2[] = [];
@@ -1596,22 +1643,23 @@ function buildMap(mapSeed: number, attempt: number): MapLayout {
   // ---- 13. Moving traffic -----------------------------------------------------
   const carColors = rng.shuffle(CAR_COLORS);
   CAR_ROUTE_PLAN.forEach((plan, i) => {
-    const len = routeLength(plan.routeId);
+    const [[xStart, zStart], [xEnd, zEnd]] = ROUTES[plan.routeId].points;
+    const len = Math.hypot(xEnd - xStart, zEnd - zStart);
     const speed = plan.variant === 'van' ? 4.7 : plan.variant === 'taxi' ? 5.5 : 5.2;
     // Two cars are framed near the opening intersection so live traffic is always visible on spawn.
     let fraction: number;
     if (plan.routeId === 'car_center_s') {
       const zAt = -6.4 - rng.range(0, 3.2); // heading +Z
       const z0 = zAt - speed * 0.35;
-      fraction = (z0 + 56.8) / len;
+      fraction = (z0 - zStart) / len;
     } else if (plan.routeId === 'car_center_n') {
       const zAt = 5.4 + rng.range(0, 3.0); // heading -Z
       const z0 = zAt + speed * 0.35;
-      fraction = (56.8 - z0) / len;
+      fraction = (zStart - z0) / len;
     } else if (plan.routeId === 'car_main_w2') {
       const xAt = -7.5 - rng.range(0, 3.5);
       const x0 = xAt + speed * 0.35;
-      fraction = (57.6 - x0) / len;
+      fraction = (xStart - x0) / len;
     } else {
       fraction = rng.range(0.05, 0.95);
     }

@@ -14,6 +14,7 @@ import { PLAY_BOUNDS } from '../../src/game/sim/layout';
 import {
   RENEWAL_CHECK_INTERVAL,
   RENEWAL_DELAY_MIN,
+  RENEWAL_DELAY_MAX,
   RENEWAL_MAX_PER_CHECK,
   RENEWAL_PER_DISTRICT_INTERVAL,
   RENEWAL_SAFE_BASE,
@@ -312,7 +313,7 @@ test('单机回补：驻点玩家/存活 AI 压住刷新点时不弹出；离开
 });
 
 test('单机回补：批量/街区间隔/总量上限受控，只回补符合条件的小 prop，行人车辆原再生不受影响', () => {
-  // 快速压力局：把地图上所有可回补小 prop 逐一吞掉后把玩家移远，观察 180s 内回补节奏与上限。
+  // 快速压力局：把地图上所有可回补小 prop 逐一吞掉后把玩家移远，观察回补节奏与上限。
   {
     const sim = makeSim('race', SEEDS[1], SEEDS[1]);
     const eligible = eligibleDefs(sim);
@@ -328,14 +329,15 @@ test('单机回补：批量/街区间隔/总量上限受控，只回补符合条
     const p = playerOf(sim);
     movePlayerFar(sim, 0, 0);
     // 加长本局时长以充分触摸总量上限（不改任何计分/成长/难度规则）。
-    sim.state.duration = 220;
-    sim.state.timeLeft = 220;
     const maxPerRound = Math.max(12, Math.floor(eligible.length * 0.3));
+    const observation = RENEWAL_DELAY_MAX + (Math.ceil(maxPerRound / RENEWAL_MAX_PER_CHECK) + 2) * RENEWAL_CHECK_INTERVAL;
+    sim.state.duration = sim.state.now + observation + 20;
+    sim.state.timeLeft = sim.state.duration - sim.state.now;
     const prevActive = new Map<string, boolean>(eligible.map((d) => [d.id, false]));
     const lastDistrictRenew = new Map<string, number>();
     const renewals: Array<{ id: string; t: number; district: string }> = [];
 
-    for (let step = 0; step < Math.ceil(200 / DT) && sim.state.phase !== 'ended'; step++) {
+    for (let step = 0; step < Math.ceil(observation / DT) && sim.state.phase !== 'ended'; step++) {
       sim.step(DT, {});
       const batch: Array<{ id: string; district: string }> = [];
       for (const def of eligible) {

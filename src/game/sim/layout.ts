@@ -209,7 +209,7 @@ export function playableGroundKind(x: number, z: number): PlayableGroundKind | n
 }
 
 // ---------------------------------------------------------------------------
-// Routes (pedestrians loop around blocks / crosswalks; cars wrap along lanes).
+// Routes (pedestrians loop around blocks / crosswalks; cars turn back onto opposing lanes).
 // The road network is fixed, so routes are shared by every generated city.
 // ---------------------------------------------------------------------------
 
@@ -242,8 +242,97 @@ function rectRoute(id: string, x0: number, z0: number, x1: number, z1: number): 
   return addRoute(id, [[x0, z0], [x1, z0], [x1, z1], [x0, z1]], true, false);
 }
 
-function lineRoute(id: string, x0: number, z0: number, x1: number, z1: number): RouteInternal {
-  return addRoute(id, [[x0, z0], [x1, z1]], false, true);
+// Each moving car follows a closed loop: its original straight lane, a semicircle U-turn
+// near the road edge into the opposite lane, the opposite straight, and a second semicircle
+// back to the start. The first segment (points[0] -> points[1]) always runs along the
+// original straight in the original heading; mapgen startDist values are offsets on it.
+const CAR_TURN_SEGMENTS = 12; // 15° per chord; sagitta <= 0.024 on the widest (r=2.75) turn
+const CAR_EDGE_CLEARANCE = 1.45; // allow the van’s front and rear corners to swing out during the turn
+const CAR_H_ROAD_X0 = -68;
+const CAR_H_ROAD_X1 = 58.4;
+const CAR_V_ROAD_Z0 = -58;
+const CAR_V_ROAD_Z1 = 58;
+
+// 3-decimal arc coordinates keep the shared layout payload compact (~4 KB extra for all 10 loops)
+// while staying far below the visual/steering precision of the 15° chord approximation.
+const roundArcCoord = (v: number): number => Math.round(v * 1000) / 1000;
+
+function pushHorizontalArc(
+  points: Array<[number, number]>,
+  cx: number,
+  zStart: number,
+  bulgeX: 1 | -1,
+  radius: number,
+  includeEnd: boolean,
+): void {
+  const last = includeEnd ? CAR_TURN_SEGMENTS : CAR_TURN_SEGMENTS - 1;
+  for (let k = 1; k <= last; k++) {
+    const theta = (Math.PI * k) / CAR_TURN_SEGMENTS;
+    points.push([
+      roundArcCoord(cx + bulgeX * radius * Math.sin(theta)),
+      roundArcCoord(zStart * Math.cos(theta)),
+    ]);
+  }
+}
+
+function horizontalLaneLoop(id: string, laneZ: number, xWest: number, xEast: number): RouteInternal {
+  const radius = Math.abs(laneZ);
+  const oppZ = -laneZ;
+  const points: Array<[number, number]> = [];
+  if (laneZ > 0) {
+    // Original heading +X (eastbound): west -> east, turn at east, return west, turn at west.
+    points.push([xWest, laneZ], [xEast, laneZ]);
+    pushHorizontalArc(points, xEast, laneZ, 1, radius, true);
+    points.push([xWest, oppZ]);
+    pushHorizontalArc(points, xWest, oppZ, -1, radius, false);
+  } else {
+    // Original heading -X (westbound): east -> west, turn at west, return east, turn at east.
+    points.push([xEast, laneZ], [xWest, laneZ]);
+    pushHorizontalArc(points, xWest, laneZ, -1, radius, true);
+    points.push([xEast, oppZ]);
+    pushHorizontalArc(points, xEast, oppZ, 1, radius, false);
+  }
+  return addRoute(id, points, true, false);
+}
+
+function pushVerticalArc(
+  points: Array<[number, number]>,
+  cx: number,
+  cz: number,
+  xStartRel: number,
+  bulgeZ: 1 | -1,
+  radius: number,
+  includeEnd: boolean,
+): void {
+  const last = includeEnd ? CAR_TURN_SEGMENTS : CAR_TURN_SEGMENTS - 1;
+  for (let k = 1; k <= last; k++) {
+    const theta = (Math.PI * k) / CAR_TURN_SEGMENTS;
+    points.push([
+      roundArcCoord(cx + xStartRel * Math.cos(theta)),
+      roundArcCoord(cz + bulgeZ * radius * Math.sin(theta)),
+    ]);
+  }
+}
+
+function verticalLaneLoop(id: string, cx: number, laneX: number, zNorth: number, zSouth: number): RouteInternal {
+  const radius = Math.abs(laneX - cx);
+  const oppX = 2 * cx - laneX;
+  const xStartRel = laneX - cx;
+  const points: Array<[number, number]> = [];
+  if (laneX < cx) {
+    // Original heading +Z (southbound): north -> south, turn at south, return north, turn at north.
+    points.push([laneX, zNorth], [laneX, zSouth]);
+    pushVerticalArc(points, cx, zSouth, xStartRel, 1, radius, true);
+    points.push([oppX, zNorth]);
+    pushVerticalArc(points, cx, zNorth, -xStartRel, -1, radius, false);
+  } else {
+    // Original heading -Z (northbound): south -> north, turn at north, return south, turn at south.
+    points.push([laneX, zSouth], [laneX, zNorth]);
+    pushVerticalArc(points, cx, zNorth, xStartRel, -1, radius, true);
+    points.push([oppX, zSouth]);
+    pushVerticalArc(points, cx, zSouth, -xStartRel, 1, radius, false);
+  }
+  return addRoute(id, points, true, false);
 }
 
 // Pedestrian loops (fixed around blocks and crosswalks).
@@ -278,19 +367,24 @@ const PED_ROUTES: Record<string, RouteInternal> = {
 
 // Car lanes. Right-hand traffic: vertical avenues keep southbound (+Z) on the west
 // half and northbound (-Z) on the east half, leaving outer kerb strips for parking.
-// West/north/south route ends tuck right up to the outer-park boundary planters so traffic
-// wraps at the visible edge instead of popping in/out mid-park.
+// All 10 moving cars run closed loops: original lane to the road end, semicircle U-turn
+// into the opposite lane, back to the other end, and semicircle U-turn onto the original lane.
+// Turn centres are inset so turn apexes stay on asphalt and clear of the road-end planters.
+// Concentric arcs keep the two boulevard lanes apart even at the turn apex.
+const mainTurn = { xWest: CAR_H_ROAD_X0 + 2.75 + CAR_EDGE_CLEARANCE, xEast: CAR_H_ROAD_X1 - 2.75 - CAR_EDGE_CLEARANCE };
+const centerTurn = { zNorth: CAR_V_ROAD_Z0 + 1.4 + CAR_EDGE_CLEARANCE, zSouth: CAR_V_ROAD_Z1 - 1.4 - CAR_EDGE_CLEARANCE };
+const avenueTurn = { zNorth: CAR_V_ROAD_Z0 + 1.1 + CAR_EDGE_CLEARANCE, zSouth: CAR_V_ROAD_Z1 - 1.1 - CAR_EDGE_CLEARANCE };
 const CAR_ROUTES: Record<string, RouteInternal> = {
-  car_main_e1: lineRoute('car_main_e1', -66.78, 1.3, 57.6, 1.3),
-  car_main_e2: lineRoute('car_main_e2', -66.78, 2.75, 57.6, 2.75),
-  car_main_w1: lineRoute('car_main_w1', 57.6, -1.3, -66.78, -1.3),
-  car_main_w2: lineRoute('car_main_w2', 57.6, -2.75, -66.78, -2.75),
-  car_center_s: lineRoute('car_center_s', -1.4, -56.8, -1.4, 56.8),
-  car_center_n: lineRoute('car_center_n', 1.4, 56.8, 1.4, -56.8),
-  car_east_s: lineRoute('car_east_s', 34.9, -56.8, 34.9, 56.8),
-  car_east_n: lineRoute('car_east_n', 37.1, 56.8, 37.1, -56.8),
-  car_west_s: lineRoute('car_west_s', -37.1, -56.8, -37.1, 56.8),
-  car_west_n: lineRoute('car_west_n', -34.9, 56.8, -34.9, -56.8),
+  car_main_e1: horizontalLaneLoop('car_main_e1', 1.3, mainTurn.xWest, mainTurn.xEast),
+  car_main_e2: horizontalLaneLoop('car_main_e2', 2.75, mainTurn.xWest, mainTurn.xEast),
+  car_main_w1: horizontalLaneLoop('car_main_w1', -1.3, mainTurn.xWest, mainTurn.xEast),
+  car_main_w2: horizontalLaneLoop('car_main_w2', -2.75, mainTurn.xWest, mainTurn.xEast),
+  car_center_s: verticalLaneLoop('car_center_s', 0, -1.4, centerTurn.zNorth, centerTurn.zSouth),
+  car_center_n: verticalLaneLoop('car_center_n', 0, 1.4, centerTurn.zNorth, centerTurn.zSouth),
+  car_east_s: verticalLaneLoop('car_east_s', 36, 34.9, avenueTurn.zNorth, avenueTurn.zSouth),
+  car_east_n: verticalLaneLoop('car_east_n', 36, 37.1, avenueTurn.zNorth, avenueTurn.zSouth),
+  car_west_s: verticalLaneLoop('car_west_s', -36, -37.1, avenueTurn.zNorth, avenueTurn.zSouth),
+  car_west_n: verticalLaneLoop('car_west_n', -36, -34.9, avenueTurn.zNorth, avenueTurn.zSouth),
 };
 
 const ALL_ROUTES = new Map<string, RouteInternal>();

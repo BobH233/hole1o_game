@@ -12,10 +12,12 @@ import {
   type FullSnapshot,
   type NetEntityState,
   type RoundLayout,
+  type RouteDef,
 } from '../../shared/protocol';
 import { buildRoundLayout, collectSpawnCandidates } from '../src/layout';
-import { PED_ROUTE_PLAN } from '../../src/game/sim/layout';
+import { CAR_ROUTE_PLAN, PED_ROUTE_PLAN, ROUTES, routeLength, sampleRoute } from '../../src/game/sim/layout';
 import { MAPGEN_VERSION } from '../../src/game/sim/mapgen';
+import { Simulation } from '../../src/game/sim/simulation';
 import { Match } from '../src/match';
 import {
   advanceDrained,
@@ -1102,5 +1104,413 @@ test('快照还原：full→delta 合并行人状态字段（pedMode/vx/reactUnt
     const dup = applyDelta(res1.view, delta1);
     assert.equal(dup.ok, false);
     if (!dup.ok) assert.equal(dup.reason, 'STALE_DELTA');
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 10 辆行驶车闭环掉头路线：首段原直道 -> 半圆掉头 -> 对向车道 -> 半圆回到起点
+// ---------------------------------------------------------------------------
+
+interface CarLoopSpec {
+  id: string;
+  axis: 'x' | 'z';
+  /** 原车道横向坐标（axis='x' 时为 z，axis='z' 时为 x）。 */
+  lane: number;
+  /** 对向车道横向坐标。 */
+  opposite: number;
+  /** 首段沿原直道的方向：+1 为 +X/+Z，-1 为 -X/-Z。 */
+  dir: 1 | -1;
+  /** 首段起点与终点的纵向坐标。 */
+  start: number;
+  end: number;
+}
+
+const CAR_LOOP_SPECS: CarLoopSpec[] = [
+  { id: 'car_main_e1', axis: 'x', lane: 1.3, opposite: -1.3, dir: 1, start: -63.8, end: 54.2 },
+  { id: 'car_main_e2', axis: 'x', lane: 2.75, opposite: -2.75, dir: 1, start: -63.8, end: 54.2 },
+  { id: 'car_main_w1', axis: 'x', lane: -1.3, opposite: 1.3, dir: -1, start: 54.2, end: -63.8 },
+  { id: 'car_main_w2', axis: 'x', lane: -2.75, opposite: 2.75, dir: -1, start: 54.2, end: -63.8 },
+  { id: 'car_center_s', axis: 'z', lane: -1.4, opposite: 1.4, dir: 1, start: -55.15, end: 55.15 },
+  { id: 'car_center_n', axis: 'z', lane: 1.4, opposite: -1.4, dir: -1, start: 55.15, end: -55.15 },
+  { id: 'car_east_s', axis: 'z', lane: 34.9, opposite: 37.1, dir: 1, start: -55.45, end: 55.45 },
+  { id: 'car_east_n', axis: 'z', lane: 37.1, opposite: 34.9, dir: -1, start: 55.45, end: -55.45 },
+  { id: 'car_west_s', axis: 'z', lane: -37.1, opposite: -34.9, dir: 1, start: -55.45, end: 55.45 },
+  { id: 'car_west_n', axis: 'z', lane: -34.9, opposite: -37.1, dir: -1, start: 55.45, end: -55.45 },
+];
+const CAR_LOOP_SPEC_BY_ID = new Map(CAR_LOOP_SPECS.map((s) => [s.id, s]));
+const CAR_BODY_HALF_WIDTH = 0.61;
+
+interface RectLike { x0: number; x1: number; z0: number; z1: number }
+
+// 与 baseWorld.buildOuterParkBoundary 的道路端花箱行一致（保守取整行外包条带）。
+const ROAD_END_PLANTER_STRIPS: RectLike[] = [
+  { x0: -68.92, x1: -68.08, z0: -3.9, z1: 3.9 },
+  { x0: -3.9, x1: 3.9, z0: -58.92, z1: -58.08 },
+  { x0: -3.9, x1: 3.9, z0: 58.08, z1: 58.92 },
+  { x0: 32.9, x1: 39.1, z0: -58.92, z1: -58.08 },
+  { x0: 32.9, x1: 39.1, z0: 58.08, z1: 58.92 },
+  { x0: -39.1, x1: -32.9, z0: -58.92, z1: -58.08 },
+  { x0: -39.1, x1: -32.9, z0: 58.08, z1: 58.92 },
+];
+
+function carRoadRect(routeId: string): RectLike {
+  if (routeId.startsWith('car_main_')) return { x0: -68, x1: 58.4, z0: -4, z1: 4 };
+  if (routeId.startsWith('car_center_')) return { x0: -4, x1: 4, z0: -58, z1: 58 };
+  if (routeId.startsWith('car_east_')) return { x0: 32.75, x1: 39.25, z0: -58, z1: 58 };
+  if (routeId.startsWith('car_west_')) return { x0: -39.25, x1: -32.75, z0: -58, z1: 58 };
+  throw new Error(`unknown car route ${routeId}`);
+}
+
+function pointRectDistance(x: number, z: number, r: RectLike): number {
+  const dx = Math.max(r.x0 - x, 0, x - r.x1);
+  const dz = Math.max(r.z0 - z, 0, z - r.z1);
+  return Math.hypot(dx, dz);
+}
+
+function angleDelta(target: number, current: number): number {
+  let d = (target - current) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
+
+function assertCarPoseOnRoad(routeId: string, x: number, z: number, context: string): void {
+  const road = carRoadRect(routeId);
+  const m = CAR_BODY_HALF_WIDTH;
+  assert.ok(
+    x >= road.x0 + m - 1e-6 && x <= road.x1 - m + 1e-6 && z >= road.z0 + m - 1e-6 && z <= road.z1 - m + 1e-6,
+    `${context}: (${x.toFixed(2)},${z.toFixed(2)}) 车身超出路面`,
+  );
+  for (const strip of ROAD_END_PLANTER_STRIPS) {
+    assert.ok(
+      pointRectDistance(x, z, strip) >= 0.8 - 1e-6,
+      `${context}: (${x.toFixed(2)},${z.toFixed(2)}) 距花箱行不足 0.8`,
+    );
+  }
+}
+
+test('10 辆行驶车闭合路线：首段沿原直道、端点半圆掉头对向车道、全程在路面内且避开路口花箱、闭环首尾连续', () => {
+  assert.equal(CAR_LOOP_SPECS.length, CAR_ROUTE_PLAN.length, '应覆盖全部 10 条行驶车路线');
+  const layout = buildRoundLayout(4242);
+  const carRoutes = layout.routes.filter((r) => r.id.startsWith('car_'));
+  assert.equal(carRoutes.length, 10);
+  let totalPoints = 0;
+  for (const spec of CAR_LOOP_SPECS) {
+    const route = layout.routes.find((r) => r.id === spec.id);
+    assert.ok(route, `缺少路线 ${spec.id}`);
+    assert.equal(route!.closed, true, `${spec.id} 应为闭合路线`);
+    assert.equal(route!.wrap, false, `${spec.id} 不应再按开放线端点回绕`);
+    assert.deepEqual(route!.points, ROUTES[spec.id].points, `${spec.id} 单机/联机共享同一路线`);
+    totalPoints += route!.points.length;
+
+    // 首段沿原直道（同车道坐标、同原方向）
+    const expectedP0: [number, number] = spec.axis === 'x' ? [spec.start, spec.lane] : [spec.lane, spec.start];
+    const expectedP1: [number, number] = spec.axis === 'x' ? [spec.end, spec.lane] : [spec.lane, spec.end];
+    const p0 = route!.points[0];
+    const p1 = route!.points[1];
+    assert.ok(Math.hypot(p0[0] - expectedP0[0], p0[1] - expectedP0[1]) < 1e-9, `${spec.id} 首点在原直道起点`);
+    assert.ok(Math.hypot(p1[0] - expectedP1[0], p1[1] - expectedP1[1]) < 1e-9, `${spec.id} 首段终点沿原直道`);
+    const firstLen = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]);
+    assert.ok(firstLen > 100, `${spec.id} 首段应为完整原直道较长段`);
+    const firstSample = sampleRoute(spec.id, 0.01);
+    assert.ok(
+      Math.abs(firstSample.dx - (spec.axis === 'x' ? spec.dir : 0)) < 1e-3 &&
+        Math.abs(firstSample.dz - (spec.axis === 'z' ? spec.dir : 0)) < 1e-3,
+      `${spec.id} 首段方向应与原车道一致`,
+    );
+    assert.equal(sampleRoute(spec.id, 0).x, p0[0]);
+    assert.equal(sampleRoute(spec.id, 0).z, p0[1]);
+    assert.ok(Math.abs(sampleRoute(spec.id, 0).dz - firstSample.dz) < 1e-6);
+
+    // 全环仅两条长直道：首段原车道 + 对向车道的反向直道
+    const pts = route!.points;
+    const segs: Array<{ a: number[]; b: number[]; len: number; ang: number }> = [];
+    for (let i = 0; i < pts.length; i++) {
+      const a = pts[i];
+      const b = pts[(i + 1) % pts.length];
+      const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
+      assert.ok(len > 0.1, `${spec.id} 段 ${i} 长度过短 ${len}`);
+      segs.push({ a, b, len, ang: Math.atan2(b[0] - a[0], b[1] - a[1]) });
+    }
+    const longSegs = segs.filter((s) => s.len > 50);
+    assert.equal(longSegs.length, 2, `${spec.id} 应恰有两条长直道`);
+    assert.equal(longSegs[0], segs[0], `${spec.id} 首段必须是原直道`);
+    const expectedOppA: [number, number] = spec.axis === 'x' ? [spec.end, spec.opposite] : [spec.opposite, spec.end];
+    const expectedOppB: [number, number] = spec.axis === 'x' ? [spec.start, spec.opposite] : [spec.opposite, spec.start];
+    assert.ok(Math.hypot(longSegs[1].a[0] - expectedOppA[0], longSegs[1].a[1] - expectedOppA[1]) < 0.02, `${spec.id} 对向直道起点`);
+    assert.ok(Math.hypot(longSegs[1].b[0] - expectedOppB[0], longSegs[1].b[1] - expectedOppB[1]) < 0.02, `${spec.id} 对向直道终点`);
+
+    // 折线精度：圆弧弦长不超过 0.75，整体点数控制包体大小
+    const maxShortChord = Math.max(...segs.filter((s) => s.len <= 50).map((s) => s.len));
+    assert.ok(maxShortChord <= 0.75, `${spec.id} 掉头圆弧折线弦长 ${maxShortChord.toFixed(3)} 过粗`);
+
+    // 整环有向转角 = 2π（两段半圆掉头平滑接成闭环）
+    let turn = 0;
+    for (let i = 0; i < segs.length; i++) {
+      turn += angleDelta(segs[(i + 1) % segs.length].ang, segs[i].ang);
+    }
+    assert.ok(Math.abs(turn - Math.PI * 2) < 0.01, `${spec.id} 整环有向转角应≈2π，实际 ${turn.toFixed(4)}`);
+
+    // 全程采样：车身全宽在路面内，且不碰道路端花箱
+    const total = routeLength(spec.id);
+    for (let d = 0; d < total; d += 0.05) {
+      const p = sampleRoute(spec.id, d);
+      assertCarPoseOnRoad(spec.id, p.x, p.z, `${spec.id}@${d.toFixed(1)}`);
+      // A turning van's corners can cross a planter even when its centre clears it.
+      const road = carRoadRect(spec.id);
+      for (const along of [-1.28, 1.28]) for (const across of [-0.72, 0.72]) {
+        const x = p.x + p.dx * along + p.dz * across;
+        const z = p.z + p.dz * along - p.dx * across;
+        assert.ok(x >= road.x0 && x <= road.x1 && z >= road.z0 && z <= road.z1, `${spec.id} 车角越界 (${x},${z})`);
+      }
+    }
+
+    // 首尾连续：路线末端位置收敛到起点，方向仅差半个圆弧弦角（7.5°）
+    const pStart = sampleRoute(spec.id, 0);
+    const pEnd = sampleRoute(spec.id, total);
+    assert.ok(Math.hypot(pEnd.x - pStart.x, pEnd.z - pStart.z) < 1e-9, `${spec.id} 闭环首尾位置应重合`);
+    assert.ok(Math.abs(angleDelta(Math.atan2(pEnd.dx, pEnd.dz), Math.atan2(pStart.dx, pStart.dz))) < 1e-6);
+    const pBefore = sampleRoute(spec.id, total - 0.002);
+    assert.ok(Math.hypot(pBefore.x - pStart.x, pBefore.z - pStart.z) <= 0.002 + 1e-6, `${spec.id} 末端应连续贴近起点`);
+    const seamTurn = Math.abs(angleDelta(Math.atan2(pBefore.dx, pBefore.dz), Math.atan2(pStart.dx, pStart.dz)));
+    assert.ok(seamTurn <= Math.PI / 12 + 0.01, `${spec.id} 首尾方向跳变 ${seamTurn.toFixed(4)} 过大`);
+  }
+  assert.ok(totalPoints <= 300, `10 条闭环路线总点数 ${totalPoints} 过多`);
+  assert.ok(JSON.stringify(carRoutes).length < 8 * 1024, `行驶车路线 JSON 体积 ${JSON.stringify(carRoutes).length} 超出预算`);
+});
+
+test('真实生成地图：10 辆行驶车完整沿闭环行驶，保持身份/速度/连续位置朝向，完成两次掉头回到原车道', () => {
+  const layout = buildRoundLayout(4242);
+  const m = new Match({ roomId: 'TESTRM', matchId: 'm_CAR_LOOP', seed: 4242, layout, seats: farSeats(['A', 'B'], layout) });
+  place(m, 0, 75, 46, { r: 0.92 });
+  place(m, 1, 75, -46, { r: 0.92 });
+  const defs = layout.entities.filter((d) => d.kind === 'car' && d.routeId);
+  assert.equal(defs.length, 10);
+  const trackers = defs.map((def) => {
+    const spec = CAR_LOOP_SPEC_BY_ID.get(def.routeId!)!;
+    const st = m.entities[def.id];
+    const speed = def.speed ?? 0;
+    const total = routeLength(def.routeId!);
+    const stepDist = speed * 0.05;
+    return {
+      def, spec, st, speed, total, stepDist,
+      startDist: st.dist ?? def.startDist ?? 0,
+      origRot: st.rotY,
+      prevDist: st.dist ?? def.startDist ?? 0,
+      prevX: st.x, prevZ: st.z, prevRot: st.rotY,
+      accTurn: 0,
+      framesToLoop: Math.ceil(total / stepDist) + 2,
+      frames: 0,
+      loopTurn: null as number | null,
+      sawOppositeLane: false,
+      maxTurnStep: 0,
+    };
+  });
+  const maxFrames = Math.max(...trackers.map((t) => t.framesToLoop));
+  for (let f = 0; f < maxFrames; f++) {
+    m.stepFrame(f, { A: { moveX: 0, moveZ: 0 }, B: { moveX: 0, moveZ: 0 } });
+    for (const t of trackers) {
+      if (t.frames >= t.framesToLoop) continue;
+      t.frames += 1;
+      const st = t.st;
+      assert.equal(st.active, true, `${t.def.id} 帧 ${f} 应保持激活`);
+      assert.equal(st.pedMode, undefined);
+      const distNow = st.dist!;
+      // 通过上一帧记录的路线距离增量核对恒速
+      const distDelta = distNow - t.prevDist;
+      assert.ok(Math.abs(distDelta - t.stepDist) < 1e-6, `${t.def.id} 帧 ${f} 路线速度应恒定: ${distDelta}`);
+      t.prevDist = distNow;
+      const step = Math.hypot(st.x - t.prevX, st.z - t.prevZ);
+      assert.ok(Math.abs(step - t.stepDist) <= 0.02, `${t.def.id} 帧 ${f} 位移 ${step.toFixed(4)} 应≈${t.stepDist.toFixed(4)}`);
+      const turnStep = Math.abs(angleDelta(st.rotY, t.prevRot));
+      t.maxTurnStep = Math.max(t.maxTurnStep, turnStep);
+      assert.ok(turnStep <= Math.PI / 12 + 0.01, `${t.def.id} 帧 ${f} 朝向瞬时跳变 ${turnStep.toFixed(3)}`);
+      t.accTurn += angleDelta(st.rotY, t.prevRot);
+      t.prevRot = st.rotY;
+      t.prevX = st.x;
+      t.prevZ = st.z;
+      assertCarPoseOnRoad(t.def.routeId!, st.x, st.z, `${t.def.id} 帧 ${f}`);
+      const laneCoord = t.spec.axis === 'x' ? st.z : st.x;
+      if (Math.abs(angleDelta(st.rotY, t.origRot + Math.PI)) < 0.03 && Math.abs(laneCoord - t.spec.opposite) < 0.03) {
+        t.sawOppositeLane = true;
+      }
+      if (t.loopTurn === null && distNow - t.startDist >= t.total) t.loopTurn = t.accTurn;
+    }
+  }
+  for (const t of trackers) {
+    assert.equal(t.st.id, t.def.id, '车辆身份保持稳定');
+    assert.ok(t.loopTurn !== null, `${t.def.id} 应完成整圈闭环`);
+    assert.ok(
+      t.loopTurn! >= Math.PI * 2 - 0.01 && t.loopTurn! <= Math.PI * 2 + Math.PI / 12 + 0.02,
+      `${t.def.id} 整圈累计转向应≈2π，实际 ${t.loopTurn!.toFixed(3)}`,
+    );
+    assert.ok(t.sawOppositeLane, `${t.def.id} 应实际转入对向车道行驶`);
+    assert.ok(t.maxTurnStep > 0.1, `${t.def.id} 应由逐段圆弧产生连续转向`);
+  }
+});
+
+test('单机 Simulation 与联机 Match 的同种子行驶车：闭环/掉头/回绕逐帧位置与朝向一致', () => {
+  const layout = buildRoundLayout(4242);
+  const m = new Match({ roomId: 'TESTRM', matchId: 'm_CAR_PARITY', seed: 4242, layout, seats: farSeats(['A', 'B'], layout) });
+  place(m, 0, 75, 46, { r: 0.92, alive: false });
+  place(m, 1, 75, -46, { r: 0.92, alive: false });
+  const sim = new Simulation('race', 'playing', { mapSeed: 4242, rngSeed: 999 });
+  for (const h of sim.state.holes) {
+    h.alive = false;
+    h.vx = 0;
+    h.vz = 0;
+    h.respawnAt = 9999;
+  }
+  const carDefs = layout.entities.filter((d) => d.kind === 'car' && d.routeId);
+  assert.equal(carDefs.length, 10);
+  const maxFrames = Math.max(...carDefs.map((d) => Math.ceil(routeLength(d.routeId!) / ((d.speed ?? 1) * 0.05)) + 4));
+  const origRot = new Map(carDefs.map((d) => [d.id, m.entities[d.id].rotY]));
+  const sawOpposite = new Map<string, boolean>(carDefs.map((d) => [d.id, false]));
+  const maxDiff = new Map<string, number>(carDefs.map((d) => [d.id, 0]));
+  for (let f = 0; f < maxFrames; f++) {
+    m.stepFrame(f, { A: { moveX: 0, moveZ: 0 }, B: { moveX: 0, moveZ: 0 } });
+    sim.step(0.05, {});
+    for (const def of carDefs) {
+      const serverSt = m.entities[def.id];
+      const singleSt = sim.state.entities[def.id];
+      assert.equal(serverSt.active, true);
+      assert.equal(singleSt.active, true);
+      assert.equal(singleSt.id, def.id);
+      assert.ok(Number.isFinite(singleSt.x) && Number.isFinite(singleSt.z) && Number.isFinite(singleSt.rotY));
+      const posDiff = Math.hypot(serverSt.x - singleSt.x, serverSt.z - singleSt.z);
+      const rotDiff = Math.abs(angleDelta(serverSt.rotY, singleSt.rotY));
+      const distDiff = Math.abs((serverSt.dist ?? 0) - (singleSt.dist ?? 0));
+      maxDiff.set(def.id, Math.max(maxDiff.get(def.id)!, posDiff, rotDiff, distDiff));
+      assert.ok(posDiff < 1e-7 && rotDiff < 1e-7 && distDiff < 1e-7, `${def.id} 帧 ${f} 单机/联机不一致 pos=${posDiff} rot=${rotDiff} dist=${distDiff}`);
+      if (Math.abs(angleDelta(serverSt.rotY, origRot.get(def.id)! + Math.PI)) < 0.03) {
+        // 朝向与原车道相反即已进入对向车道（掉头完成）
+        sawOpposite.set(def.id, true);
+      }
+    }
+  }
+  for (const def of carDefs) {
+    assert.ok(sawOpposite.get(def.id), `${def.id} 应在整圈中进入对向车道`);
+    assert.ok(maxDiff.get(def.id)! < 1e-7, `${def.id} 单机/联机最大累计误差 ${maxDiff.get(def.id)}`);
+  }
+});
+
+test('真实布局行驶车被吞后按原延迟同一 ID 复活，回到路线起点相位并沿闭环连续行驶', () => {
+  const layout = buildRoundLayout(4242);
+  const m = new Match({ roomId: 'TESTRM', matchId: 'm_CAR_RESPAWN', seed: 4242, layout, seats: farSeats(['A', 'B'], layout) });
+  place(m, 1, 75, -46, { r: 0.92 });
+  const carDef = layout.entities.find((d) => d.id === 'car_001' && d.kind === 'car')!;
+  const car = m.entities.car_001;
+  place(m, 0, car.x, car.z, { r: 2.0, score: 0, combo: 0, comboUntil: 0 });
+  const eatOut = m.stepFrame(0, { A: { moveX: 0, moveZ: 0 }, B: { moveX: 0, moveZ: 0 } });
+  const eat = eventsOfType(eatOut.events, 'eat').find((e) => e.entityId === 'car_001');
+  assert.ok(eat, '大洞吞掉真实行驶车');
+  assert.equal(car.active, false);
+  const respawnAt = car.respawnAt;
+  assert.ok(respawnAt >= 240 && respawnAt <= 360, `行驶车再生延迟应保持 12–18 秒: ${respawnAt}`);
+  place(m, 0, 75, 46, { r: 1.0 });
+  for (let f = 1; f < respawnAt; f++) m.stepFrame(f, { A: { moveX: 0, moveZ: 0 }, B: { moveX: 0, moveZ: 0 } });
+  assert.equal(car.active, false, '未到再生帧前保持消失');
+  m.stepFrame(respawnAt, { A: { moveX: 0, moveZ: 0 }, B: { moveX: 0, moveZ: 0 } });
+  assert.equal(m.entities.car_001, car, '同一 ID/实体对象复活');
+  assert.equal(car.active, true);
+  assert.equal(car.respawnAt, 0);
+  const speed = carDef.speed ?? 0;
+  const routeId = carDef.routeId!;
+  for (let n = 0; n < 8; n++) {
+    if (n > 0) m.stepFrame(respawnAt + n, { A: { moveX: 0, moveZ: 0 }, B: { moveX: 0, moveZ: 0 } });
+    const expected = sampleRoute(routeId, (carDef.startDist ?? 0) + speed * 0.05 * (n + 1));
+    assert.ok(Math.hypot(car.x - expected.x, car.z - expected.z) < 1e-9, `复活后第 ${n + 1} 帧位置应沿路线连续前进`);
+    assert.ok(Math.abs(angleDelta(car.rotY, Math.atan2(expected.dx, expected.dz))) < 1e-9, `复活后第 ${n + 1} 帧朝向应贴合路线切线`);
+    assertCarPoseOnRoad(routeId, car.x, car.z, `复活 ${n + 1}`);
+  }
+});
+
+test('真实 WS 联机：行驶车掉头期间全量/差量视图与服务端逐帧收敛，位置朝向连续且客户端一致', async () => {
+  const h = await createHarness();
+  try {
+    const [a, b] = await openTwo(h);
+    const room = h.server.getRoom(a.roomId!)!;
+    const match = room.match!;
+    const layout = a.full!.layout;
+    // 全量布局中的 10 条行驶车路线都是闭合环
+    for (const plan of CAR_ROUTE_PLAN) {
+      const r = layout.routes.find((x) => x.id === plan.routeId);
+      assert.ok(r, `full.layout 缺少 ${plan.routeId}`);
+      assert.equal(r!.closed, true);
+      assert.ok(r!.points.length >= 20, `${plan.routeId} 闭环采样点过少`);
+    }
+    const carDefs = layout.entities.filter((d) => d.kind === 'car' && d.routeId);
+    assert.equal(carDefs.length, 10);
+
+    // 选一辆最快到达掉头中段的行驶车（从当前开局相位沿路线向前扫描）
+    let chosen: { def: EntityDef; route: RouteDef; speed: number; rot0: number; framesToEntry: number; framesToExit: number } | null = null;
+    for (const def of carDefs) {
+      const route = layout.routes.find((r) => r.id === def.routeId)!;
+      const speed = def.speed ?? 1;
+      const total = routeLength(def.routeId!);
+      const rot0 = Math.atan2(route.points[1][0] - route.points[0][0], route.points[1][1] - route.points[0][1]);
+      const curDist = match.entities[def.id].dist ?? def.startDist ?? 0;
+      let dEntry = -1;
+      let dExit = -1;
+      for (let off = 0; off < total; off += 0.05) {
+        const p = sampleRoute(def.routeId!, curDist + off);
+        const turn = Math.abs(angleDelta(Math.atan2(p.dx, p.dz), rot0));
+        if (dEntry < 0 && turn > 0.35) dEntry = off;
+        if (dEntry >= 0 && turn > Math.PI - 0.35) {
+          dExit = off;
+          break;
+        }
+      }
+      if (dEntry < 0 || dExit < 0) continue;
+      const framesToEntry = Math.floor(dEntry / (speed * 0.05));
+      const framesToExit = Math.ceil((dExit - dEntry) / (speed * 0.05)) + 4;
+      if (!chosen || framesToEntry < chosen.framesToEntry) {
+        chosen = { def, route, speed, rot0, framesToEntry, framesToExit };
+      }
+    }
+    assert.ok(chosen, '应能定位到一段即将发生的行驶车掉头');
+    const carId = chosen!.def.id;
+    const speed = chosen!.speed;
+    const stepDist = speed * 0.05;
+    if (chosen!.framesToEntry > 2) await advanceDrained(h, chosen!.framesToEntry - 2, 8);
+
+    let prev = { x: match.entities[carId].x, z: match.entities[carId].z, rot: match.entities[carId].rotY };
+    let maxTurnProgress = 0;
+    let sawTurnStep = false;
+    let clientMaxTurn = 0;
+    let prevClientRot: number | null = null;
+    const frames = chosen!.framesToExit + 4;
+    for (let k = 0; k < frames; k++) {
+      await advanceDrained(h, 1, 1);
+      const st = match.entities[carId];
+      assert.equal(st.active, true);
+      const step = Math.hypot(st.x - prev.x, st.z - prev.z);
+      assert.ok(Math.abs(step - stepDist) <= 0.02, `${carId} 帧 ${match.tick} 位移 ${step.toFixed(4)} 应≈${stepDist.toFixed(4)}`);
+      const turnStep = Math.abs(angleDelta(st.rotY, prev.rot));
+      assert.ok(turnStep <= Math.PI / 12 + 0.01, `${carId} 帧 ${match.tick} 朝向跳变 ${turnStep.toFixed(3)}`);
+      if (turnStep > 0.1) sawTurnStep = true;
+      const progress = Math.abs(angleDelta(st.rotY, chosen!.rot0));
+      maxTurnProgress = Math.max(maxTurnProgress, progress);
+      assertCarPoseOnRoad(chosen!.def.routeId!, st.x, st.z, `${carId} WS 帧 ${match.tick}`);
+      prev = { x: st.x, z: st.z, rot: st.rotY };
+      if (match.tick % 2 === 0) {
+        const expected = match.entityState(carId);
+        for (const c of [a, b]) {
+          assert.equal(c.viewMismatches, 0, '客户端差量合并不应失配');
+          const viewState = c.view!.entities[carId];
+          assert.deepEqual(viewState, expected, `${carId} 帧 ${match.tick} 客户端视图应与服务端一致`);
+          if (prevClientRot !== null) {
+            clientMaxTurn = Math.max(clientMaxTurn, Math.abs(angleDelta(viewState.rotY, prevClientRot)));
+          }
+          prevClientRot = viewState.rotY;
+        }
+      }
+    }
+    assert.ok(sawTurnStep, '掉头期间应出现逐段朝向转动');
+    assert.ok(maxTurnProgress > Math.PI - 0.4, `应实际完成掉头转向，最大转向进度 ${maxTurnProgress.toFixed(2)}`);
+    assert.ok(clientMaxTurn > 0.1, '客户端视图应连续看到掉头转向变化');
+    assert.equal(a.view!.entities[carId] != null, true);
+  } finally {
+    await h.close();
   }
 });

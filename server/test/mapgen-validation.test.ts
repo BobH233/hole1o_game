@@ -5,6 +5,7 @@ import assert from 'node:assert/strict';
 import { DEFAULT_PLAY_BOUNDS, type RoundLayout, type Vec2 } from '../../shared/protocol';
 import {
   BOUNDARY_WALL,
+  BLOCKS,
   CENTRAL_OPENING_CONES,
   OUTER_PARK_GROUND,
   OUTER_PARK_PATHS,
@@ -882,4 +883,27 @@ test('扩图 v3 主题区与可吞池塘：新边界/三块风格区/两端海�
   const base = generateMap(0x51a7c0de);
   assert.equal(base.late.drops.length, 9);
   assert.equal(base.late.zones.length, 3);
+});
+
+
+test('楼间庭院：真实可吞树木与成对长椅、花盆，单机和好友房布局相同', () => {
+  for (const seed of [11, 15, 23, 102, 1000, 1001, 4024384143]) {
+    const map = generateMap(seed);
+    assert.deepEqual(validateMap(map), []);
+    const online = new Map(buildRoundLayout(seed).entities.map((d) => [d.id, d]));
+    for (const b of BLOCKS) {
+      if (map.blockThemes[b.id] === 'park') continue;
+      const inside = map.entities.filter((d) => d.x >= b.x0 + 2.5 && d.x <= b.x1 - 2.5 && d.z >= b.z0 + 2.5 && d.z <= b.z1 - 2.5);
+      const bench = inside.find((d) => d.variant === 'bench');
+      const tree = inside.find((d) => d.kind === 'tree');
+      assert.ok(bench && tree, `${seed} ${b.id} 缺庭院摆设`);
+      const pot = inside.find((d) => d.variant === 'planter' && Math.abs(Math.hypot(bench.x - d.x, bench.z - d.z) - 1.65) < 1e-6);
+      assert.ok(pot, `${seed} ${b.id} 长椅旁缺花盆`);
+      for (const d of [bench, pot, tree]) {
+        assert.ok(d.score > 0 && d.size <= (d.kind === 'tree' ? 1.15 : 0.92));
+        const net = online.get(d.id);
+        assert.ok(net && net.x === d.x && net.z === d.z && net.size === d.size && net.score === d.score);
+      }
+    }
+  }
 });

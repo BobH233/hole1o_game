@@ -741,14 +741,13 @@ async function streetRulesFlow() {
     for (const id of movingDefs) {
       const d = defs[id];
       const route = world.routes[d.routeId];
-      const a = route.points[0];
-      const b = route.points[1];
-      const len = Math.hypot(b[0] - a[0], b[1] - a[1]);
-      const n = Math.ceil(len / 0.25);
       const half = d.variant === 'van' ? 0.63 : 0.58;
-      for (let k = 0; k <= n; k++) {
-        const t = k / n;
-        laneSamples.push({ car: id, x: a[0] + (b[0] - a[0]) * t, z: a[1] + (b[1] - a[1]) * t, half });
+      for (let i = 0; i < route.points.length; i++) {
+        const a = route.points[i], b = route.points[(i + 1) % route.points.length];
+        const n = Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) / 0.25);
+        for (let k = 0; k <= n; k++) {
+          laneSamples.push({ car: id, x: a[0] + (b[0] - a[0]) * k / n, z: a[1] + (b[1] - a[1]) * k / n, half });
+        }
       }
     }
     const pointRectDist = (x, z, r) => {
@@ -1011,7 +1010,7 @@ async function streetRulesFlow() {
     let movedAway = false;
     for (let i = 0; i < 1400 && !respawnSeen; i++) {
       // Keep the hole a couple of metres ahead of the car until it drives in and is swallowed.
-      if (movingAteTick < 0 && mvSt.active) Object.assign(p, { x: mvSt.x + 2.2, z: mvSt.z });
+      if (movingAteTick < 0 && mvSt.active) Object.assign(p, { x: mvSt.x + 2.2 * Math.sin(mvSt.rotY), z: mvSt.z + 2.2 * Math.cos(mvSt.rotY) });
       const evs = sim.step(DT, {});
       for (const e of evs) {
         if (movingAteTick < 0 && e.type === 'eat' && e.entityId === mvId) {

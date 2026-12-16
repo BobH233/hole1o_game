@@ -1629,6 +1629,8 @@ async function rulesFlow() {
   // --- 7. scripted walk styles: not every round is a guaranteed win ---------
   const raceWin = await page.evaluate(runScriptInPage, { mode: 'race', mapSeed: 4024384143, strategy: 'value' });
   const raceLoss = await page.evaluate(runScriptInPage, { mode: 'race', mapSeed: 4024384143, strategy: 'nearest' });
+  // Cover a second nearest-only route through the new courtyards.
+  const buildingLoss = await page.evaluate(runScriptInPage, { mode: 'race', mapSeed: 738385260, strategy: 'nearest' });
   const lmWin = await page.evaluate(runScriptInPage, { mode: 'landmark', mapSeed: 4024384143, strategy: 'value' });
   const lmLoss = await page.evaluate(runScriptInPage, {
     mode: 'landmark', mapSeed: 2144502216, strategy: 'value',
@@ -1638,7 +1640,10 @@ async function rulesFlow() {
   ok(raceWin.houseAt !== null && raceWin.houseAt >= 15 && raceWin.houseAt <= 45 && raceWin.levelTimes['4'] !== null && raceWin.levelTimes['4'] >= 30 && raceWin.levelTimes['4'] <= 95, 'skilled script reaches its first house and top tier inside the intended broad windows', { houseAt: raceWin.houseAt, lv4: raceWin.levelTimes['4'], buildingAt: raceWin.buildingAt });
   ok((raceWin.eats.building ?? 0) + (raceWin.eats.tall ?? 0) >= 3 && raceWin.pickupsBy.player >= 1, 'skilled script actually swallows buildings and picks up at least one power-up', raceWin.eats);
   ok(raceLoss.ended && raceLoss.finite && !raceLoss.won && raceLoss.finalRank > 1 && raceLoss.margin < 0, 'nearest-only script reproducibly loses the same seed while still playing a full round (loss path covered)', { rank: raceLoss.finalRank, score: raceLoss.playerScore, ai: raceLoss.topAIScore, margin: raceLoss.margin });
+  ok(raceLoss.playerR >= 2.3 && raceLoss.path >= 200, 'paired nearest-only loss involves sustained movement and growth', raceLoss.playerR);
+  ok(buildingLoss.ended && buildingLoss.finite && !buildingLoss.won && buildingLoss.finalRank > 1 && buildingLoss.margin < 0, 'nearest-only building run is a full-round loss', buildingLoss.finalRank);
   ok((raceLoss.eats.house ?? 0) + (raceLoss.eats.building ?? 0) + (raceLoss.eats.tall ?? 0) >= 3 && raceLoss.playerR >= 2.3, 'the losing script still grows and eats buildings (not an idle/no-op loss)', { eats: raceLoss.eats, r: raceLoss.playerR });
+  ok((buildingLoss.eats.house ?? 0) + (buildingLoss.eats.building ?? 0) + (buildingLoss.eats.tall ?? 0) >= 3 && buildingLoss.playerR >= 2.3, 'second loss also covers real building growth', { eats: buildingLoss.eats, r: buildingLoss.playerR });
   ok(lmWin.ended && lmWin.finite && lmWin.won && lmWin.result && lmWin.result.reason === 'landmarks' && lmWin.eats.landmark === 3 && lmWin.elapsed < 110, 'value script clears all 3 landmarks on a reproducible seed', { elapsed: lmWin.elapsed, landmarks: lmWin.eats.landmark });
   ok(lmWin.levelTimes['4'] !== null && lmWin.houseAt !== null, 'landmark win comes after real growth (house + top tier reached)', { houseAt: lmWin.houseAt, lv4: lmWin.levelTimes['4'] });
   const lmEats = Object.values(lmLoss.eats).reduce((a, b) => a + b, 0);
