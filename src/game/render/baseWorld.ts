@@ -17,6 +17,16 @@ const WATER_VERT = /* glsl */ `
   }
 `;
 
+// WATER_VERT displaces every ocean vertex by at most 0.018 + 0.045 = 0.063.
+// With the ocean rest plane at y = -0.04, the lowest possible trough is -0.103.
+// Keep every under-water plane comfortably below that envelope so wave troughs
+// never poke through a lower flat surface.
+const WATER_REST_Y = -0.04;
+const WATER_MAX_AMPLITUDE = 0.018 + 0.045;
+const WATER_TROUGH_Y = WATER_REST_Y - WATER_MAX_AMPLITUDE;
+const WATER_BACKDROP_Y = -0.18;
+const WATER_DEEP_Y = -0.32;
+
 const WATER_FRAG = /* glsl */ `
   precision highp float;
   uniform float uTime;
@@ -63,6 +73,90 @@ const WATER_FRAG = /* glsl */ `
 
 function shoreX(z: number): number {
   return 80.6 + Math.sin(z * 0.21) * 0.85 + Math.sin(z * 0.073 + 1.2) * 0.75;
+}
+
+type GroundRect = { x0: number; x1: number; z0: number; z1: number };
+
+/** Splits a rectangle into non-overlapping pieces after removing the given holes. */
+function subtractRects(rect: GroundRect, holes: GroundRect[]): GroundRect[] {
+  let pieces: GroundRect[] = [{ ...rect }];
+  const eps = 1e-7;
+  for (const hole of holes) {
+    const next: GroundRect[] = [];
+    for (const p of pieces) {
+      const x0 = Math.max(p.x0, hole.x0);
+      const x1 = Math.min(p.x1, hole.x1);
+      const z0 = Math.max(p.z0, hole.z0);
+      const z1 = Math.min(p.z1, hole.z1);
+      if (x1 - x0 <= eps || z1 - z0 <= eps) {
+        next.push(p);
+        continue;
+      }
+      if (z0 - p.z0 > eps) next.push({ x0: p.x0, x1: p.x1, z0: p.z0, z1: z0 });
+      if (p.z1 - z1 > eps) next.push({ x0: p.x0, x1: p.x1, z0: z1, z1: p.z1 });
+      if (x0 - p.x0 > eps) next.push({ x0: p.x0, x1: x0, z0, z1 });
+      if (p.x1 - x1 > eps) next.push({ x0: x1, x1: p.x1, z0, z1 });
+    }
+    pieces = next;
+  }
+  return pieces;
+}
+
+/** Builds one upward-facing XZ patch geometry (optionally with continuous tile UVs). */
+function makeGroundPatchGeometry(
+  rects: GroundRect[],
+  y: number,
+  uv?: { x0: number; z1: number; tileU: number; tileV: number },
+): THREE.BufferGeometry {
+  const pos: number[] = [];
+  const norm: number[] = [];
+  const uvs: number[] = [];
+  const push = (x: number, z: number): void => {
+    pos.push(x, y, z);
+    norm.push(0, 1, 0);
+    if (uv) uvs.push((x - uv.x0) / uv.tileU, (uv.z1 - z) / uv.tileV);
+  };
+  for (const r of rects) {
+    if (r.x1 - r.x0 <= 1e-6 || r.z1 - r.z0 <= 1e-6) continue;
+    push(r.x0, r.z0);
+    push(r.x0, r.z1);
+    push(r.x1, r.z1);
+    push(r.x0, r.z0);
+    push(r.x1, r.z1);
+    push(r.x1, r.z0);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.Float32BufferAttribute(norm, 3));
+  if (uv) geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+  geo.computeBoundingSphere();
+  return geo;
+}
+
+function wetStripRect(): GroundRect {
+  const b = VIEW_WORLD.beach;
+  const cx = b.x1 - 0.48;
+  const cz = (b.z0 + b.z1) / 2;
+  const w = 0.85;
+  const d = b.z1 - b.z0 - 0.3;
+  return { x0: cx - w / 2, x1: cx + w / 2, z0: cz - d / 2, z1: cz + d / 2 };
+}
+
+function boardwalkEndPavingRect(key: 'northBoardwalkEnd' | 'southBoardwalkEnd'): GroundRect {
+  const r = MAP_ZONE_RECTS[key];
+  return { x0: r.x0 + 0.16, x1: r.x1 - 0.2, z0: r.z0 + 0.16, z1: r.z1 - 0.16 };
+}
+
+function beachEndPavingRect(key: 'northBeachEnd' | 'southBeachEnd'): GroundRect {
+  const r = MAP_ZONE_RECTS[key];
+  const north = key === 'northBeachEnd';
+  // Stop at the wet-sand strip instead of drawing two near-coplanar layers.
+  return {
+    x0: r.x0 + 0.25,
+    x1: Math.min(r.x1 - 0.1, wetStripRect().x0),
+    z0: r.z0 + (north ? 0.18 : 0.15),
+    z1: r.z1 - (north ? 0.15 : 0.18),
+  };
 }
 
 function addTexturedPlane(
@@ -300,17 +394,29 @@ function buildBackdrop(parent: THREE.Group): void {
     new THREE.PlaneGeometry(520, 440),
     new THREE.MeshStandardMaterial({ color: '#58c2d2', roughness: 0.5, metalness: 0.03 }),
   );
+  base.name = 'water-backdrop';
   base.rotation.x = -Math.PI / 2;
-  base.position.set(40, -0.06, 0);
+  base.position.set(40, WATER_BACKDROP_Y, 0);
   base.receiveShadow = true;
   parent.add(base);
 
   // Enterable land covers exactly the walled field (trimmed so outside = water backdrop).
+  // Lawn pieces are cut around zones and outer paths so no two ground top faces overlap.
   const ground = new GeoBag();
   const lawnTop = 0.015;
   const lawnThickness = 0.4;
+  const groundHoles: GroundRect[] = [
+    MAP_ZONE_RECTS.westSports,
+    MAP_ZONE_RECTS.northMarket,
+    MAP_ZONE_RECTS.southGarden,
+    OUTER_PARK_PATHS.west,
+    OUTER_PARK_PATHS.north,
+    OUTER_PARK_PATHS.south,
+  ];
   for (const r of [OUTER_PARK_GROUND.west, OUTER_PARK_GROUND.north, OUTER_PARK_GROUND.south]) {
-    ground.box(r.x1 - r.x0, lawnThickness, r.z1 - r.z0, '#8ed87a', (r.x0 + r.x1) / 2, lawnTop - lawnThickness / 2, (r.z0 + r.z1) / 2);
+    for (const piece of subtractRects(r, groundHoles)) {
+      ground.box(piece.x1 - piece.x0, lawnThickness, piece.z1 - piece.z0, '#8ed87a', (piece.x0 + piece.x1) / 2, lawnTop - lawnThickness / 2, (piece.z0 + piece.z1) / 2);
+    }
   }
   // cream walking loop around the old city grid (disjoint strips: no coplanar double drawing)
   const pathTop = 0.017;
@@ -318,6 +424,7 @@ function buildBackdrop(parent: THREE.Group): void {
     ground.box(r.x1 - r.x0, 0.05, r.z1 - r.z0, '#f8e9d0', (r.x0 + r.x1) / 2, pathTop - 0.025, (r.z0 + r.z1) / 2);
   }
   const groundMesh = ground.build(VERTEX_MAT);
+  groundMesh.name = 'outer-ground';
   groundMesh.receiveShadow = true;
   parent.add(groundMesh);
 
@@ -496,26 +603,48 @@ function buildZoneGround(layout: MapLayout, parent: THREE.Group): void {
     addTile(r.x0, r.x0 + t, r.z0 + t, r.z1 - t, color, top);
     addTile(r.x1 - t, r.x1, r.z0 + t, r.z1 - t, color, top);
   };
+  const addFrameRect = (x0: number, x1: number, z0: number, z1: number, ix0: number, ix1: number, iz0: number, iz1: number, color: string, top: number): void => {
+    addTile(x0, x1, z0, iz0, color, top);
+    addTile(x0, x1, iz1, z1, color, top);
+    addTile(x0, ix0, iz0, iz1, color, top);
+    addTile(ix1, x1, iz0, iz1, color, top);
+  };
+
+  // Ground layers use >= 12 mm vertical clearance wherever footprints overlap so
+  // far/high-angle depth precision never flips between stacked surfaces.
+  const landTop = 0.02;
+  const landTrimTop = landTop + 0.012;
+  const ringTop = landTrimTop + 0.012;
+  const deckTop = 0.1345;
+  const deckTrimTop = deckTop + 0.0175;
+  const deckMatTop = deckTop + 0.014;
+  const sandTop = 0.059;
+  const sandTrimTop = sandTop + 0.018;
 
   // ---- North market: warm terracotta/cream tile carpet + aisle + stall mats.
   const north = MAP_ZONE_RECTS.northMarket;
   const warmPal = ['#f2c9a0', '#f7dfc0', '#e8aa80', '#ffd9ad', '#edcbb0', '#f9e9d2'];
-  fillTiles(north, warmPal, 45, 2, 0.02, 0x4e4f5254);
-  addTile(north.x0 + 0.16, north.x1 - 0.16, north.z0 + 4.1, north.z1 - 0.62, '#f8ebd4', 0.021, 0.006);
-  addBorder(north, '#fff1dc', 0.0225);
+  fillTiles(north, warmPal, 45, 2, landTop, 0x4e4f5254);
+  addTile(north.x0 + 0.16, north.x1 - 0.16, north.z0 + 4.1, north.z1 - 0.62, '#f8ebd4', landTrimTop);
+  addBorder(north, '#fff1dc', landTrimTop);
 
   // ---- South picnic/water garden: sage/lilac/sand patchwork + inner path + water plazas.
   const south = MAP_ZONE_RECTS.southGarden;
   const gardenPal = ['#cfe6b8', '#e7f0ca', '#f4e0c7', '#d9d1ee', '#bfe6df', '#f7e1e6', '#e4edc3'];
-  fillTiles(south, gardenPal, 45, 2, 0.02, 0x4741524e);
-  addTile(south.x0 + 0.16, south.x1 - 0.16, south.z0 + 0.6, south.z0 + 1.35, '#f7e8ce', 0.021, 0.006);
-  addBorder(south, '#fff1dc', 0.0225);
+  fillTiles(south, gardenPal, 45, 2, landTop, 0x4741524e);
+  addTile(south.x0 + 0.16, south.x1 - 0.16, south.z0 + 0.6, south.z0 + 1.35, '#f7e8ce', landTrimTop);
+  addBorder(south, '#fff1dc', landTrimTop);
   for (const def of layout.entities) {
     if (def.kind !== 'prop' || (def.variant !== 'pond' && def.variant !== 'fountain')) continue;
     if (!zonePointInRect(south, def.x, def.z)) continue;
     const rad = def.variant === 'pond' ? 2.15 : 1.55;
-    bag.cyl(rad + 0.62, rad + 0.72, 0.016, '#f7ead0', def.x, 0.023, def.z, { seg: 40 });
-    bag.torus(rad + 0.42, 0.065, def.variant === 'pond' ? '#59d6c9' : '#ffd166', def.x, 0.033, def.z, { rx: Math.PI / 2, tubular: 42, radial: 6 });
+    // Annular apron starts exactly at the prop footprint, leaving the prop top unobstructed.
+    const apronTopR = rad + 0.62;
+    const apronBotR = rad + 0.72;
+    const apronH = 0.03;
+    bag.add(new THREE.RingGeometry(rad, apronTopR, 40).rotateX(-Math.PI / 2), '#f7ead0', def.x, ringTop, def.z);
+    bag.add(new THREE.CylinderGeometry(apronTopR, apronBotR, apronH, 40, 1, true), '#f7ead0', def.x, ringTop - apronH / 2, def.z);
+    bag.torus(rad + 0.42, 0.065, def.variant === 'pond' ? '#59d6c9' : '#ffd166', def.x, ringTop + 0.002, def.z, { rx: Math.PI / 2, tubular: 42, radial: 6 });
   }
 
   // ---- West sports/playground strip: four distinct activity courts/play pads.
@@ -530,91 +659,107 @@ function buildZoneGround(layout: MapLayout, parent: THREE.Group): void {
     const r: ZoneRect = { x0: west.x0, x1: west.x1, z0: seg.z0, z1: seg.z1 };
     const cols = seg.kind === 'play' ? 4 : 3;
     const rows = Math.max(2, Math.round((seg.z1 - seg.z0) / 2.6));
-    fillTiles(r, seg.pal, cols, rows, 0.02, seg.salt);
+    fillTiles(r, seg.pal, cols, rows, landTop, seg.salt);
     const lineCol = '#fff6e6';
-    const lineTop = 0.0235;
+    const lineTop = landTrimTop;
     if (seg.kind === 'courtA' || seg.kind === 'courtB') {
       const mid = (seg.z0 + seg.z1) / 2;
       const cx = (west.x0 + west.x1) / 2;
       const lw = 0.1;
-      // outer court lines
-      addTile(west.x0 + 0.55, west.x1 - 0.55, seg.z0 + 0.55, seg.z0 + 0.55 + lw, lineCol, lineTop, 0.004);
-      addTile(west.x0 + 0.55, west.x1 - 0.55, seg.z1 - 0.55 - lw, seg.z1 - 0.55, lineCol, lineTop, 0.004);
-      addTile(west.x0 + 0.55, west.x0 + 0.55 + lw, seg.z0 + 0.55, seg.z1 - 0.55, lineCol, lineTop, 0.004);
-      addTile(west.x1 - 0.55 - lw, west.x1 - 0.55, seg.z0 + 0.55, seg.z1 - 0.55, lineCol, lineTop, 0.004);
+      // outer court lines (verticals butt between horizontals instead of overlapping them)
+      addTile(west.x0 + 0.55, west.x1 - 0.55, seg.z0 + 0.55, seg.z0 + 0.55 + lw, lineCol, lineTop);
+      addTile(west.x0 + 0.55, west.x1 - 0.55, seg.z1 - 0.55 - lw, seg.z1 - 0.55, lineCol, lineTop);
+      addTile(west.x0 + 0.55, west.x0 + 0.55 + lw, seg.z0 + 0.55 + lw, seg.z1 - 0.55 - lw, lineCol, lineTop);
+      addTile(west.x1 - 0.55 - lw, west.x1 - 0.55, seg.z0 + 0.55 + lw, seg.z1 - 0.55 - lw, lineCol, lineTop);
       // mid line + circle
-      addTile(west.x0 + 0.65, west.x1 - 0.65, mid - lw / 2, mid + lw / 2, lineCol, lineTop, 0.004);
+      addTile(west.x0 + 0.65, west.x1 - 0.65, mid - lw / 2, mid + lw / 2, lineCol, lineTop);
       bag.torus(1.55, 0.06, lineCol, cx, lineTop + 0.001, mid, { rx: Math.PI / 2, tubular: 40, radial: 6 });
-      // key boxes near both ends
-      for (const z of [seg.z0 + 1.3, seg.z1 - 1.3]) {
-        addTile(cx - 1.0, cx + 1.0, z - 0.95, z - 0.87, lineCol, lineTop, 0.004);
-        addTile(cx - 1.0, cx - 0.92, z - 0.95, z + 0.95, lineCol, lineTop, 0.004);
-        addTile(cx + 0.92, cx + 1.0, z - 0.95, z + 0.95, lineCol, lineTop, 0.004);
-        addTile(cx - 1.0, cx + 1.0, z + 0.87, z + 0.95, lineCol, lineTop, 0.004);
+      // key boxes near both ends (set just inside the outer court line)
+      for (const z of [seg.z0 + 1.6, seg.z1 - 1.6]) {
+        addTile(cx - 1.0, cx + 1.0, z - 0.95, z - 0.87, lineCol, lineTop);
+        addTile(cx - 1.0, cx - 0.92, z - 0.87, z + 0.87, lineCol, lineTop);
+        addTile(cx + 0.92, cx + 1.0, z - 0.87, z + 0.87, lineCol, lineTop);
+        addTile(cx - 1.0, cx + 1.0, z + 0.87, z + 0.95, lineCol, lineTop);
       }
     } else if (seg.kind === 'play') {
-      // Hopscotch / play grid accents
+      // Hopscotch / play grid accents (frame and inset are disjoint same-height pieces)
       const mid = (seg.z0 + seg.z1) / 2;
       const cx = (west.x0 + west.x1) / 2;
       for (let i = 0; i < 5; i++) {
         const z = mid - 4.8 + i * 2.4;
         const off = i % 2 === 0 ? 0 : 0.9;
-        addTile(cx - 0.45 + off, cx + 0.45 + off, z - 0.42, z + 0.42, i % 2 === 0 ? '#fff6e6' : '#fff0f5', lineTop, 0.005);
-        addTile(cx - 0.33 + off, cx + 0.33 + off, z - 0.3, z + 0.3, seg.pal[(i + 1) % seg.pal.length], lineTop + 0.002, 0.005);
+        addFrameRect(cx - 0.45 + off, cx + 0.45 + off, z - 0.42, z + 0.42, cx - 0.33 + off, cx + 0.33 + off, z - 0.3, z + 0.3, i % 2 === 0 ? '#fff6e6' : '#fff0f5', lineTop);
+        addTile(cx - 0.33 + off, cx + 0.33 + off, z - 0.3, z + 0.3, seg.pal[(i + 1) % seg.pal.length], lineTop);
       }
+      const discTop = lineTop + 0.004;
       for (let i = 0; i < 4; i++) {
-        bag.cyl(0.48, 0.48, 0.006, seg.pal[(i + 2) % seg.pal.length], west.x0 + 1.25 + (i % 2) * 5.3, lineTop + 0.001, mid - 3.2 + i * 2.2, { seg: 22 });
+        bag.cyl(0.48, 0.48, 0.018, seg.pal[(i + 2) % seg.pal.length], west.x0 + 1.25 + (i % 2) * 5.3, discTop - 0.009, mid - 3.2 + i * 2.2, { seg: 22 });
       }
     } else {
       // Skate/play loop line + cones/rings
       const cx = (west.x0 + west.x1) / 2;
       const mid = (seg.z0 + seg.z1) / 2;
-      addTile(cx - 1.75, cx + 1.75, seg.z0 + 1.2, seg.z0 + 1.3, lineCol, lineTop, 0.004);
-      addTile(cx - 1.75, cx + 1.75, seg.z1 - 1.3, seg.z1 - 1.2, lineCol, lineTop, 0.004);
-      addTile(cx - 1.75, cx - 1.65, seg.z0 + 1.2, seg.z1 - 1.2, lineCol, lineTop, 0.004);
-      addTile(cx + 1.65, cx + 1.75, seg.z0 + 1.2, seg.z1 - 1.2, lineCol, lineTop, 0.004);
+      addTile(cx - 1.75, cx + 1.75, seg.z0 + 1.2, seg.z0 + 1.3, lineCol, lineTop);
+      addTile(cx - 1.75, cx + 1.75, seg.z1 - 1.3, seg.z1 - 1.2, lineCol, lineTop);
+      addTile(cx - 1.75, cx - 1.65, seg.z0 + 1.3, seg.z1 - 1.3, lineCol, lineTop);
+      addTile(cx + 1.65, cx + 1.75, seg.z0 + 1.3, seg.z1 - 1.3, lineCol, lineTop);
       for (const dz of [-8, 7]) {
         bag.torus(1.15, 0.07, '#ffd166', cx, lineTop + 0.001, mid + dz, { rx: Math.PI / 2, tubular: 36, radial: 6 });
       }
     }
   }
   for (let i = 0; i < segs.length - 1; i++) {
-    addTile(west.x0, west.x1, segs[i].z1 - 0.14, segs[i].z1 + 0.14, '#fff1dc', 0.0225, 0.006);
+    addTile(west.x0 + 0.16, west.x1 - 0.16, segs[i].z1 - 0.14, segs[i].z1 + 0.14, '#fff1dc', landTrimTop);
   }
-  addBorder(west, '#fff1dc', 0.0225);
+  addBorder(west, '#fff1dc', landTrimTop);
 
   // ---- Boardwalk / beach end plazas (cover both coast ends inside the walls).
   const nbw = MAP_ZONE_RECTS.northBoardwalkEnd;
-  const sbw = MAP_ZONE_RECTS.southBoardwalkEnd;
-  const nbe = MAP_ZONE_RECTS.northBeachEnd;
-  const sbe = MAP_ZONE_RECTS.southBeachEnd;
   const bwWarm = ['#f4cfa8', '#ffe3bf', '#e8ad84', '#ffd6a0', '#f7ddb9'];
   const bwGarden = ['#d9ecc8', '#f6e1d0', '#d8d0f0', '#bfe6df', '#f7e1e6'];
-  const bwN: ZoneRect = { x0: nbw.x0 + 0.16, x1: nbw.x1 - 0.2, z0: nbw.z0 + 0.16, z1: nbw.z1 - 0.16 };
-  const bwS: ZoneRect = { x0: sbw.x0 + 0.16, x1: sbw.x1 - 0.2, z0: sbw.z0 + 0.16, z1: sbw.z1 - 0.16 };
-  fillTiles(bwN, bwWarm, 5, 2, 0.1345, 0x4e42574e, 0);
-  fillTiles(bwS, bwGarden, 5, 2, 0.1345, 0x53425753, 0);
-  addBorder(bwN, '#fff1d8', 0.136, 0.12);
-  addBorder(bwS, '#fff1d8', 0.136, 0.12);
-  const sandN: ZoneRect = { x0: nbe.x0 + 0.25, x1: nbe.x1 - 0.1, z0: nbe.z0 + 0.18, z1: nbe.z1 - 0.15 };
-  const sandS: ZoneRect = { x0: sbe.x0 + 0.25, x1: sbe.x1 - 0.1, z0: sbe.z0 + 0.15, z1: sbe.z1 - 0.18 };
+  const bwN = boardwalkEndPavingRect('northBoardwalkEnd');
+  const bwS = boardwalkEndPavingRect('southBoardwalkEnd');
+  fillTiles(bwN, bwWarm, 5, 2, deckTop, 0x4e42574e, 0);
+  fillTiles(bwS, bwGarden, 5, 2, deckTop, 0x53425753, 0);
+  addBorder(bwN, '#fff1d8', deckTrimTop, 0.12);
+  addBorder(bwS, '#fff1d8', deckTrimTop, 0.12);
+  const sandN = beachEndPavingRect('northBeachEnd');
+  const sandS = beachEndPavingRect('southBeachEnd');
   const sandWarm = ['#ffd9a3', '#ffe8bd', '#f7c58f', '#fff1d6'];
   const sandFloral = ['#ffd9c8', '#f7e5b8', '#cfe7df', '#e6d9f5', '#ffe8d2'];
-  fillTiles(sandN, sandWarm, 4, 2, 0.059, 0x53414e44, 0);
-  fillTiles(sandS, sandFloral, 4, 2, 0.059, 0x53464c4f, 0);
-  addBorder(sandN, '#fff3dc', 0.0605, 0.1);
-  addBorder(sandS, '#fff3dc', 0.0605, 0.1);
+  fillTiles(sandN, sandWarm, 4, 2, sandTop, 0x53414e44, 0);
+  fillTiles(sandS, sandFloral, 4, 2, sandTop, 0x53464c4f, 0);
+  addBorder(sandN, '#fff3dc', sandTrimTop, 0.1);
+  addBorder(sandS, '#fff3dc', sandTrimTop, 0.1);
 
   // Stall mats under every market_stall (north market land strip + boardwalk end).
+  // Build concentric color bands from disjoint flat frames; the center under the
+  // prop's own mat is left uncovered to avoid competing top faces.
   for (const def of layout.entities) {
     if (def.kind !== 'prop' || def.variant !== 'market_stall') continue;
     const onLand = zonePointInRect(north, def.x, def.z);
     const onDeck = zonePointInRect(nbw, def.x, def.z);
     if (!onLand && !onDeck) continue;
-    const top = onDeck ? 0.139 : 0.023;
-    bag.box(3.05, 0.006, 2.15, '#fff3dc', def.x, top - 0.003, def.z, { ry: def.rotY });
-    bag.box(2.7, 0.007, 1.82, def.color2 ?? '#ffe066', def.x, top - 0.002, def.z, { ry: def.rotY });
-    bag.box(1.1, 0.008, 0.55, def.color, def.x, top, def.z, { ry: def.rotY });
+    const top = onDeck ? deckMatTop : landTrimTop + 0.002;
+    const h = 0.018;
+    const ry = def.rotY ?? 0;
+    const cos = Math.cos(ry);
+    const sin = Math.sin(ry);
+    const put = (lx: number, lz: number, w: number, d: number, color: string): void => {
+      const wx = def.x + lx * cos + lz * sin;
+      const wz = def.z - lx * sin + lz * cos;
+      bag.box(w, h, d, color, wx, top - h / 2, wz, { ry });
+    };
+    const putRing = (ow: number, od: number, iw: number, id: number, color: string): void => {
+      const tx = (ow - iw) / 2;
+      const tz = (od - id) / 2;
+      put(0, -(id / 2 + tz / 2), ow, tz, color);
+      put(0, id / 2 + tz / 2, ow, tz, color);
+      put(-(iw / 2 + tx / 2), 0, tx, id, color);
+      put(iw / 2 + tx / 2, 0, tx, id, color);
+    };
+    putRing(2.78, 2.15, 2.6, 1.82, '#fff3dc');
+    putRing(2.6, 1.82, 2.28, 1.4, def.color2 ?? '#ffe066');
   }
 
   const mesh = bag.build(VERTEX_MAT);
@@ -771,14 +916,32 @@ export function createBaseWorld(): BaseWorldHandle {
   const bwDepth = bw.z1 - bw.z0;
   const bwCz = (bw.z0 + bw.z1) / 2;
   const boardBase = new GeoBag();
-  boardBase.box(bw.x1 - bw.x0, 0.17, bwDepth, '#d99552', (bw.x0 + bw.x1) / 2, 0.045, bwCz);
-  // borders along the deck
-  boardBase.box(0.22, 0.06, bwDepth, '#fff0d6', bw.x0 + 0.1, 0.146, bwCz);
-  boardBase.box(0.22, 0.06, bwDepth, '#fff0d6', bw.x1 - 0.1, 0.146, bwCz);
+  // Solid slab top stays well below the textured deck plane (0.132) so the two
+  // surfaces never compete in the depth buffer at distance.
+  boardBase.box(bw.x1 - bw.x0, 0.145, bwDepth, '#d99552', (bw.x0 + bw.x1) / 2, 0.0325, bwCz);
+  // borders along the deck (extend down past the slab top to close the side face)
+  boardBase.box(0.22, 0.075, bwDepth, '#fff0d6', bw.x0 + 0.1, 0.1385, bwCz);
+  boardBase.box(0.22, 0.075, bwDepth, '#fff0d6', bw.x1 - 0.1, 0.1385, bwCz);
   const boardBaseMesh = boardBase.build(VERTEX_MAT);
+  boardBaseMesh.name = 'boardwalk-base';
   boardBaseMesh.receiveShadow = true;
   group.add(boardBaseMesh);
-  const boardDeck = addTexturedPlane(group, tileTexture('boardwalk'), bw.x0, bw.x1, bw.z0, bw.z1, 0.132, 3.4, 6.4, 0.82);
+  // One merged deck mesh with cut-outs under the end plazas: keeps the same
+  // single draw call and keeps the continuous plank UVs, without a hidden deck
+  // layer sitting 2.5 mm under the plaza tiles.
+  const deckRect: GroundRect = { x0: bw.x0, x1: bw.x1, z0: bw.z0, z1: bw.z1 };
+  const deckHoles = [boardwalkEndPavingRect('northBoardwalkEnd'), boardwalkEndPavingRect('southBoardwalkEnd')];
+  const boardDeckGeo = makeGroundPatchGeometry(subtractRects(deckRect, deckHoles), 0.132, {
+    x0: bw.x0,
+    z1: bw.z1,
+    tileU: 3.4,
+    tileV: 6.4,
+  });
+  const boardDeckMat = new THREE.MeshStandardMaterial({ map: tileTexture('boardwalk'), roughness: 0.82, metalness: 0.0 });
+  const boardDeck = new THREE.Mesh(boardDeckGeo, boardDeckMat);
+  boardDeck.name = 'boardwalk-deck';
+  boardDeck.receiveShadow = true;
+  group.add(boardDeck);
 
   // -------------------------------------------------------------------------
   // Beach inside the east stone sea wall (water/moat outside on every side)
@@ -786,23 +949,28 @@ export function createBaseWorld(): BaseWorldHandle {
   const sandTop = 0.055;
   const beach = VIEW_WORLD.beach;
   {
-    const sandGeo = new THREE.PlaneGeometry(beach.x1 - beach.x0, beach.z1 - beach.z0);
-    sandGeo.rotateX(-Math.PI / 2);
+    const wetRect = wetStripRect();
+    // Dry sand is one mesh with the wet strip and end-plaza footprints removed,
+    // so the 3 mm wet strip and 4 mm sand-end tiles never share top faces with it.
+    const sandHoles: GroundRect[] = [
+      beachEndPavingRect('northBeachEnd'),
+      beachEndPavingRect('southBeachEnd'),
+      wetRect,
+    ];
+    const sandGeo = makeGroundPatchGeometry(subtractRects({ x0: beach.x0, x1: beach.x1, z0: beach.z0, z1: beach.z1 }, sandHoles), sandTop);
     const sand = new THREE.Mesh(
       sandGeo,
       new THREE.MeshStandardMaterial({ color: '#ffe2a0', roughness: 0.96 }),
     );
-    sand.position.set((beach.x0 + beach.x1) / 2, sandTop, (beach.z0 + beach.z1) / 2);
+    sand.name = 'beach-sand';
     sand.receiveShadow = true;
     group.add(sand);
-    // narrow wet-sand strip along the sea wall
-    const wetGeo = new THREE.PlaneGeometry(0.85, beach.z1 - beach.z0 - 0.3);
-    wetGeo.rotateX(-Math.PI / 2);
+    // narrow wet-sand strip along the sea wall (same rect/coords as the sand cut-out)
     const wet = new THREE.Mesh(
-      wetGeo,
+      makeGroundPatchGeometry([wetRect], sandTop + 0.003),
       new THREE.MeshStandardMaterial({ color: '#f0cd8c', roughness: 1 }),
     );
-    wet.position.set(beach.x1 - 0.48, sandTop + 0.003, (beach.z0 + beach.z1) / 2);
+    wet.name = 'beach-wet-strip';
     wet.receiveShadow = true;
     group.add(wet);
   }
@@ -823,15 +991,17 @@ export function createBaseWorld(): BaseWorldHandle {
       side: THREE.DoubleSide,
     });
     const ocean = new THREE.Mesh(geo, oceanMat);
-    ocean.position.set(OCEAN_X0 + OCEAN_W / 2, -0.04, 0);
+    ocean.name = 'ocean-surface';
+    ocean.position.set(OCEAN_X0 + OCEAN_W / 2, WATER_REST_Y, 0);
     group.add(ocean);
     // deep-water plane below the ocean/backdrop to hide any horizon gaps
     const under = new THREE.Mesh(
       new THREE.PlaneGeometry(620, 620),
       new THREE.MeshBasicMaterial({ color: '#0f77b0' }),
     );
+    under.name = 'ocean-deep-plane';
     under.rotation.x = -Math.PI / 2;
-    under.position.set(OCEAN_X0 + 300, -0.25, 0);
+    under.position.set(OCEAN_X0 + 300, WATER_DEEP_Y, 0);
     group.add(under);
   }
 
