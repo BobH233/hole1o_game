@@ -220,9 +220,19 @@ export class WsTransport {
     }
   }
 
-  /** Re-baselines the heartbeat timeout after the tab becomes visible again. */
+  /**
+   * Re-baselines the heartbeat after the tab becomes visible again / network returns.
+   * If the previous socket has already been silent longer than the heartbeat timeout
+   * while timers were paused (mobile background / fake-alive connection), keep the old
+   * baseline so the next tick() immediately aborts and triggers a fresh reconnect.
+   */
   resumeHeartbeat(nowMs: number): void {
-    this.timeoutBaselineAt = nowMs;
+    const lastPong = this.clock.lastPongAtMs;
+    if (lastPong !== -Infinity && nowMs - lastPong > this.opts.heartbeatTimeoutMs) {
+      this.timeoutBaselineAt = lastPong;
+    } else {
+      this.timeoutBaselineAt = nowMs;
+    }
     this.lastPingAt = -Infinity;
     this.clock.prune(nowMs, 0);
   }

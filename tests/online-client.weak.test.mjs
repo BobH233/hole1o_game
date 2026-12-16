@@ -1331,7 +1331,15 @@ try {
   await sleep(120);
   const lobby = A.session.getViewState().room;
   ok(lobby.code === roomCode && lobby.roundNumber === 2 && A.session.getViewState().result === null && B.session.getViewState().result === null, 'rematch returns both clients to the same room lobby (round 2), results cleared', { code: lobby.code, roundNumber: lobby.roundNumber });
-  ok(!A.session.hasStoredCredential() && !B.session.hasStoredCredential() && A.session.getAuthoritativeView() === null && B.session.getAuthoritativeView() === null, 'round 1 credential & view are cleared on both clients');
+  const lobbyCredA = A.session.getCredential();
+  const lobbyCredB = B.session.getCredential();
+  ok(
+    lobbyCredA && lobbyCredB && lobbyCredA.lobby === true && lobbyCredB.lobby === true &&
+      lobbyCredA.matchId === '' && lobbyCredB.matchId === '' && A.session.hasStoredCredential() && B.session.hasStoredCredential() &&
+      A.session.getAuthoritativeView() === null && B.session.getAuthoritativeView() === null,
+    'round 1 view is cleared and its credential converts to a lobby seat credential on both clients',
+    { a: lobbyCredA, b: lobbyCredB },
+  );
   ok(A.events.roundEnds.length === 1 && B.events.roundEnds.length === 1, 'round 1 finalized exactly once per client');
   // Configure a fast link for the short round 2 sanity gesture.
   setProfiles(25, 25, 0, 0, 25, 25, 0, 0);

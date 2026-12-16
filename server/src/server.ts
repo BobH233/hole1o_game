@@ -8,6 +8,7 @@ import {
   AI_ROSTER,
   COUNTDOWN_MS,
   FRAME_COUNT,
+  LOBBY_RECONNECT_CAPABILITY,
   MAX_MATCH_SEATS,
   MAX_ROOM_HUMANS,
   MIN_ROOM_HUMANS,
@@ -61,6 +62,8 @@ export interface HumanMember {
   seatIndex: number | null;
   ready: boolean;
   offlineSinceMs: number | null;
+  /** 客户端声明支持大厅/倒计时席位恢复（旧客户端为 false，保持掉线即释放）。 */
+  lobbyResume: boolean;
 }
 
 export interface ClientConnection {
@@ -187,6 +190,10 @@ function normalizeCode(raw: unknown): string | null {
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+function requestsLobbyReconnect(capabilities: unknown): boolean {
+  return Array.isArray(capabilities) && capabilities.includes(LOBBY_RECONNECT_CAPABILITY);
 }
 
 export class GameServer {
@@ -398,6 +405,8 @@ export class GameServer {
     for (const room of [...this.rooms.values()]) {
       if (room.deleted) continue;
       if (room.phase === 'lobby') {
+        this.expireLobbyOfflineMembers(room, now);
+        if (room.deleted) continue;
         if (room.humans.length === 0 || now - room.lastActivityMs > this.config.lobbyIdleTtlMs) {
           this.deleteRoom(room);
         }
@@ -650,7 +659,8 @@ export class GameServer {
     member.conn = null;
     this.detachConnection(conn);
     if (room.phase === 'lobby' || room.phase === 'countdown') {
-      this.removeFromLobbyOnDisconnect(room, member);
+      if (member.lobbyResume) this.retainLobbySeatOnDisconnect(room, member);
+      else this.removeFromLobbyOnDisconnect(room, member);
     } else if (room.phase === 'playing') {
       if (member.seatIndex !== null) room.pendingDisconnects.push(member.seatIndex);
       // 房主权限即时转给最早加入的在线真人；对局中不广播，避免泄露掉线信息
@@ -694,6 +704,17 @@ export class GameServer {
     room.hostId = candidates.length > 0 ? candidates[0].playerId : null;
   }
 
+  /** 开局前移除普通成员时保留离线原房主的 3 分钟房主权限；只有房主离开/超时或 hostId 失效才转交。 */
+  private ensureHostAfterLobbyRemoval(room: Room, removedPlayerId: string): void {
+    if (
+      room.hostId === removedPlayerId ||
+      room.hostId === null ||
+      !room.humans.some((h) => h.playerId === room.hostId)
+    ) {
+      this.ensureHost(room);
+    }
+  }
+
   private findMember(room: Room | null, playerId: string | null): HumanMember | null {
     if (!room || !playerId) return null;
     return room.humans.find((h) => h.playerId === playerId) ?? null;
@@ -718,7 +739,7 @@ export class GameServer {
     return `p${room.joinCounter + 1}_${this.randomBytesFn(4).toString('hex')}`;
   }
 
-  private addHuman(room: Room, name: string, requestedColor: unknown): HumanMember {
+  private addHuman(room: Room, name: string, requestedColor: unknown, lobbyResume = false): HumanMember {
     const used = new Set(room.humans.map((h) => h.colorId));
     const theme = this.resolveColor(requestedColor, used);
     const member: HumanMember = {
@@ -735,6 +756,7 @@ export class GameServer {
       seatIndex: null,
       ready: false,
       offlineSinceMs: null,
+      lobbyResume,
     };
     room.humans.push(member);
     room.hostId = room.hostId ?? member.playerId;
@@ -767,7 +789,7 @@ export class GameServer {
       aiCount = seats.filter((s) => s.isAI).length;
       totalSeats = seats.length;
     } else {
-      // 大厅 / 倒计时：只列出在线真人；AI 补位以 aiCount/totalSeats 表达
+      // 大厅 / 倒计时：保留的离线席位显示为等待重连；AI 补位以 aiCount/totalSeats 表达
       members = room.humans.map((h) => ({
         playerId: h.playerId,
         name: h.name,
@@ -780,6 +802,7 @@ export class GameServer {
         seat: null,
         isAI: false,
         aiControlled: false,
+        online: h.conn !== null && !h.conn.closed,
       }));
       aiCount = room.aiFill ? Math.max(0, MAX_MATCH_SEATS - room.humans.length) : 0;
       totalSeats = room.aiFill ? MAX_MATCH_SEATS : room.humans.length;
@@ -864,7 +887,7 @@ export class GameServer {
       deleted: false,
     };
     this.rooms.set(code, room);
-    const member = this.addHuman(room, name, msg.color);
+    const member = this.addHuman(room, name, msg.color, requestsLobbyReconnect(msg.capabilities));
     this.bindConnection(conn, room, member.playerId);
     member.conn = conn;
     member.connEpoch += 1;
@@ -875,6 +898,7 @@ export class GameServer {
       playerId: member.playerId,
       reconnectToken: member.reconnectToken,
       hostId: room.hostId,
+      ...(member.lobbyResume ? { capabilities: [LOBBY_RECONNECT_CAPABILITY] } : {}),
       ...(requestId ? { requestId } : {}),
     };
     this.sendToConn(conn, welcome);
@@ -907,7 +931,7 @@ export class GameServer {
       this.sendError(conn, 'INVALID_NAME', '请输入昵称', { roomId: room.code, requestType: 'joinRoom', requestId });
       return;
     }
-    const member = this.addHuman(room, name, msg.color);
+    const member = this.addHuman(room, name, msg.color, requestsLobbyReconnect(msg.capabilities));
     this.bindConnection(conn, room, member.playerId);
     member.conn = conn;
     member.connEpoch += 1;
@@ -919,6 +943,7 @@ export class GameServer {
       playerId: member.playerId,
       reconnectToken: member.reconnectToken,
       hostId: room.hostId,
+      ...(member.lobbyResume ? { capabilities: [LOBBY_RECONNECT_CAPABILITY] } : {}),
       ...(requestId ? { requestId } : {}),
     };
     this.sendToConn(conn, welcome);
@@ -992,17 +1017,22 @@ export class GameServer {
       this.sendError(conn, 'NOT_HOST', '只有房主可以开始对局', { roomId: room.code });
       return;
     }
-    if (room.humans.length < MIN_ROOM_HUMANS) {
+    // 离线保留席位（仅新客户端）不拖住开局：只用在线真人校验门槛，开局锁席前释放离线席位。
+    const onlineHumans = this.onlineMembers(room);
+    if (onlineHumans.length < MIN_ROOM_HUMANS) {
       this.sendError(conn, 'NEED_PLAYERS', '至少需要两名真人玩家', { roomId: room.code });
       return;
     }
-    if (room.humans.length > MAX_MATCH_SEATS) {
+    if (onlineHumans.length > MAX_MATCH_SEATS) {
       this.sendError(conn, 'ROOM_FULL', '席位已满', { roomId: room.code });
       return;
     }
-    if (!room.humans.every((h) => h.ready)) {
+    if (!onlineHumans.every((h) => h.ready)) {
       this.sendError(conn, 'NOT_ALL_READY', '还有玩家未准备', { roomId: room.code });
       return;
+    }
+    if (onlineHumans.length !== room.humans.length) {
+      room.humans = onlineHumans;
     }
     this.startCountdown(room);
   }
@@ -1137,6 +1167,43 @@ export class GameServer {
     room.countdownElapsed = false;
     if (room.phase === 'countdown') room.phase = 'lobby';
     if (clearReady) for (const h of room.humans) h.ready = false;
+  }
+
+  private retainLobbySeatOnDisconnect(room: Room, member: HumanMember): void {
+    const now = this.clock.now();
+    const wasCountdown = room.phase === 'countdown';
+    if (wasCountdown) this.cancelCountdownToLobby(room, true);
+    member.ready = false;
+    member.offlineSinceMs = now;
+    this.touch(room);
+    this.broadcastRoomState(room);
+  }
+
+  private lobbyReconnectGraceMs(room: Room, member: HumanMember): number {
+    return room.hostId === member.playerId
+      ? this.config.lobbyReconnectHostMs
+      : this.config.lobbyReconnectMemberMs;
+  }
+
+  private expireLobbyOfflineMembers(room: Room, now: number): void {
+    if (room.deleted) return;
+    if (room.phase !== 'lobby' && room.phase !== 'countdown') return;
+    const expired = room.humans.filter((h) => {
+      if (h.conn && !h.conn.closed) return false;
+      if (h.offlineSinceMs === null) return false;
+      return now - h.offlineSinceMs >= this.lobbyReconnectGraceMs(room, h);
+    });
+    if (expired.length === 0) return;
+    if (room.phase === 'countdown') this.cancelCountdownToLobby(room, true);
+    const hostExpired = expired.some((h) => h.playerId === room.hostId);
+    const expiredSet = new Set(expired);
+    room.humans = room.humans.filter((h) => !expiredSet.has(h));
+    if (hostExpired || room.hostId === null) this.ensureHost(room);
+    if (room.humans.length === 0) {
+      this.deleteRoom(room);
+      return;
+    }
+    this.broadcastRoomState(room);
   }
 
   private removeFromLobbyOnDisconnect(room: Room, member: HumanMember): void {
@@ -1598,10 +1665,12 @@ export class GameServer {
   private handleReconnect(conn: ClientConnection, msg: ReconnectMessage): void {
     if (
       typeof msg.roomId !== 'string' ||
-      typeof msg.matchId !== 'string' ||
+      msg.roomId.length === 0 ||
       typeof msg.playerId !== 'string' ||
+      msg.playerId.length === 0 ||
       typeof msg.reconnectToken !== 'string' ||
-      msg.reconnectToken.length === 0
+      msg.reconnectToken.length === 0 ||
+      (msg.matchId !== undefined && typeof msg.matchId !== 'string')
     ) {
       this.sendError(conn, 'BAD_MESSAGE', '重连消息参数不完整');
       return;
@@ -1616,7 +1685,11 @@ export class GameServer {
       return;
     }
     if (room.phase === 'lobby' || room.phase === 'countdown') {
-      this.sendError(conn, 'NOT_RECONNECTABLE', '房间尚未开局，掉线席位已释放，请重新加入', { roomId: room.code });
+      this.handleLobbyReconnect(conn, room, msg);
+      return;
+    }
+    if (typeof msg.matchId !== 'string' || msg.matchId.length === 0) {
+      this.sendError(conn, 'BAD_MESSAGE', '重连消息参数不完整');
       return;
     }
     if (room.phase === 'ended') {
@@ -1639,6 +1712,54 @@ export class GameServer {
       return;
     }
     room.frameControls.push({ kind: 'reconnect', conn, msg });
+  }
+
+  /** 开局前（大厅/倒计时）凭据恢复原席位：保留名字/颜色/房主权限，替换旧连接且不新增席位。 */
+  private handleLobbyReconnect(conn: ClientConnection, room: Room, msg: ReconnectMessage): void {
+    const member = room.humans.find((h) => h.playerId === msg.playerId) ?? null;
+    if (!member || !member.lobbyResume) {
+      this.sendError(conn, 'NOT_RECONNECTABLE', '房间尚未开局，掉线席位已释放，请重新加入', { roomId: room.code });
+      return;
+    }
+    if (member.reconnectToken !== msg.reconnectToken) {
+      this.sendError(conn, 'INVALID_TOKEN', '重连凭据无效', { roomId: room.code });
+      return;
+    }
+    if (conn.room === room && conn.playerId && conn.playerId !== member.playerId) {
+      this.sendError(conn, 'ALREADY_IN_ROOM', '该连接已绑定其他席位');
+      return;
+    }
+    const oldConn = member.conn;
+    if (oldConn && oldConn !== conn) {
+      this.detachConnection(oldConn);
+      this.closeSocket(oldConn, 4001, 'replaced');
+    }
+    if (oldConn !== conn) {
+      conn.room = room;
+      conn.playerId = member.playerId;
+      conn.spectator = false;
+      conn.pendingInputs = [];
+      conn.lastSeq = 0;
+      conn.needsFull = false;
+      conn.needsParty = false;
+      conn.sentFullTick = null;
+    }
+    member.conn = conn;
+    member.connEpoch += 1;
+    member.offlineSinceMs = null;
+    if (room.hostId === null) room.hostId = member.playerId;
+    const welcome: WelcomeMessage = {
+      type: 'welcome',
+      protocolVersion: PROTOCOL_VERSION,
+      roomId: room.code,
+      playerId: member.playerId,
+      reconnectToken: member.reconnectToken,
+      hostId: room.hostId,
+      ...(member.lobbyResume ? { capabilities: [LOBBY_RECONNECT_CAPABILITY] } : {}),
+    };
+    this.sendToConn(conn, welcome);
+    this.touch(room);
+    this.broadcastRoomState(room);
   }
 
   private handleEndedReconnect(conn: ClientConnection, room: Room, msg: ReconnectMessage): void {
@@ -1675,10 +1796,105 @@ export class GameServer {
     this.touch(room);
   }
 
+  /**
+   * 未绑定连接上的凭据离房：用于放弃重连/后台释放，验证 (roomId, playerId, reconnectToken) 后
+   * 立即移除大厅/倒计时/结算席位，或把对局中退出排入下一帧交给 AI。普通无凭据 leave 仍报 NOT_IN_ROOM。
+   */
+  private handleCredentialLeave(conn: ClientConnection, msg: LeaveMessage): boolean {
+    if (conn.room !== null) return false;
+    if (
+      !msg ||
+      typeof msg.roomId !== 'string' ||
+      typeof msg.playerId !== 'string' ||
+      msg.playerId.length === 0 ||
+      typeof msg.reconnectToken !== 'string' ||
+      msg.reconnectToken.length === 0
+    ) {
+      return false;
+    }
+    const room = this.rooms.get(msg.roomId);
+    if (!room || room.deleted) {
+      this.sendError(conn, 'ROOM_NOT_FOUND', '房间已结束或不存在', { roomId: msg.roomId });
+      return true;
+    }
+    const member = room.humans.find((h) => h.playerId === msg.playerId) ?? null;
+    if (!member || member.reconnectToken !== msg.reconnectToken) {
+      this.sendError(conn, 'INVALID_TOKEN', '重连凭据无效', { roomId: room.code });
+      return true;
+    }
+    if (room.phase === 'playing') {
+      if (msg.matchId !== undefined && (!room.match || msg.matchId !== room.match.matchId)) {
+        this.sendError(conn, 'STALE_MATCH', '对局已更新', { roomId: room.code, matchId: room.match?.matchId });
+        return true;
+      }
+      if (room.frameControls.length >= 256) {
+        this.sendError(conn, 'BUSY', '请求过多，请稍后重试');
+        return true;
+      }
+      const oldConn = member.conn;
+      if (oldConn && oldConn !== conn) {
+        this.detachConnection(oldConn);
+        this.closeSocket(oldConn, 4001, 'replaced');
+      }
+      conn.room = room;
+      conn.playerId = member.playerId;
+      conn.spectator = false;
+      conn.pendingInputs = [];
+      conn.lastSeq = 0;
+      conn.needsFull = false;
+      conn.needsParty = false;
+      conn.sentFullTick = null;
+      member.conn = conn;
+      member.connEpoch += 1;
+      member.offlineSinceMs = null;
+      room.frameControls.push({
+        kind: 'leave',
+        conn,
+        msg,
+        member,
+        playerId: member.playerId,
+        seatIndex: member.seatIndex,
+        connEpoch: member.connEpoch,
+        matchId: room.match?.matchId ?? null,
+      });
+      return true;
+    }
+    if (room.phase === 'ended' && room.match && typeof msg.matchId === 'string' && msg.matchId !== room.match.matchId) {
+      this.sendError(conn, 'STALE_MATCH', '对局已更新', { roomId: room.code, matchId: room.match.matchId });
+      return true;
+    }
+    if (room.phase === 'countdown') this.cancelCountdownToLobby(room, true);
+    const oldConn = member.conn;
+    if (oldConn && oldConn !== conn) {
+      this.detachConnection(oldConn);
+      this.closeSocket(oldConn, 4001, 'replaced');
+    }
+    room.humans = room.humans.filter((h) => h !== member);
+    this.touch(room);
+    this.sendToConn(conn, { type: 'left', protocolVersion: PROTOCOL_VERSION, roomId: room.code });
+    if (room.phase === 'lobby' || room.phase === 'countdown') this.ensureHostAfterLobbyRemoval(room, member.playerId);
+    else this.ensureHost(room);
+    if (room.phase === 'ended') {
+      if (room.humans.length === 0) {
+        this.deleteRoom(room);
+        return true;
+      }
+      this.syncEndedOfflineTimer(room);
+      return true;
+    }
+    if (room.humans.length === 0) {
+      this.deleteRoom(room);
+      return true;
+    }
+    this.broadcastRoomState(room);
+    return true;
+  }
+
   private handleLeave(conn: ClientConnection, msg: LeaveMessage): void {
     const room = conn.room;
     const member = this.findMember(room, conn.playerId);
     if (!room || !member || member.conn !== conn) {
+      if (this.handleCredentialLeave(conn, msg)) return;
       this.sendError(conn, 'NOT_IN_ROOM', '尚未加入房间');
       return;
     }
@@ -1717,7 +1933,8 @@ export class GameServer {
     room.humans = room.humans.filter((h) => h !== member);
     this.detachConnection(conn);
     this.sendToConn(conn, { type: 'left', protocolVersion: PROTOCOL_VERSION, roomId: room.code });
-    this.ensureHost(room);
+    if (room.phase === 'lobby' || room.phase === 'countdown') this.ensureHostAfterLobbyRemoval(room, member.playerId);
+    else this.ensureHost(room);
     this.touch(room);
     if (room.phase === 'ended') {
       if (room.humans.length === 0) {

@@ -9,6 +9,9 @@
 //    leaveRoom / restore / destroy.
 import {
   FRAME_COUNT,
+  LOBBY_RECONNECT_CAPABILITY,
+  LOBBY_RECONNECT_HOST_MS,
+  LOBBY_RECONNECT_MEMBER_MS,
   MAX_MATCH_SEATS,
   PROTOCOL_VERSION,
   RECONNECT_GRACE_FRAMES,
@@ -21,6 +24,7 @@ import {
   type FullSnapshot,
   type GoldCratePosition,
   type InputMessage,
+  type LeaveMessage,
   type LeftMessage,
   type MatchResult,
   type MatchView,
@@ -133,10 +137,17 @@ function copyGoldPreview(preview: readonly GoldCratePosition[]): GoldCratePositi
 export interface ReconnectCredential {
   v: 1;
   roomId: string;
+  /** 对局/结算凭据的 matchId；开局前大厅/倒计时席位凭据为空字符串。 */
   matchId: string;
   playerId: string;
   reconnectToken: string;
   roundNumber: number;
+  /** 开局前（大厅/倒计时）席位恢复凭据。 */
+  lobby?: boolean;
+  /** 服务端 welcome 曾确认支持大厅席位恢复（跨刷新/再来一局保留能力判断）。 */
+  lobbyReconnect?: boolean;
+  /** 本席位开局前掉线的客户端重连窗口（房主 3 分钟，普通成员短时）。 */
+  lobbyGraceMs?: number;
 }
 
 export interface CredentialStore {
@@ -150,17 +161,30 @@ export const RECONNECT_STORAGE_KEY = 'bh.online.reconnect.v1';
 function isValidCredential(v: unknown): v is ReconnectCredential {
   if (!v || typeof v !== 'object') return false;
   const c = v as Partial<ReconnectCredential>;
-  return (
-    c.v === 1 &&
-    typeof c.roomId === 'string' &&
-    c.roomId.length > 0 &&
-    typeof c.matchId === 'string' &&
-    c.matchId.length > 0 &&
-    typeof c.playerId === 'string' &&
-    c.playerId.length > 0 &&
-    typeof c.reconnectToken === 'string' &&
-    c.reconnectToken.length > 0
-  );
+  if (
+    c.v !== 1 ||
+    typeof c.roomId !== 'string' ||
+    c.roomId.length === 0 ||
+    typeof c.matchId !== 'string' ||
+    typeof c.playerId !== 'string' ||
+    c.playerId.length === 0 ||
+    typeof c.reconnectToken !== 'string' ||
+    c.reconnectToken.length === 0
+  ) {
+    return false;
+  }
+  if (c.lobby === true) {
+    if (c.matchId !== '') return false;
+  } else if (c.lobby === undefined && c.matchId.length > 0) {
+    // Legacy v1 round credential.
+  } else if (c.lobby === false && c.matchId.length > 0) {
+    // Explicit non-lobby credential.
+  } else {
+    return false;
+  }
+  if (c.lobbyReconnect !== undefined && typeof c.lobbyReconnect !== 'boolean') return false;
+  if (c.lobbyGraceMs !== undefined && (!Number.isFinite(c.lobbyGraceMs) || c.lobbyGraceMs <= 0)) return false;
+  return true;
 }
 
 /** Per-tab (sessionStorage) credential store; falls back to memory when storage is unavailable. */
@@ -381,6 +405,8 @@ export class OnlineSession implements LobbyController {
   private readonly wallNow: () => number;
   private readonly store: CredentialStore;
   private readonly transport: WsTransport;
+  private readonly wsUrl: string;
+  private readonly releaseTransports = new Set<WsTransport>();
   private readonly predictor: LocalPredictor;
   private readonly scheduler: InputScheduler;
   private readonly interpDelayMs: number;
@@ -391,6 +417,8 @@ export class OnlineSession implements LobbyController {
   // Identity / room
   private selfId: string | null = null;
   private credential: ReconnectCredential | null = null;
+  /** Server advertised lobby/countdown seat resume in welcome (capability negotiation). */
+  private lobbyReconnectSupported = false;
   private room: RoomState | null = null;
   private lastRoomId: string | null = null;
   private roomRoundNumber = 0;
@@ -481,6 +509,7 @@ export class OnlineSession implements LobbyController {
       onClose: (info, nowMs) => this.handleClose(info, nowMs),
       onRtt: (sample, gen) => this.handleRtt(sample, gen),
     };
+    this.wsUrl = url;
     this.transport = new WsTransport(callbacks, { ...(options.transport ?? {}), url, now: this.now });
     this.lastTickAt = this.now();
     this.bindPageEvents();
@@ -540,6 +569,7 @@ export class OnlineSession implements LobbyController {
       name,
       color: this.state.profile.colorId,
       requestId: `req-${++this.requestCounter}`,
+      capabilities: [LOBBY_RECONNECT_CAPABILITY],
     });
   }
 
@@ -561,6 +591,7 @@ export class OnlineSession implements LobbyController {
       name,
       color: this.state.profile.colorId,
       requestId: `req-${++this.requestCounter}`,
+      capabilities: [LOBBY_RECONNECT_CAPABILITY],
     });
   }
 
@@ -608,7 +639,7 @@ export class OnlineSession implements LobbyController {
     if (!this.reconnectActive) return;
     const now = this.now();
     if (now >= this.reconnectDeadlineMono) {
-      this.failReconnect('重连超时，已退出对局');
+      this.failReconnect(this.reconnectTimeoutMessage());
       return;
     }
     // Drop any in-flight attempt and retry immediately.
@@ -620,12 +651,58 @@ export class OnlineSession implements LobbyController {
   }
 
   leaveRoom(): void {
-    const roomId = this.view?.roomId ?? this.credential?.roomId ?? this.room?.roomId ?? null;
-    const matchId = this.view?.matchId ?? this.credential?.matchId ?? undefined;
+    const cred = this.credential;
+    const roomId = this.view?.roomId ?? cred?.roomId ?? this.room?.roomId ?? null;
+    const matchId = this.view?.matchId ?? (cred && !cred.lobby ? cred.matchId || undefined : undefined);
+    const msg: LeaveMessage = {
+      type: 'leave',
+      roomId: roomId ?? '',
+      ...(matchId ? { matchId } : {}),
+      ...(cred && roomId === cred.roomId ? { playerId: cred.playerId, reconnectToken: cred.reconnectToken } : {}),
+    };
+    let sent = false;
     if (this.transport.isOpen && roomId && (this.state.phase !== 'entry' || this.room)) {
-      this.transport.send({ type: 'leave', roomId, ...(matchId ? { matchId } : {}) });
+      sent = this.transport.send(msg);
     }
+    // 放弃重连/离线时原连接不可用：用临时连接凭 token 验证离房，立即释放服务器席位与凭据。
+    if (!sent && roomId && cred && roomId === cred.roomId) this.bestEffortRelease(msg);
     this.resetToEntry(null);
+  }
+
+  /** Fire-and-forget fresh socket used only to release a seat while the live transport is down. */
+  private bestEffortRelease(msg: LeaveMessage): void {
+    let done = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let release: WsTransport | null = null;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      if (timer !== null) clearTimeout(timer);
+      if (release) {
+        this.releaseTransports.delete(release);
+        release.close();
+      }
+    };
+    const transport = new WsTransport(
+      {
+        onOpen: () => {
+          if (!transport.send(msg)) finish();
+        },
+        onMessage: (message) => {
+          if (message.type === 'left' || message.type === 'error') finish();
+        },
+        onClose: () => {
+          if (timer !== null) clearTimeout(timer);
+          this.releaseTransports.delete(transport);
+        },
+        onRtt: () => {},
+      },
+      { ...(this.options.transport ?? {}), url: this.wsUrl, now: this.now },
+    );
+    release = transport;
+    this.releaseTransports.add(transport);
+    transport.connect();
+    if (typeof setTimeout === 'function') timer = setTimeout(finish, 2000);
   }
 
   closeEntry(): void {
@@ -652,20 +729,29 @@ export class OnlineSession implements LobbyController {
    * credential. Call once at app boot; returns false (and never opens a socket)
    * when this tab has no stored credential.
    */
-  restore(): boolean {
+  restore(inviteCode = ''): boolean {
     if (this.destroyed) return false;
     if (this.reconnectActive || this.state.phase !== 'entry' || this.state.busy) return false;
     const stored = this.credential ?? this.store.load();
     if (!stored) return false;
+    const invite = inviteCode ? sanitizeRoomCode(inviteCode) : '';
+    if (invite && stored.roomId !== invite) {
+      // A fresh invite link for another room must never be hijacked by this tab's old credential.
+      this.credential = null;
+      this.store.clear();
+      return false;
+    }
     this.credential = { ...stored };
     this.selfId = stored.playerId;
     this.roomRoundNumber = Math.max(1, stored.roundNumber || 1);
     this.lastFullMatchId = null;
     this.room = null;
+    this.lobbyReconnectSupported = stored.lobbyReconnect === true || stored.lobby === true;
     const now = this.now();
+    const windowMs = this.reconnectWindowMsFor(stored);
     this.clearPartyState(now);
     this.reconnectActive = true;
-    this.reconnectDeadlineMono = now + RECONNECT_GRACE_MS;
+    this.reconnectDeadlineMono = now + windowMs;
     this.reconnectNextAttemptAt = now;
     this.reconnectAttempt = 0;
     this.awaitingReconnectFullSince = -1;
@@ -679,7 +765,8 @@ export class OnlineSession implements LobbyController {
       error: null,
       notice: null,
       reconnectAttempt: 0,
-      reconnectDeadlineAt: this.wallNow() + RECONNECT_GRACE_MS,
+      reconnectDeadlineAt: this.wallNow() + windowMs,
+      reconnectWindowMs: windowMs,
     };
     this.lastNotifiedPhase = this.state.phase;
     this.emit();
@@ -915,7 +1002,7 @@ export class OnlineSession implements LobbyController {
     // Reconnect scheduling.
     if (this.reconnectActive) {
       if (now >= this.reconnectDeadlineMono) {
-        this.failReconnect('重连超时，已退出对局');
+        this.failReconnect(this.reconnectTimeoutMessage());
       } else if (this.awaitingReconnectFullSince >= 0) {
         if (now - this.awaitingReconnectFullSince > RECONNECT_RESPONSE_TIMEOUT_MS) {
           this.transport.abort(this.transport.generation, 4002, 'reconnect-timeout', now);
@@ -955,6 +1042,10 @@ export class OnlineSession implements LobbyController {
     this.unbindPageEvents();
     this.stopTicker();
     this.transport.close();
+    for (const release of [...this.releaseTransports]) {
+      this.releaseTransports.delete(release);
+      release.close();
+    }
     this.listeners.clear();
   }
 
@@ -982,6 +1073,7 @@ export class OnlineSession implements LobbyController {
     this.clearReconnectLoop();
     this.lobbyFailure = null;
     this.credential = null;
+    this.lobbyReconnectSupported = false;
     this.store.clear();
     this.room = null;
     this.view = null;
@@ -1002,6 +1094,7 @@ export class OnlineSession implements LobbyController {
       result: null,
       reconnectAttempt: 0,
       reconnectDeadlineAt: null,
+      reconnectWindowMs: null,
     };
     this.startTicker();
     this.emit();
@@ -1025,7 +1118,7 @@ export class OnlineSession implements LobbyController {
       const msg: ReconnectMessage = {
         type: 'reconnect',
         roomId: cred.roomId,
-        matchId: cred.matchId,
+        ...(cred.matchId ? { matchId: cred.matchId } : {}),
         playerId: cred.playerId,
         reconnectToken: cred.reconnectToken,
       };
@@ -1117,7 +1210,11 @@ export class OnlineSession implements LobbyController {
     }
 
     if (this.state.phase === 'lobby' || this.state.phase === 'countdown') {
-      // Lobby/countdown seats are vacated immediately on disconnect (no reconnect credential exists yet).
+      if (this.credential && this.credential.roomId === (this.room?.roomId ?? this.credential.roomId)) {
+        this.beginReconnect(now);
+        return;
+      }
+      // Legacy server (no lobbyReconnect capability): seats are still vacated immediately.
       this.resetToEntry(this.state.phase === 'countdown' ? '连接已断开，倒计时已取消，请重新加入房间' : '连接已断开，请重新加入房间');
       return;
     }
@@ -1139,6 +1236,24 @@ export class OnlineSession implements LobbyController {
     if (this.room && msg.roomId !== this.room.roomId) return;
     if (this.credential && msg.roomId !== this.credential.roomId && !this.pendingPurpose) return;
     this.selfId = msg.playerId;
+    const supportsLobbyReconnect =
+      Array.isArray(msg.capabilities) && msg.capabilities.includes(LOBBY_RECONNECT_CAPABILITY);
+    if (!this.reconnectActive) this.lobbyReconnectSupported = supportsLobbyReconnect;
+    if (supportsLobbyReconnect && !this.reconnectActive) {
+      const grace = this.lobbyGraceFor(msg.hostId, msg.playerId);
+      this.credential = {
+        v: 1,
+        roomId: msg.roomId,
+        matchId: '',
+        playerId: msg.playerId,
+        reconnectToken: msg.reconnectToken,
+        roundNumber: Math.max(1, this.roomRoundNumber),
+        lobby: true,
+        lobbyReconnect: true,
+        lobbyGraceMs: grace,
+      };
+      this.store.save(this.credential);
+    }
     if (this.room && this.state.room) {
       this.state = {
         ...this.state,
@@ -1146,6 +1261,39 @@ export class OnlineSession implements LobbyController {
       };
       this.emit();
     }
+  }
+
+  private lobbyGraceFor(hostId: string | null, playerId: string): number {
+    return hostId !== null && hostId === playerId ? LOBBY_RECONNECT_HOST_MS : LOBBY_RECONNECT_MEMBER_MS;
+  }
+
+  private reconnectWindowMsFor(cred: ReconnectCredential): number {
+    if (cred.lobby || this.state.phase === 'lobby' || this.state.phase === 'countdown') {
+      if (cred.lobbyGraceMs && cred.lobbyGraceMs > 0) return cred.lobbyGraceMs;
+      return this.lobbyGraceFor(this.room?.hostId ?? null, cred.playerId);
+    }
+    return RECONNECT_GRACE_MS;
+  }
+
+  /** Keeps/refreshes the pre-start seat credential across welcome, lobby snapshots and rematch. */
+  private updateLobbyCredential(room: RoomState): void {
+    if (!this.lobbyReconnectSupported) {
+      this.clearCredential();
+      return;
+    }
+    const selfId = this.selfId;
+    if (!selfId || !room.members.some((m) => m.playerId === selfId)) return;
+    if (!this.credential || this.credential.roomId !== room.roomId || this.credential.playerId !== selfId) return;
+    const grace = this.lobbyGraceFor(room.hostId, selfId);
+    this.credential = {
+      ...this.credential,
+      matchId: '',
+      lobby: true,
+      lobbyReconnect: true,
+      lobbyGraceMs: grace,
+      roundNumber: Math.max(1, this.roomRoundNumber),
+    };
+    this.store.save(this.credential);
   }
 
   private isSelfHost(room: RoomState): boolean {
@@ -1179,7 +1327,11 @@ export class OnlineSession implements LobbyController {
 
     if (room.roomId !== this.lastRoomId) {
       this.lastRoomId = room.roomId;
-      this.roomRoundNumber = 1;
+      const restoredRound =
+        this.credential && this.credential.lobby === true && this.credential.roomId === room.roomId
+          ? Math.max(1, this.credential.roundNumber)
+          : 1;
+      this.roomRoundNumber = restoredRound;
       this.lastFullMatchId = null;
       this.resultView = null;
       // A start failure belongs to the room it happened in; never carry it into another room.
@@ -1188,12 +1340,12 @@ export class OnlineSession implements LobbyController {
 
     if (room.phase === 'lobby') {
       if (this.reconnectActive) {
-        this.clearReconnectLoop();
-        this.pendingPurpose = null;
         if (this.selfId === null || !room.members.some((m) => m.playerId === this.selfId)) {
           this.resetToEntry('房间已结束，请重新创建或加入房间');
           return;
         }
+        this.clearReconnectLoop();
+        this.pendingPurpose = null;
       }
       if (prevPhase === 'result' || prevPhase === 'playing' || prevPhase === 'countdown' || this.view) {
         if (prevPhase === 'result') this.roomRoundNumber += 1;
@@ -1204,8 +1356,8 @@ export class OnlineSession implements LobbyController {
         if (keepFailure !== null) this.lobbyFailure = keepFailure;
         this.roomRoundNumber = Math.max(1, this.roomRoundNumber);
       }
-      this.clearCredential();
       this.clearReconnectLoop();
+      this.updateLobbyCredential(room);
       this.resultView = null;
       this.rematchPending = false;
       const rttMs = this.connectionRttMs();
@@ -1222,12 +1374,22 @@ export class OnlineSession implements LobbyController {
         rttMs: rttMs !== null ? Math.round(rttMs) : null,
         reconnectAttempt: 0,
         reconnectDeadlineAt: null,
+        reconnectWindowMs: null,
       };
       this.emit();
       return;
     }
 
     // countdown: a successful start supersedes any previous lobby start failure.
+    if (this.reconnectActive) {
+      if (this.selfId === null || !room.members.some((m) => m.playerId === this.selfId)) {
+        this.resetToEntry('房间已结束，请重新创建或加入房间');
+        return;
+      }
+      this.clearReconnectLoop();
+      this.pendingPurpose = null;
+      this.updateLobbyCredential(room);
+    }
     this.lobbyFailure = null;
     if (prevPhase !== 'countdown' && prevPhase !== 'lobby') {
       this.resetRoundState();
@@ -1244,6 +1406,9 @@ export class OnlineSession implements LobbyController {
       result: null,
       room: mapRoomState(room, this.selfId, this.wallNow(), this.roomRoundNumber),
       rttMs: countdownRttMs !== null ? Math.round(countdownRttMs) : null,
+      reconnectAttempt: 0,
+      reconnectDeadlineAt: null,
+      reconnectWindowMs: null,
     };
     this.emit();
   }
@@ -1482,6 +1647,7 @@ export class OnlineSession implements LobbyController {
     this.lastWorldAt = now;
     this.selfId = full.you.playerId;
     this.spectator = full.you.spectator;
+    const lobbyCapable = this.lobbyReconnectSupported || this.credential?.lobbyReconnect === true;
     this.credential = {
       v: 1,
       roomId: full.roomId,
@@ -1489,6 +1655,12 @@ export class OnlineSession implements LobbyController {
       playerId: full.you.playerId,
       reconnectToken: full.you.reconnectToken,
       roundNumber: this.roomRoundNumber,
+      ...(lobbyCapable
+        ? {
+            lobbyReconnect: true,
+            lobbyGraceMs: this.lobbyGraceFor(full.you.hostId, full.you.playerId),
+          }
+        : {}),
     };
     this.store.save(this.credential);
     if (!this.room) this.lastRoomId = full.roomId;
@@ -1521,6 +1693,7 @@ export class OnlineSession implements LobbyController {
       connection: 'connected',
       reconnectAttempt: 0,
       reconnectDeadlineAt: null,
+      reconnectWindowMs: null,
       rttMs: fullRttMs !== null ? Math.round(fullRttMs) : null,
       room: this.room ? mapRoomState(this.room, this.selfId, this.wallNow(), this.roomRoundNumber) : this.state.room,
     };
@@ -1953,7 +2126,9 @@ export class OnlineSession implements LobbyController {
   private beginReconnect(now: number): void {
     if (this.reconnectActive) return;
     this.reconnectActive = true;
-    this.reconnectDeadlineMono = now + RECONNECT_GRACE_MS;
+    const credential = this.credential;
+    const windowMs = credential ? this.reconnectWindowMsFor(credential) : RECONNECT_GRACE_MS;
+    this.reconnectDeadlineMono = now + windowMs;
     this.reconnectNextAttemptAt = now;
     this.reconnectAttempt = 0;
     this.awaitingReconnectFullSince = -1;
@@ -1971,7 +2146,8 @@ export class OnlineSession implements LobbyController {
       error: null,
       rttMs: null,
       reconnectAttempt: 0,
-      reconnectDeadlineAt: this.wallNow() + RECONNECT_GRACE_MS,
+      reconnectDeadlineAt: this.wallNow() + windowMs,
+      reconnectWindowMs: windowMs,
     };
     this.startTicker();
     this.emit();
@@ -1980,7 +2156,7 @@ export class OnlineSession implements LobbyController {
   private attemptReconnect(now: number): void {
     if (!this.reconnectActive || !this.credential) return;
     if (now >= this.reconnectDeadlineMono) {
-      this.failReconnect('重连超时，已退出对局');
+      this.failReconnect(this.reconnectTimeoutMessage());
       return;
     }
     this.reconnectAttempt += 1;
@@ -1993,6 +2169,7 @@ export class OnlineSession implements LobbyController {
       rttMs: null,
       reconnectAttempt: this.reconnectAttempt,
       reconnectDeadlineAt: this.wallNow() + Math.max(0, this.reconnectDeadlineMono - now),
+      reconnectWindowMs: this.state.reconnectWindowMs ?? RECONNECT_GRACE_MS,
     };
     this.startTicker();
     this.emit();
@@ -2016,7 +2193,11 @@ export class OnlineSession implements LobbyController {
     this.awaitingReconnectFullSince = -1;
     this.pendingPurpose = null;
     this.reconnectAttempt = 0;
-    this.state = { ...this.state, reconnectAttempt: 0, reconnectDeadlineAt: null };
+    this.state = { ...this.state, reconnectAttempt: 0, reconnectDeadlineAt: null, reconnectWindowMs: null };
+  }
+
+  private reconnectTimeoutMessage(): string {
+    return this.credential?.lobby ? '重连超时，已退出房间' : '重连超时，已退出对局';
   }
 
   private failReconnect(message: string): void {
@@ -2033,6 +2214,7 @@ export class OnlineSession implements LobbyController {
     this.clearReconnectLoop();
     this.clearEntryAttempt();
     this.clearCredential();
+    this.lobbyReconnectSupported = false;
     this.lobbyFailure = null;
     this.room = null;
     this.lastRoomId = null;
@@ -2059,6 +2241,7 @@ export class OnlineSession implements LobbyController {
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('blur', this.handlePageBlur);
       window.addEventListener('focus', this.handlePageFocus);
+      window.addEventListener('online', this.handlePageOnline);
     }
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       document.addEventListener('visibilitychange', this.handleVisibilityChange);
@@ -2070,6 +2253,7 @@ export class OnlineSession implements LobbyController {
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
       window.removeEventListener('blur', this.handlePageBlur);
       window.removeEventListener('focus', this.handlePageFocus);
+      window.removeEventListener('online', this.handlePageOnline);
     }
     if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
       document.removeEventListener('visibilitychange', this.handleVisibilityChange);
@@ -2082,13 +2266,41 @@ export class OnlineSession implements LobbyController {
     if (this.state.phase === 'playing' || this.state.phase === 'result') this.stopSampling(this.now());
   };
 
+  private resumeFromForeground(now: number): void {
+    if (this.transport.isOpen) {
+      this.transport.resumeHeartbeat(now);
+    } else if (
+      !this.transport.isConnecting &&
+      !this.reconnectActive &&
+      this.credential &&
+      (this.state.phase === 'lobby' ||
+        this.state.phase === 'countdown' ||
+        this.state.phase === 'playing' ||
+        this.state.phase === 'result')
+    ) {
+      // Socket was torn down while the tab was hidden without delivering onclose yet.
+      this.beginReconnect(now);
+    }
+    if (this.reconnectActive) this.reconnectNextAttemptAt = now;
+    this.updateInputActivity(now);
+  }
+
   private handlePageFocus = (): void => {
     const hidden = typeof document !== 'undefined' && document.hidden === true;
     if (hidden) return;
     this.pageActive = true;
+    this.resumeFromForeground(this.now());
+  };
+
+  private handlePageOnline = (): void => {
+    const hidden = typeof document !== 'undefined' && document.hidden === true;
     const now = this.now();
-    if (this.transport.isOpen) this.transport.resumeHeartbeat(now);
-    this.updateInputActivity(now);
+    if (hidden) {
+      if (this.reconnectActive) this.reconnectNextAttemptAt = now;
+      return;
+    }
+    this.pageActive = true;
+    this.resumeFromForeground(now);
   };
 
   private handleVisibilityChange = (): void => {
@@ -2100,8 +2312,7 @@ export class OnlineSession implements LobbyController {
       if (this.state.phase === 'playing' || this.state.phase === 'result') this.stopSampling(now);
     } else {
       this.pageActive = true;
-      if (this.transport.isOpen) this.transport.resumeHeartbeat(now);
-      this.updateInputActivity(now);
+      this.resumeFromForeground(now);
     }
   };
 

@@ -40,6 +40,11 @@ export const COUNTDOWN_MS = 3000;
 export const GOLD_PREVIEW_FRAME = 1700;
 export const GOLD_SPAWN_FRAME = 1800;
 export const RECONNECT_GRACE_FRAMES = 300;
+/** 开局前（大厅/倒计时）房主掉线保留席位与原房主权限 3 分钟；普通成员保留较短重连窗口。 */
+export const LOBBY_RECONNECT_HOST_MS = 3 * 60 * 1000;
+export const LOBBY_RECONNECT_MEMBER_MS = 30 * 1000;
+/** 客户端在 createRoom/joinRoom 声明、服务端在 welcome 回显的可选能力。 */
+export const LOBBY_RECONNECT_CAPABILITY = 'lobbyReconnect';
 export const RESPAWN_DELAY_FRAMES = 60;
 export const PROTECT_FRAMES = 40;
 export const INPUT_TTL_FRAMES = 5;
@@ -76,6 +81,8 @@ export const NET_RULES = {
   goldPreviewFrame: GOLD_PREVIEW_FRAME,
   goldSpawnFrame: GOLD_SPAWN_FRAME,
   reconnectGraceFrames: RECONNECT_GRACE_FRAMES,
+  lobbyReconnectHostMs: LOBBY_RECONNECT_HOST_MS,
+  lobbyReconnectMemberMs: LOBBY_RECONNECT_MEMBER_MS,
   respawnDelayFrames: RESPAWN_DELAY_FRAMES,
   protectFrames: PROTECT_FRAMES,
   inputTtlFrames: INPUT_TTL_FRAMES,
@@ -437,6 +444,8 @@ export interface RoomMember {
   seat: number | null;
   isAI: boolean;
   aiControlled: boolean;
+  /** 大厅/倒计时：该成员当前连接是否在线；缺省视为在线（兼容旧服务端）。 */
+  online?: boolean;
 }
 
 export interface RoomState {
@@ -566,6 +575,8 @@ export interface CreateRoomMessage {
   name: string;
   color?: string;
   requestId?: string;
+  /** 可选客户端能力（如 'lobbyReconnect'）；旧客户端省略。 */
+  capabilities?: string[];
 }
 export interface JoinRoomMessage {
   type: 'joinRoom';
@@ -573,6 +584,8 @@ export interface JoinRoomMessage {
   name: string;
   color?: string;
   requestId?: string;
+  /** 可选客户端能力（如 'lobbyReconnect'）；旧客户端省略。 */
+  capabilities?: string[];
 }
 export interface ReadyMessage {
   type: 'ready';
@@ -592,6 +605,9 @@ export interface LeaveMessage {
   type: 'leave';
   roomId: string;
   matchId?: string;
+  /** 放弃重连/后台释放时可选携带凭据，在未绑定连接上验证后立即离房。 */
+  playerId?: string;
+  reconnectToken?: string;
 }
 export interface RematchMessage {
   type: 'rematch';
@@ -601,7 +617,8 @@ export interface RematchMessage {
 export interface ReconnectMessage {
   type: 'reconnect';
   roomId: string;
-  matchId: string;
+  /** 对局/结算阶段必填；大厅/倒计时席位恢复时省略或为空（兼容旧客户端的局中重连仍始终携带）。 */
+  matchId?: string;
   playerId: string;
   reconnectToken: string;
 }
@@ -664,6 +681,8 @@ export interface WelcomeMessage {
   reconnectToken: string;
   hostId: string | null;
   requestId?: string;
+  /** 服务端确认支持的可选能力；仅当客户端声明时回显，旧客户端忽略未知字段。 */
+  capabilities?: string[];
 }
 
 export interface ErrorMessage {

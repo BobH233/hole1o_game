@@ -643,7 +643,8 @@ export class LobbyUI {
     const deadline = s.reconnectDeadlineAt;
     const left = deadline !== null ? Math.max(0, Math.ceil((deadline - Date.now()) / 1000)) : null;
     const leftText = left !== null ? `<span data-reconnect-left>${left}</span> 秒` : '稍候';
-    const pct = left !== null ? Math.max(0, Math.min(100, (left / 15) * 100)) : 100;
+    const windowMs = s.reconnectWindowMs && s.reconnectWindowMs > 0 ? s.reconnectWindowMs : 15000;
+    const pct = left !== null ? Math.max(0, Math.min(100, (left / (windowMs / 1000)) * 100)) : 100;
     return (
       `<div class="mp-reconnect" role="alert" aria-live="assertive">` +
       `<div class="mp-reconnect-card">` +
@@ -735,9 +736,10 @@ export class LobbyUI {
     if (deadline === null) return;
     const leftMs = Math.max(0, deadline - Date.now());
     const left = Math.ceil(leftMs / 1000);
+    const windowMs = this.state.reconnectWindowMs && this.state.reconnectWindowMs > 0 ? this.state.reconnectWindowMs : 15000;
     for (const el of this.root.querySelectorAll<HTMLElement>('[data-reconnect-left]')) el.textContent = String(left);
     const bar = this.root.querySelector<HTMLElement>('[data-reconnect-bar]');
-    if (bar) bar.style.width = `${Math.max(0, Math.min(100, (leftMs / 15000) * 100)).toFixed(0)}%`;
+    if (bar) bar.style.width = `${Math.max(0, Math.min(100, (leftMs / windowMs) * 100)).toFixed(0)}%`;
   }
 
   // -------------------------------------------------------------------------

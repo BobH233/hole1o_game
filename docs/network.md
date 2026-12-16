@@ -157,25 +157,25 @@ setInterval(() => {
 
 | 消息 | 字段 | 说明 |
 | --- | --- | --- |
-| `createRoom` | `name`, `color?`, `requestId?` | 仅需昵称；`color` 可选，可为主题 id（如 `pink`）或 `colorA` 十六进制；默认分配空闲色。返回 `welcome` + `roomState` 广播 |
-| `joinRoom` | `code`, `name`, `color?`, `requestId?` | 仅昵称 + 房间码（大小写/首尾空白归一化）；同名允许；颜色冲突自动分配空闲色；房间满/已开局/错误码有对应错误 |
+| `createRoom` | `name`, `color?`, `requestId?`, `capabilities?` | 仅需昵称；`color` 可选，可为主题 id（如 `pink`）或 `colorA` 十六进制；默认分配空闲色。可选 `capabilities: ['lobbyReconnect']` 声明支持开局前保席；旧客户端省略。返回 `welcome` + `roomState` 广播 |
+| `joinRoom` | `code`, `name`, `color?`, `requestId?`, `capabilities?` | 仅昵称 + 房间码（大小写/首尾空白归一化）；同名允许；颜色冲突自动分配空闲色；房间满/已开局/错误码有对应错误。可选 `capabilities: ['lobbyReconnect']` 声明支持开局前保席 |
 | `ready` | `roomId`, `ready` | 仅大厅；切换自己的准备状态 |
 | `setAiFill` | `roomId`, `enabled` | 仅大厅且仅房主；**值变化时重置所有准备状态**；开启时总席位补足 8 |
 | `start` | `roomId` | 仅大厅且仅房主；至少 2 名在线真人、所有真人已准备；进入 3 秒倒计时并锁定席位 |
 | `input` | `roomId`, `matchId`, `seq`, `moveX`, `moveZ` | 仅对局中有效；`seq` 为正整数递增；`moveX/moveZ` 有限数值，服务端归一化/截断；每连接每秒最多 20 条（突发桶 24） |
-| `reconnect` | `roomId`, `matchId`, `playerId`, `reconnectToken` | 对局中在帧初处理（见 §6）；结算后立即处理并下发终态全量；大厅/倒计时返回 `NOT_RECONNECTABLE` |
+| `reconnect` | `roomId`, `matchId?`, `playerId`, `reconnectToken` | 对局中 `matchId` 必填，在帧初处理（见 §6）；结算后立即处理并下发终态全量；大厅/倒计时可省略 `matchId`，凭据恢复原席位并回 `welcome` + `roomState`（未声明能力/已清理的席位返回 `NOT_RECONNECTABLE`） |
 | `requestFull` | `roomId`, `matchId` | 缺基线/主动重同步；立即返回当前 tick 全量（不重放历史事件） |
 | `getResult` | `roomId`, `matchId` | 结算后重复请求返回同一份冻结结果（最近 4 局保留） |
 | `rematch` | `roomId`, `matchId` | 结算后回原房大厅（保留房间码与真人，清准备/AI 补位席位，保留 `aiFill` 选项）；大厅内重复发送幂等返回 `roomState` |
-| `leave` | `roomId`, `matchId?` | 大厅/倒计时立即释放席位；对局中在下一帧交给 AI；结算后立即离开；旧局 `matchId` 的 leave 被忽略 |
+| `leave` | `roomId`, `matchId?`, `playerId?`, `reconnectToken?` | 大厅/倒计时立即释放席位；对局中在下一帧交给 AI；结算后立即离开；旧局 `matchId` 的 leave 被忽略。未绑定连接（放弃重连/后台释放）可携带 `playerId + reconnectToken` 验证后立即离房 |
 | `ping` | `t?` | 返回 `pong {t}`（应用层；另有 WS 原生 ping/pong 心跳） |
 
 ### 2.2 服务端 → 客户端
 
 | 消息 | 关键字段 | 说明 |
 | --- | --- | --- |
-| `welcome` | `roomId, playerId, reconnectToken, hostId, requestId?` | 建房/入房成功；`reconnectToken` 仅发给本人，勿广播/打日志 |
-| `roomState` | `phase, hostId, aiFill, members[], humanCount, aiCount, totalSeats, matchId, countdownMs?` | 大厅/倒计时成员（仅在线真人；AI 以 `aiCount/totalSeats` 表示）；开局瞬间广播一次含 AI 席位的 `playing` 状态；之后对局中不再广播，避免泄露离线信息 |
+| `welcome` | `roomId, playerId, reconnectToken, hostId, requestId?`, `capabilities?` | 建房/入房/大厅重连成功；`reconnectToken` 仅发给本人，勿广播/打日志；`capabilities` 仅回显客户端声明且服务端支持的能力（如 `['lobbyReconnect']`），旧客户端忽略 |
+| `roomState` | `phase, hostId, aiFill, members[], humanCount, aiCount, totalSeats, matchId, countdownMs?` | 大厅/倒计时成员（含保留的离线真人席位，`RoomMember.online` 标明在线状态；AI 以 `aiCount/totalSeats` 表示）；开局瞬间广播一次含 AI 席位的 `playing` 状态；之后对局中不再广播，避免泄露离线信息 |
 | `full` | 见 §5.1 | 目标连接专用全量快照；初始（tick=-1）、重连帧末、`requestFull`、结算后重连 |
 | `delta` | 见 §5.2 | 每帧一次（20Hz）；最后一帧带 `result` |
 | `result` | `roomId, matchId, result` | 终局广播与 `getResult` 回复；同一份冻结对象，重复请求字节一致 |
@@ -195,8 +195,8 @@ setInterval(() => {
 - **同名允许**：身份由服务端生成的 `playerId` 与 `reconnectToken` 唯一确定；`full.you.playerId` 是每个视角的本地 ID（2–8 人各自不同），客户端必须用它定位自己的洞，用 `seats[].colorA/name` 或后缀区分同名玩家。
 - **颜色**：`PLAYER_COLORS` 提供 8 套主题（`id/colorA/colorB/colorC`）。未指定或冲突时分配第一个空闲色；成员离开/新一轮空闲色自动释放。
 - **邀请只包含房间码**：邀请链接形如 `?room=ABCDEF`（客户端生成）；房间码为 6 位大写字母数字（去除易混淆字符的 32 字母表拼接）。邀请链接不携带任何凭据。
-- **重连凭据**：建房/入房时服务端通过 `welcome.reconnectToken` 下发 32 位十六进制随机串（128 bit）；`full.you.reconnectToken` 仅下发给本人。服务端校验 `(roomId, playerId, reconnectToken)` 三元组，绝不按昵称或 `playerId` 单独恢复；错误凭据/他人凭据返回 `INVALID_TOKEN`，不会挤掉在线玩家。
-- **房主**：最早加入的在线真人；掉线/离开后立即转给剩余在线真人中最早加入者；全员离线时 `hostId=null`，对局中首位有效重连者接任，原房主随后回来仍是普通成员。结算后回大厅（`rematch`）时对离线成员清出席位并交给最早加入的在线真人。
+- **重连凭据**：建房/入房时服务端通过 `welcome.reconnectToken` 下发 32 位十六进制随机串（128 bit）；`full.you.reconnectToken` 仅下发给本人。开局前（大厅/倒计时）凭据同样有效（声明 `lobbyReconnect` 能力的客户端），`matchId` 为空；服务端校验 `(roomId, playerId, reconnectToken)` 三元组，绝不按昵称或 `playerId` 单独恢复；错误凭据/他人凭据返回 `INVALID_TOKEN`，不会挤掉在线玩家。旧连接被同凭据新连接替换时收到 `4001 replaced`，不新增席位。
+- **房主**：开局前由建房者担任；房主意外掉线时在保留窗口内继续保留房主席位与权限（3 分钟），超时清理或主动退出时才转给剩余在线真人中最早加入者；全员离线且大厅无保留席位时回收。对局中掉线/离开后立即转给剩余在线真人中最早加入者；全员离线时 `hostId=null`，对局中首位有效重连者接任，原房主随后回来仍是普通成员。结算后回大厅（`rematch`）时对离线成员清出席位并交给最早加入的在线真人。
 
 ---
 
@@ -378,9 +378,9 @@ interface DeltaMessage {
 ## 7. 连接生命周期、重连与清理
 
 ### 7.1 大厅与倒计时
-- 建房/入房默认仅昵称；六位码唯一；大厅容量 8 名真人（AI 不计入真人门槛，补位后总席位 8）。
-- 大厅/**倒计时**阶段真人断线：立即空出席位并从成员中移除，准备状态清除（倒计时中掉线 → 取消倒计时回大厅并清除所有剩余真人准备），房主按加入顺序转给最早加入的在线真人；大厅无人则回收房间。大厅阶段旧重连凭据不可用（`NOT_RECONNECTABLE`），可重新用房间码以新席位加入。
-- 开局门槛：至少 2 名在线真人（AI 不算）；所有真人准备；仅房主可 `start`；修改 `aiFill` 会重置所有准备状态。满足后进入 3 秒倒计时并锁席（倒计时起新真人不能加入：`ROOM_STARTED`）。
+- 建房/入房默认仅昵称；六位码唯一；大厅容量 8 名真人（AI 不计入真人门槛，补位后总席位 8）。`createRoom/joinRoom` 可带 `capabilities: ['lobbyReconnect']`；服务端在 `welcome.capabilities` 回显。未声明能力的旧客户端保持原行为：大厅/倒计时掉线立即清出席位。
+- 声明能力的客户端在大厅/**倒计时**阶段掉线：保留成员席位/名字/颜色，`roomState.members[].online=false`（LobbyUI 显示等待重连），清除该成员准备状态。倒计时中掉线还会取消倒计时回大厅并清除所有真人准备。**房主保留席位与原房主权限 3 分钟**（即使只有房主，朋友仍可用原房间码加入等待）；普通成员保留 30 秒短时重连。窗口内凭 `(roomId, playerId, reconnectToken)` 发送 `reconnect`（省略 `matchId`）恢复原席位：同凭据新连接替换旧连接（旧连接 `4001 replaced`），不新增席位。超时后清扫器移除席位并释放颜色：房主超时后按加入顺序转交给在线真人；无真人则删除房间。房主或成员主动 `leave`（含未绑定连接携带凭据的放弃重连）立即移除席位/失效凭据并转交或删房。
+- 开局门槛：至少 2 名在线真人（AI 不算）；所有在线真人准备；仅房主可 `start`；修改 `aiFill` 会重置所有准备状态。满足后进入 3 秒倒计时并锁席（倒计时起新真人不能加入：`ROOM_STARTED`）。离线保留席位不拖住开局：房主开局时只校验在线真人并在锁席前释放离线席位。旧客户端/未声明能力席位无重连，旧 `reconnect` 仍返回 `NOT_RECONNECTABLE`。
 
 ### 7.2 对局中掉线、重连与 AI 接管
 - 服务端在检测到连接关闭后的**下一帧** D 判定断线：该角色立即停止移动/输入清零、原地停留并可被吞；席位保留，凭据 15 秒（300 帧）内有效。房主权限即时转给最早加入的在线真人（全员离线则 `hostId=null`）；对局中不广播任何掉线/重连/房主变更，避免泄露重连状态。
@@ -403,7 +403,7 @@ interface DeltaMessage {
 - 连接/房间上限：`MAX_CONNECTIONS=1000`（升级时 503）、`MAX_ROOMS=200`（`ROOM_LIMIT`）；每房最多 8 真人/8 席位。
 - 慢客户端背压：发送缓冲 > 256KB 时跳过该连接差量并标记待全量；缓冲回落到阈值内后先发当前 `full` 再恢复差量（保证基线连续）；> 2MB 直接 `terminate()` 断开，由正常掉线规则处理。每帧出站序列化只做一次（全房共享同一差量 JSON）。
 - 心跳：生产默认每 15 秒 WS ping，未收到 pong 的连接下一轮被 `terminate()`；客户端无特殊处理（浏览器自动回 pong）。`HEARTBEAT_INTERVAL_MS=0` 可关闭（测试用）。
-- 隐私：`reconnectToken` 仅出现在发给本人的 `welcome`/`full`；`roomState`/`delta`/`result`/`error` 与日志不包含 token、重连截止帧、离线标记或重连事件；服务端日志只有启动/关闭信息。`roomState` 仅在大厅/倒计时/开局瞬间广播；对局中房主变化不广播。
+- 隐私：`reconnectToken` 仅出现在发给本人的 `welcome`/`full`；`roomState`/`delta`/`result`/`error` 与日志不包含 token、重连截止帧或重连事件（大厅/倒计时 `roomState` 仅含 `online` 在线标志，供成员列表显示等待重连）；服务端日志只有启动/关闭信息。`roomState` 仅在大厅/倒计时/开局瞬间广播；对局中房主变化不广播。
 - 无登录/注册/验证码；昵称仅用于展示。公网部署必须在反向代理终止 TLS 使用 `wss://`（见 [deploy.md](deploy.md)）。
 
 ---
@@ -467,7 +467,7 @@ npm run test:perf        # 满房耗时与出站量
 | E4 不同房间互不干扰 | R1 离开/接管/争抢/金箱/结束不影响 R2；**双端原始消息逐一核对房间/局号/事件/未提前结算** | `acceptance.test.ts` E4 | 通过 |
 | F1 延迟对调后终态一致 | A/B 延迟 0↔150ms(+抖动) 对调，建筑/道具争抢与双向互吞终态、事件帧、客户端视图一致 | `acceptance.test.ts` F1 | 通过 |
 
-额外覆盖（非 20 项编号内）：仅昵称/中文/去空白/同名/颜色冲突自动分配；同名两人独立控制；刷新只凭 token 恢复原席位（错误 token/他人 token/仅昵称/playerId 不能挤掉在线玩家，多次重连）；主动退出交 AI 与凭据失效；满 8 真人 WS 整局从建房到结算→重连→重复 `getResult`→原房再来一局（新局 ID/种子/地图几何，状态清空）；输入最高序号/重复丢弃/限流/队列上限/幅度归一化/T+5 归零/`requestFull` 恢复基线；房间回收（大厅空、对局全员离线窗口过期、终局 15 秒）；慢客户端背压决策；HTTP 同源/healthz/静态/`/ws` 426/超大包关闭；对局中越权与旧局消息幂等安全；**E4 对 R2 双端全部原始消息（不预过滤）校验 roomId/matchId/事件编号与帧一致/无提前 result**。
+额外覆盖（非 20 项编号内）：**开局前大厅/倒计时保席**（旧客户端无能力字段保持掉线即释放；新客户端 `lobbyReconnect`：房主独自建房断网保留席位与原房主权限 3 分钟、朋友离线期间原链接加入等待、房主重连保留身份/好友列表/房主并可正常开局、普通成员 30 秒重连与超时清理、离线成员不拖住开局、倒计时掉线取消并保席、新连接 4001 替换旧连接不重复席位、非法/跨房凭据拒绝、主动离房与未绑定凭据 leave 立即释放并转交/删房）；仅昵称/中文/去空白/同名/颜色冲突自动分配；同名两人独立控制；刷新只凭 token 恢复原席位（错误 token/他人 token/仅昵称/playerId 不能挤掉在线玩家，多次重连）；主动退出交 AI 与凭据失效；满 8 真人 WS 整局从建房到结算→重连→重复 `getResult`→原房再来一局（新局 ID/种子/地图几何，状态清空）；输入最高序号/重复丢弃/限流/队列上限/幅度归一化/T+5 归零/`requestFull` 恢复基线；房间回收（大厅空、对局全员离线窗口过期、终局 15 秒）；慢客户端背压决策；HTTP 同源/healthz/静态/`/ws` 426/超大包关闭；对局中越权与旧局消息幂等安全；**E4 对 R2 双端全部原始消息（不预过滤）校验 roomId/matchId/事件编号与帧一致/无提前 result**。
 本轮新增回归：`generateMap` 同种子相同、不同种子几何/主题/金箱不同、跨房对象隔离、再开局换几何；过滤单机 8 金箱/末段 `cargo/drop` 并保留联机 3 金箱；**12 个指定种子（11,23,37,53,71,89,107,131,151,173,197,223）+ 100 个额外种子（1000..1099）** 的真实 `Match` 初始权威位置独立断言（不调用被测食物统计/选择算法）：行人按路线起点而非 (0,0)、8 格内≥3 可吞（实测全部≥3，硬性最低 2）、14 格≥6、静态食物 8 格≥2/14 格≥4（不靠动态/道具）、8 点无碰撞且两两间距≥7.9、前两席公平分散、候选池≥8；真实生成地图 29 行人正常行走不瞬移/不穿楼车、10 行驶车沿车道移动与端点回绕、16 静止车不动；行人 `walk→react→flee→calm→walk` 全流程与绕障；行人被吞 4–7 秒回路线起点再生；静止车仅大洞可吞且不再生；行驶车被吞 12–18 秒后同 ID 从路线起点再生并可再争抢；真实 WS 对局中行人逃离状态经 `full` 完整恢复、后续偶数帧差量收敛；`full→delta` 合并行人状态字段。所有 WS 测试均显式等待各自连接上的 roomState/full/result，不依赖其他连接的广播先到。
 
 ### 10.1 实际运行记录（2026-12-16，本机 Node v22.20.0，最新一轮）

@@ -119,7 +119,7 @@ export function mapRoomState(
       isSelf: selfId !== null && m.playerId === selfId,
       ready: m.isAI ? true : m.ready,
       isAi: m.isAI,
-      online: true,
+      online: m.online !== false,
       aiTakeover: m.aiControlled && !m.isAI,
     };
   });

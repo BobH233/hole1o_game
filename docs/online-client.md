@@ -64,8 +64,8 @@ const lobby = new LobbyUI({
 
 // 1) 首屏：邀请链接优先于普通主菜单
 const inviteCode = parseInviteCode(window.location.search, window.location.hash);
-// 2) 本标签页刷新前在对局中：restore() 会用 sessionStorage 凭据自动重连（无凭据时不连接）
-const restoring = online.restore();
+// 2) 本标签页刷新前在大厅/倒计时/对局中：restore(邀请码) 会用 sessionStorage 凭据自动重连（无凭据或邀请指向其他房间时不劫持）
+const restoring = online.restore(inviteCode);
 if (inviteCode || restoring) {
   lobby.show(); // 邀请：直接显示昵称+房间码表单；restore：显示重连遮罩直到恢复
 }
@@ -73,7 +73,7 @@ if (inviteCode || restoring) {
 
 - 主菜单加一个「好友对战」按钮，点击时调用 `lobby.show()`（不需要先连接；连接发生在点「创建房间/加入房间」时）。
 - 带入邀请链接时**不要**自动提交加入：必须先等玩家填昵称（可记住上次昵称）再按回车/点加入。刷新已有昵称也仍然由玩家确认一次。
-- `restore()` 只在 `sessionStorage['bh.online.reconnect.v1']` 有效时返回 `true` 并发起重连；新标签页/无痕窗口没有该凭据，不会触发。刷新后不要求重新填昵称或点任何按钮，`restore()` 成功后直接进入对局或结算。
+- `restore(inviteCode?)` 只在 `sessionStorage['bh.online.reconnect.v1']` 有效且与当前邀请房间码一致时返回 `true` 并发起重连；若 URL 带的是其他房间邀请码，会清除旧凭据并显示新邀请入口，绝不被旧房间凭据劫持。新标签页/无痕窗口没有该凭据，不会触发。刷新后不要求重新填昵称或点任何按钮，`restore()` 成功后直接进入大厅/倒计时/对局或结算。
 - 大厅自身的显示/隐藏由 `LobbyUI` 按 `session` 状态自动管理：`entry`/`lobby`/`countdown`/`result` 显示面板；`playing` 且已连接时整层隐藏；`connection === 'reconnecting'` 时在任意阶段上方显示重连遮罩。**主流程不要在大厅打开后手动调用 `lobby.hide()`**，否则对局中断线时的重连遮罩不会出现。
 
 ---
@@ -93,7 +93,7 @@ const online = new OnlineSession({
 });
 ```
 
-- `online.restore()`：应用启动时调用一次（见上）。
+- `online.restore(inviteCode?)`：应用启动时调用一次（见上），传入当前邀请房间码可防止旧凭据劫持新邀请。
 - `online.hasStoredCredential()` / `online.getCredential()`：查询本标签页凭据。
 - `online.destroy()`：应用卸载时清理监听、定时器和连接（**不清除** `sessionStorage` 凭据，以支持刷新恢复）。
 - `LobbyUI` 直接以 `online` 作为 `LobbyController`。
@@ -105,8 +105,8 @@ const online = new OnlineSession({
 | `online.sampleDisplay(nowMs?)` | 主循环每帧调用一次。返回 `OnlineDisplayFrame | null`（未开局/大厅为 `null`）。**一次性事件在本次调用后清空**。 |
 | `online.setMoveInput(moveX, moveZ)` | 每帧把本地移动意图（世界方向，直接复用 `InputController.sample()` 的 `moveX/moveZ`）交给客户端。**意图变化时立即评估一次**：静止后首次非零意图在预算允许时立刻发送并进入本地预演（不等下一个 20 Hz 槽位）；松手传 `(0,0)` 立即发送零向量（预算不足时由后续 tick 优先补发）；持续按住只在 50 ms 槽位重发最新方向；变向在下一槽位生效。仅对局进行中且输入启用时生效。 |
 | `online.setInputEnabled(false/true)` | 打开暂停菜单/任何本地菜单时传 `false`：立刻发送零向量并停止采样，**不暂停世界**；关闭菜单传 `true`。窗口失焦、切后台也会自动停止输入并在恢复可见后继续。 |
-| `online.leaveRoom()` | 退出房间/对局：发送 `leave`（含 `matchId`）、关闭连接、清空凭据并回到 `entry`。结果页「退出房间」与重连遮罩「放弃重连」均调用它。 |
-| `online.rematch()` | 结算页「再来一局」：发送 `rematch {roomId, matchId}`，等待服务器 `roomState(lobby)`（保留房间码，下一局换 `matchId` 与种子）。 |
+| `online.leaveRoom()` | 退出房间/对局：发送 `leave`（带房间/对局与凭据证明）、关闭连接、清空凭据并回到 `entry`；重连中断开时用一次性临时连接凭 token 立即释放席位。结果页「退出房间」与重连遮罩「放弃重连」均调用它。 |
+| `online.rematch()` | 结算页「再来一局」：发送 `rematch {roomId, matchId}`，等待服务器 `roomState(lobby)`（保留房间码，下一局换 `matchId` 与种子）；支持大厅恢复的服务端上旧局凭据会转为大厅席位凭据（`matchId:''`）。 |
 | `online.getAuthoritativeView()` | **只读**权威 `MatchView`（来自 `shared/protocol.ts`），用于调试/测试；绝不能被预测状态写回。 |
 | `online.getPredictionDiagnostics()` | 预测诊断（待确认输入数、校正模式、偏移量）。 |
 
@@ -226,13 +226,14 @@ if (frame) {
 - **移动预演**：`LocalPredictor` 使用与 `shared/protocol.ts::stepMovement` 完全一致的加速度/速度/边界模型（测试用 500 组随机状态逐项比对，差值 < 1e-9；黑洞仅受边界钳制，可自由穿过不可吞场景物）。每次收到 `full`（新局、重连、刷新恢复、`requestFull`）都在 reconcile/重放之前用 `full.layout.bounds` 更新预测边界；畸形边界保持原值，自定义物理参数不受影响。仅本地洞位置/速度预演；收到权威帧后以 `acks[you.playerId]`（`full` 为 `you.lastProcessedSeq`）为准：丢弃 `seq <= ackSeq` 的未确认输入，从权威状态重放剩余输入；小误差（阈值 `1.6 + 0.35 × r`）进入渲染偏移按 90 ms 时间常数衰减，不跳屏；超过阈值、死亡/复活、换局、重连、`full` 替换、观战一律立刻对齐。`MatchView` 永不被预测写回。
 - **远端插值**：远端洞与发生变化的动态实体进入 `PoseTrack`（时间戳为本地到达单调时间，保留 24 个样本）。渲染时钟 = `now − interpDelayMs`（默认 100 ms），在相邻样本间线性插值位置/旋转/路线距离；超出最新样本只保持不外推并报告 `holdingMs`；消失/传送不跨帧扫过。**由不可见变为可见的实体**（联机金箱在第 1800 帧激活、行人/车辆重生）在权威激活帧立即以权威位置出现，不额外延迟 100 ms；之后的位置变化再进入短缓冲插值。**行人动画状态**（`pedMode/vx/vz/alertX/alertZ/threatHoleId/reactUntil(秒)/fleeDirX/fleeDirZ/avoidSide`）与位姿样本同刻入队、按同一渲染时刻取「起始样本」的状态，模式切换与显示位姿严格同步；状态直接取原始 `delta` 条目，不继承旧生命/合并残留。真实弱网整局实测中 3 个金箱实体恰在权威帧 1800 激活。
 - **服务器时钟与倒计时**：协议 `pong` 只回显 `t`，不带服务器时间，因此只估计 RTT；倒计时由 `roomState.countdownMs` 换算成本地 `Date.now() + countdownMs` 仅用于显示，到 0 后只显示「正在进入城市…」，真正开局以收到 `full` 为准。对局时钟完全由 `tick` 推算。
-- **重连**：`full.you` 下发 `reconnectToken`，客户端把 `{roomId, matchId, playerId, reconnectToken, roundNumber}` 存在 `sessionStorage['bh.online.reconnect.v1']`（每标签页独立；不可用时退回内存，刷新后失效但仍支持不刷新的自动重连）。
-  - 对局/结算阶段连接意外断开：立刻进入 `reconnecting`，停本地输入；15 s 窗口内自动重连（第 1 次立即，之后退避 250 ms 起、指数增长至 2 s + 抖动；可在界面点「立即重连」）。每次尝试新建同源 WebSocket 并发送 `reconnect`；连接/响应超时（连接 8 s、等待 `full` 5 s）会放弃该次并继续退避。
+- **重连**：`createRoom/joinRoom` 声明 `capabilities:['lobbyReconnect']`；服务端 `welcome.capabilities` 确认后，客户端立即把 `{v:1, roomId, matchId:'', playerId, reconnectToken, roundNumber, lobby:true, lobbyReconnect:true, lobbyGraceMs}` 存入 `sessionStorage['bh.online.reconnect.v1']`（每标签页独立；不可用时退回内存，刷新后失效但仍支持不刷新的自动重连）。对局 `full.you` 把凭据换成 `matchId` 非空的局内凭据并保留能力标记；`rematch` 回大厅时转为大厅凭据。分享链接只含 `?room=CODE`，绝不携带凭据。
+  - 对局/结算阶段连接意外断开：立刻进入 `reconnecting`，停本地输入；15 s 窗口内自动重连（第 1 次立即，之后退避 250 ms 起、指数增长至 2 s + 抖动；可在界面点「立即重连」）。每次尝试新建同源 WebSocket 并发送 `reconnect`；连接/响应超时（连接 8 s、等待 `full`/roomState 5 s）会放弃该次并继续退避。
+  - 大厅/倒计时阶段断线（仅服务端确认支持 `lobbyReconnect` 时）：保留大厅画面并显示重连遮罩，房主 3 分钟、普通成员 30 秒窗口内自动重连；`reconnect` 省略 `matchId`，重连成功以 `welcome + roomState` 恢复同一 `playerId`/名字/颜色/房主权限/好友列表，不产生重复席位；倒计时中掉线或服务器取消倒计时后回到大厅并清准备。旧服务端/未声明能力时仍保持原行为：直接回入口并提示重新加入/倒计时已取消。
   - 重连成功以 `full` 全量覆盖：新 `matchId`（旧局不覆盖）、新 `reconnectToken` 存回、清空未确认输入、重置序号基线、预测立刻对齐、清空未消费事件（不重放旧粒子/音效）；若 `full.you.spectator === true` 则以观战身份显示且不发送输入。若 `full.result` 已存在直接进入结算。
-  - 服务器返回终结性错误（`ROOM_NOT_FOUND`、`NOT_RECONNECTABLE`、`STALE_MATCH`、`INVALID_TOKEN`、`RECONNECT_*` 等）：清除凭据、关闭连接、回入口并显示服务器文案（如「房间已结束或不存在」）。超过 15 s：回入口并提示「重连超时，已退出对局」。
-  - 大厅/倒计时阶段断线：席位立即释放、无重连凭据，直接回入口并提示重新加入/倒计时已取消。
-  - 主动退出：先发 `leave` 再关闭，清空凭据，不再自动重连。
-- **心跳**：连接建立后每 2 s 发 `ping {t: 递增 id}`；6 s 未收到对应 `pong` 判定假死并触发重连；标签页隐藏期间暂停超时判定，恢复可见后重置基线并立即补一次 ping。旧心跳/旧连接 `pong` 因代次或 id 不匹配被忽略。大厅底部显示平滑 RTT；好友对战 HUD 复用现有 RTT 并置于排名卡下方，断线/重连或缺少样本时清空旧数字（显示「重连中」/「延迟 -- ms」），不保留陈旧延迟。
+  - 服务器返回终结性错误（`ROOM_NOT_FOUND`、`NOT_RECONNECTABLE`、`STALE_MATCH`、`INVALID_TOKEN`、`RECONNECT_*` 等）：清除凭据、关闭连接、回入口并显示服务器文案（如「房间已结束或不存在」）。超过窗口：回入口并提示「重连超时，已退出房间/对局」。
+  - `roomState.members[].online === false` 映射为 `MemberView.online=false`，沿用 LobbyUI 现有「掉线 / 等待重连」和房主掉线页脚；房主离线时普通成员不能开局，离线成员超时清理或被房主开局锁席时释放席位/颜色；旧客户端瞬间掉线行为不变。
+  - 主动退出/放弃重连：先发带凭据证明的 `leave` 再关闭，清空凭据，不再自动重连；连接已断开时开一个一次性临时连接发送凭据 `leave`，服务器立即释放席位/凭据并转交房主或删房。
+- **心跳与后台恢复**：连接建立后每 2 s 发 `ping {t: 递增 id}`；6 s 未收到对应 `pong` 判定假死并触发重连；标签页隐藏期间暂停超时判定，恢复可见/网络恢复(`online`)时若上次 pong 已超过超时阈值会保留旧基线并在下一 tick 立即判死重连，否则重置基线并立即补一次 ping；若发现 socket 已死但未触发事件也会进入重连。旧心跳/旧连接 `pong` 因代次或 id 不匹配被忽略。大厅底部显示平滑 RTT；好友对战 HUD 复用现有 RTT 并置于排名卡下方，断线/重连或缺少样本时清空旧数字（显示「重连中」/「延迟 -- ms」），不保留陈旧延迟。
 - **旧连接/旧局隔离**：每次 `transport.connect()` 生成新的代次号，旧 socket 的所有回调先解绑且回调内再次校验代次；会话层对 `roomId/matchId` 再校验，旧局 `delta/full/result` 不会修改新局；`applyDelta` 的事件去重保证同一建筑只消失一次、分数只加一次。
 - **`full` 快照校验（`classifyFull`）**：只有同时符合「当前连接、房间、本地席位、局 ID、当前阶段」的快照才会被应用：
   - `lobby`（含终局点「再来一局」刚回到大厅）与普通 `entry`：**一律拒绝** `full`，上一局的 `full` 不可能把房间导回旧局（保留 `lastFullMatchId` 作废标记，且不重置本地局号/凭据）。
@@ -253,10 +254,12 @@ if (frame) {
 | --- | --- | --- |
 | `npx tsc -p client/tsconfig.json --noEmit` | `client/` 严格 TypeScript（含导入的 `shared/protocol.ts` 检查） | 通过，0 错误 |
 | `node tests/online-client.sync.test.mjs` | 心跳 RTT/时钟；插值 100 ms 缓冲与断流保持/传送；本地预演、未确认输入重放、死亡/复活/换局；小误差平滑收敛（<2 cm 约 0.65 s 内）与大偏差立即对齐；**输入调度**（静止后首次非零立即 `start`、按住 1 s 恰 20 条 = 1 次 immediate + 19 次 50 ms 样本、松手立即 `release` 零向量、短点按立即非零+立即零、40 次 55/s 快速按松限速在 burst 3 + 20/s 内且以零收尾、预算耗尽时释放延后 ≤50 ms、60 s 平均 ≤20 Hz、长停顿不补发、反压、`stop()` 不受预算限制、60 fps 等）；**50 ms RTT** 理想链路零预测误差；**150 ms RTT + ±22 ms 抖动**：只平滑不硬切、终态与服务器一致；与共享 `stepMovement` 500 组随机状态一致性、色板一致 | 通过，136 项 |
-| `node tests/online-client.session.test.mjs` | 仅使用 `shared/protocol.ts` 报文 + 假 socket + 手动时钟：进入多人前不建连接；昵称/房间码校验；游客加入与身份映射（本地非 `player`、非首位）；房主 AI 补位/准备/开局门槛；倒计时取消与本地倒计时显示；`full` → `SimState` 字段/单位/席位；20 Hz 输入与松手零向量、输入禁用不暂停世界；远端/动态实体插值、断流只保持；差量事件映射、`pickup`/`respawn`/`shield` 单位换算；**同一建筑只消失一次**、重复事件不重复加分；`BASE_MISMATCH → requestFull` 节流与全量恢复；旧房间/旧局 `delta/full/result` 丢弃；并列排名与冠军、重复 `result` 幂等；**再来一局**（同房间码、新 `matchId`/种子、本地局号、清凭据）；断线 15 s 内自动重连（退避、立即重连、全量覆盖、序号基线重置、旧输入/旧事件不重放、token 轮换、观战）；15 s 超时与终结错误清凭据；**刷新恢复**（同标签页凭据、恢复原席位、已结束局直接显示结算、失效凭据回入口）；心跳 RTT 与超时触发重连；大厅/倒计时断线、主动退出、结算页断线重连后仍可再来一局；入口错误与超时；**新增 [13] `full` 快照校验**（终局回大厅/进入倒计时拒绝上一局 `full`、同局旧 tick/同 tick/错误席位/错误局/错误房间/畸形快照被忽略、同连接 `requestFull` 恢复保留输入序号与事件、重连/刷新只接受凭据对应的席位+局 ID 且不倒退）；**新增 [14] MapLayout 适配**（`mapSeed/mapVersion/rngState` 来自服务器 layout，兼容字符串 `bh-city-1` 与数值 `version/mapSeed`；`lateWarned/lateSpawned/lateWarnAt/lateSpawnAt` 在 1699/1700/1799/1800 帧按服务器金箱预告/落地切换、倒计时读数 5 s/1 s，无金箱 layout 恒 false；兼容 `bh-mapgen-<N>` + `mapVersion/mapSeed` 数值字段；实体由不可见变可见时当帧立即出现） | 通过，400 项（[15] 行人动画状态 41 项；**新增 [16] 起步响应 34 项**：静止后首次非零在 `setMoveInput` 内同步发送并预演、不等 50 ms 槽位、49 ms 不发下一采样/50 ms 发、松手即时零、同帧按松两包按序发出且零胜出时最终收敛无位移无得分、30 次快速按松限速≤14 条且以零收尾后静默、`setInputEnabled(false)` 强制零/禁用期静默/恢复即刻起步、重连序号重置 1 且预算重置；**新增 [17] `START_FAILED` 回归 22 项 + [18] countdown 异步失败 19 项**：大厅内 `error(START_FAILED)`→`roomState(lobby, 全员未准备)` 与异步 worker 顺序 `roomState(countdown)`→`error(START_FAILED, roomId, 无 requestType)`→`roomState(lobby, 全员未准备)` 均保留中文原因，房主/客人回到可准备大厅、无关大厅快照不清空、重新 ready/重试/下一次正常倒计时与开局成功/取消倒计时/换局/再来一局/退出/换房均正确清除、异房间 `roomId` 的失败不锁存、非 `START_FAILED` 仍按原规则） |
+| `node tests/online-client.session.test.mjs` | 仅使用 `shared/protocol.ts` 报文 + 假 socket + 手动时钟：进入多人前不建连接；昵称/房间码校验；游客加入与身份映射（本地非 `player`、非首位）；房主 AI 补位/准备/开局门槛；倒计时取消与本地倒计时显示；`full` → `SimState` 字段/单位/席位；20 Hz 输入与松手零向量、输入禁用不暂停世界；远端/动态实体插值、断流只保持；差量事件映射、`pickup`/`respawn`/`shield` 单位换算；**同一建筑只消失一次**、重复事件不重复加分；`BASE_MISMATCH → requestFull` 节流与全量恢复；旧房间/旧局 `delta/full/result` 丢弃；并列排名与冠军、重复 `result` 幂等；**再来一局**（同房间码、新 `matchId`/种子、本地局号、清凭据）；断线 15 s 内自动重连（退避、立即重连、全量覆盖、序号基线重置、旧输入/旧事件不重放、token 轮换、观战）；15 s 超时与终结错误清凭据；**刷新恢复**（同标签页凭据、恢复原席位、已结束局直接显示结算、失效凭据回入口）；心跳 RTT 与超时触发重连；大厅/倒计时断线、主动退出、结算页断线重连后仍可再来一局；入口错误与超时；**新增 [13] `full` 快照校验**（终局回大厅/进入倒计时拒绝上一局 `full`、同局旧 tick/同 tick/错误席位/错误局/错误房间/畸形快照被忽略、同连接 `requestFull` 恢复保留输入序号与事件、重连/刷新只接受凭据对应的席位+局 ID 且不倒退）；**新增 [14] MapLayout 适配**（`mapSeed/mapVersion/rngState` 来自服务器 layout，兼容字符串 `bh-city-1` 与数值 `version/mapSeed`；`lateWarned/lateSpawned/lateWarnAt/lateSpawnAt` 在 1699/1700/1799/1800 帧按服务器金箱预告/落地切换、倒计时读数 5 s/1 s，无金箱 layout 恒 false；兼容 `bh-mapgen-<N>` + `mapVersion/mapSeed` 数值字段；实体由不可见变可见时当帧立即出现） | 通过，590 项（[27] 大厅/倒计时席位恢复 43 项：能力协商、房主 3 分钟/成员 30 秒窗口、离线 online=false 映射、假活心跳重连、刷新恢复、倒计时重连、再来一局大厅凭据、放弃重连临时连接凭据 leave、终结错误清凭据；[15] 行人动画状态 41 项；**新增 [16] 起步响应 34 项**：静止后首次非零在 `setMoveInput` 内同步发送并预演、不等 50 ms 槽位、49 ms 不发下一采样/50 ms 发、松手即时零、同帧按松两包按序发出且零胜出时最终收敛无位移无得分、30 次快速按松限速≤14 条且以零收尾后静默、`setInputEnabled(false)` 强制零/禁用期静默/恢复即刻起步、重连序号重置 1 且预算重置；**新增 [17] `START_FAILED` 回归 22 项 + [18] countdown 异步失败 19 项**：大厅内 `error(START_FAILED)`→`roomState(lobby, 全员未准备)` 与异步 worker 顺序 `roomState(countdown)`→`error(START_FAILED, roomId, 无 requestType)`→`roomState(lobby, 全员未准备)` 均保留中文原因，房主/客人回到可准备大厅、无关大厅快照不清空、重新 ready/重试/下一次正常倒计时与开局成功/取消倒计时/换局/再来一局/退出/换房均正确清除、异房间 `roomId` 的失败不锁存、非 `START_FAILED` 仍按原规则） |
 | `node tests/online-client.ui.mjs` | 独立大厅 UI：无痕首次打开邀请链接（昵称空且自动聚焦、目标房间码已填可改、默认色已选、只有昵称+房间码两个输入、无需选模式/选色）；空昵称（含全角空格）拒绝、中文昵称、按回车直接加入；同昵称不同人（不同 `playerId`、仅本人带「你」）；`localStorage` 不可用时仍可加入；昵称记忆与编辑；失效邀请就地改码并重新提交；切换建房/邀请；房主改色/建房/复制房间码与邀请链接/AI 补位重置准备；房主开局 → 3 秒倒计时 → 进入对局后大厅整层隐藏；**并列排名**、数据列（总分/吞楼/吞对手）、冠军标记、再来一局等待服务器并回原房准备（房间码不变、局号 +1）；重连遮罩倒计时/立即重连/放弃重连、对局中仅显示遮罩；桌面 1440×900、竖屏 375×667、横屏 844×390 与 667×375 无横向溢出、面板不超视口、移动端按钮可点、8 人满房含 AI 徽标与重名 | 通过，184 项；截图 18 张（新增 [B] Enter/IME 路由回归 35 项：中文 IME 组合与确认选字回车不提交、真实 Chromium CDP IME、邀请码改半/清空不误建、手填半码提示补全、显式切建房后回车建房、切回加入后再改码不误建） |
 | `node tests/online-client.live.test.mjs` | **真实后端双客户端**（自动在专用端口 18181 启动 `server/src/index.ts`，两个 `OnlineSession` 直连真实 WebSocket）：建房/错误码/同昵称同色加入（服务端分配不同 `playerId` 与空闲色）/大厅加入退出/房主 AI 补位重置准备/全员准备/3 秒倒计时/8 席（2 真人 + 6 AI）/双端同 `matchId` 同席位顺序/各自本地洞 ID/地图种子与 3 金箱落点一致；真实按键输入推动双方洞、**同一 tick 两客户端权威洞状态与实体状态完全一致**；本地显示收敛、远端插值接近权威；**局中关闭底层 Socket 后 1 s 内自动重连**：新连接替换、原席位/原 `matchId`、全量恢复 8 席、预测立刻对齐、序号从头、继续可移动且对方不掉线；退出/清凭据；另校验 `OnlineMapInfo/SimState` 的 `mapSeed/mapVersion/rngState` 来自真实服务器 layout 且初始 `lateWarned/lateSpawned=false` | 通过，39 项（快测约 15 s；新增真实服务器 blockThemes、行人字段完整性与 walk 非零速度断言） |
 | `ONLINE_LONG=1 node tests/online-client.live.test.mjs`（`ONLINE_LIVE_PORT=18186`，约 140 s） | 在上述基础上真实打满 **120 秒 2400 帧**：终局冻结结算（8 席）、按分数降序与并列名次公式、各自本地高亮、冠军数一致、分数/吞楼/吞对手统计、结算 1.5 s 后保持不变；**再来一局**回原房准备（同房间码、清凭据、清准备）；由于主机 A 在 L3 掉线重连，服务器按 A5 规则把房主转给仍在线的 B，重连后的 A 为普通成员——断言结算大厅房主为 B 并由 B 成功开局第二局；第二局新 `matchId` + 新种子、分数/tick 清零 | 通过，53 项（`LIVE TWO-CLIENT PASS — 53 checks (long mode…)`，最终代码在新版服务端上重跑） |
+| `node tests/online-client.lobby-reconnect.live-ui.mjs` | **真实后端 + Vite代理 + 双移动浏览器**（随机端口）：手机房主建房、复制邀请链接只含房间码不含 token、切后台断网保留席位与 3 分钟凭据、朋友原链接加入看到离线房主「等待重连」且不能开局、回前台自动重连同身份同房主无重复席位、大厅同标签页刷新恢复、房主重连后正常倒计时开局、同标签页打开另一房间新邀请不被旧凭据劫持 | 通过，21 项 |
+| `node tests/online-client.lobby-reconnect.live.test.mjs` | **真实后端双 OnlineSession 单客户端**（随机端口）：房主独自建房断网不发 tick 保房、朋友离线期间用原房间码进入等待、房主自动重连保留玩家 ID/颜色/房主权限和好友列表、朋友同标签页刷新恢复席位并替换旧连接(4001)、房主重连后正常开局、局中 15 秒自动重连不回归、主动退出清凭据 | 通过，23 项 |
 | `node tests/online-client.live-ui.mjs` | **真实后端 + Vite `/ws` 代理 + 双浏览器**（真实 `LobbyUI + OnlineSession + liveHarness`，专用端口 server 18183 / vite 5198 — 默认代理 8080，可用 `BH_WS_TARGET` 指向其他端口）：打开页面未进多人时服务器连接数 0；无痕主机建房；无痕邀请链接手机竖屏直接进入昵称表单（昵称空聚焦、码已填、默认色、无凭据）；同中文昵称加入；失效邀请真实报错→就地改码→回车加入→退出；AI 补位→准备→真实 3 秒倒计时→双方进入对局大厅隐藏、8 席帧；真实键盘移动推动权威位置、本地预演收敛、双端同 tick 快照完全一致；**刷新访客标签页**：无任何点击自动 `restore()` 回原局、同席位/同 `matchId`、凭据复用、tick 前进、键盘继续可动、无控制台错误；退出后回入口、清 `sessionStorage`、服务器连接归零 | 通过，31 项；另存 8 张真实联机截图 |
 | `node tests/online-client.weak.test.mjs`（server `:18191`，约 155 s） | **真实后端双客户端弱网整局**：客户端 FIFO 延迟队列注入 50 ms RTT、150 ms RTT + ±20 ms 抖动、849.6 ms 双向停顿后按原序恢复、A 慢/B 快与 A 快/B 慢对调；真实 120 秒（`m_XYNURA_1`，`bh-mapgen-2`，`blockThemes` 16 项保留），线序严格校验 2400 条 delta（帧 0..2399，`tick 2399` 为末帧编号）；同 tick 权威视图比较 2315 个 tick、0 不一致；`lateWarned/lateSpawned` 在帧 1700/1800 翻转、三金箱帧 1800 激活；终局原始结果/公共排名/各端自身行与冠军字段分别校验；第 2 局无旧数据残留；**首个非零输入在按下后 0–0.1 ms 交给 transport**（中位 0 / p95 0 ms），输入→本机显示（**不含绘制**）n=26 中位 2.8 ms / p95 6.4 ms；输入→权威 ack（严格绑定本次按下的**首个非零输入**的 seq+方向+发送时间）n=26 中位 156.7 ms / p95 202.8 ms（50 ms RTT 组中位 62.6 ms），26/26 普通手势 + 2/2 停顿手势绑定验证通过；停顿中预测仍动、ack 仅后到、恢复收敛（详见 §9 与 `tests/online-client-weak-report.json`） | **通过，101 项**（`LIVE WEAK-NETWORK PASS — 101 checks`；本机回环 + 客户端延迟队列，**非真实公网**） |
 
@@ -283,7 +286,7 @@ if (frame) {
 2. `GameRenderer` 目前只识别固定 4 个 `HOLE_DEFS`；在最终集成改为按 `frame.seats` 动态创建洞视图之前，联机对局中非本地席位不会正确显示为各自颜色/昵称的洞。`frame` 数据已完整提供所需元数据与 `holes[0]=本地` 约定。
 3. 联机金箱视觉/音效提示（预告 5 s、落地、每箱归属）需主流程按 `frame.goldPreview`、`frame.goldActive`、`frame.netEvents(goldPreview/goldSpawn/eat kind='gold')` 自行添加；`SimState.lateWarned/lateSpawned/lateWarnAt/lateSpawnAt` 已按联机金箱 1700/1800 帧填好，可直接驱动「空投预告/落地」徽标，但 **不要** 复用单机 `MapLayout.late.drops`（cargo/drop 实体）的落点标记或 `lateWarn/lateDrop` 事件来画联机金箱（联机是 3 个 `gold_01..03`）。`SimState.goldRushActive` 故意保持关闭以免误显示单机 ×2 金潮。主游戏 `GameRenderer` 现在依赖 `MapLayout`（`src/game/sim/mapgen.ts`）；联机渲染集成时应用 `frame.map` + `frame.sim.entities`（服务器 `RoundLayout` 的实体/布局）初始化场景，把服务器 layout 适配成渲染器需要的布局数据，而不是读取单机当前一局的全局 MapLayout。
 4. `holeRespawn`/`playerDeath` 中 `respawnAt`、`shieldUntil` 为秒（已换算），服务器帧号本身只在 `frame` 层保留；主流程若需按帧精确显示请直接读 `getAuthoritativeView()`（只读）或 `netEvents`。
-5. 页面在**大厅/倒计时**刷新不会恢复席位（协议规定掉线即空出席位），会回到入口重新加入；只有对局中/结算页刷新才用 `sessionStorage` 凭据恢复。
+5. 页面在**大厅/倒计时**刷新也会用 `sessionStorage` 大厅凭据自动恢复原席位（需新服务端 `lobbyReconnect` 能力；旧服务端仍退回入口重新加入）；局中/结算页刷新沿用同一存储恢复原席位。新邀请链接指向其他房间时会清除旧凭据，优先显示新邀请。
 6. 观战（超时被 AI 接管后重连）可正常显示与结算，但 `LobbyUI` 不额外显示「观战中」横幅；主流程可用 `frame.spectator` 自行提示并隐藏输入提示。
 7. `localStorage` 记住昵称、`sessionStorage` 保管重连凭据均包裹 `try/catch`；无痕模式下会话内可用，关闭标签页后清除。
 
@@ -327,7 +330,7 @@ if (frame) {
 - **同帧权威状态一致**：5 ms 监视循环在两端持有相同 tick 时深比较完整权威视图（`holes/entities/pickups/goldPreview/goldActive/acks/phase/lastEventId/result`）；共比较 **2315** 个不同 tick（覆盖 tick −1 … 2399，含终局 2399），**不一致 0 次**。
 - **线序、帧数与异常**：每端 1 个 `full`、**2400** 个 `delta`（帧编号 0..2399，`prevTick === 2399` 是末帧编号；测试显式断言 `deltas.length === 2400`、首条 tick 0、末条 tick 2399、`baseTick→tick` 连续无缺帧）、1 个 `result`；输入序号连续（A/B 各 95 条，含第 2 局重新从 1 开始）、`requestFull` 0 次、`reconnect` 0 次、连接异常 0 次、服务端 error 0 次。
 - **终局冻结与视角字段**：原始 `MatchResult`（`winners`、8 席 `ranking` 分数/名次/统计）两端深比较完全一致；**公共排名**（去掉 `isSelf`）完全一致；分别校验 A/B 各自恰有一行 `isSelf=true` 且为本人席位、该行与原始排名中本人条目一致、`isChampion` 等于 rank 1 且属于原始 `winners`、`selfChampion` 等于本人是否在原始 `winners` 中、`championCount` 等于原始 `winners.length`。本次结果：冠军 `ai_1_2`（薄荷，33069 分），A `疾风` 52 分第 7、B `慢半拍` 0 分第 8；两端 `selfChampion=false`、`championCount=1`。结算后保持不变。
-- **无跨局污染**：`再来一局` 后两端回原房大厅（`roundNumber=2`、`result=null`、旧凭据与旧视图清空）；第 2 局 `matchId/seed` 全新（`m_XYNURA_2` / `1399694764`）、`tick=4`（检查点）、第 2 局 `full` 装入时 8 席分数全为 0 且不带上一局 `result`、人类随后只有少量新得分、第 2 局开始后的事件全部属于 `m_XYNURA_2`、第 2 局输入序号从 1 连续（1..7）、旧局 `result` 未被再次触发；第 2 局手势正常（A 显示 6.4 ms / ack 101.5 ms，B 显示 6.3 ms / ack 101.4 ms）。
+- **无跨局污染**：`再来一局` 后两端回原房大厅（`roundNumber=2`、`result=null`、旧视图清空，旧局凭据转为 `matchId:''` 的大厅席位凭据）；第 2 局 `matchId/seed` 全新（`m_XYNURA_2` / `1399694764`）、`tick=4`（检查点）、第 2 局 `full` 装入时 8 席分数全为 0 且不带上一局 `result`、人类随后只有少量新得分、第 2 局开始后的事件全部属于 `m_XYNURA_2`、第 2 局输入序号从 1 连续（1..7）、旧局 `result` 未被再次触发；第 2 局手势正常（A 显示 6.4 ms / ack 101.5 ms，B 显示 6.3 ms / ack 101.4 ms）。
 - **终局公共目标**：`SimState.mapSeed/mapVersion/rngState` 与服务器 layout 一致（`2993028251` / `2`）；`lateWarned` 与 `lateSpawned` 在两端都**恰好在权威帧 1700 与 1800 翻转**，3 个金箱实体（`gold_01..03`）**恰好在帧 1800 同时激活**；`lateWarnAt=85.05`、`lateSpawnAt=90.05`。
 
 ### 发现并修复的问题

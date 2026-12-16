@@ -245,6 +245,8 @@ export interface LobbyViewState {
   reconnectAttempt: number;
   /** Local wall-clock ms when the reconnect window closes, null if unknown. */
   reconnectDeadlineAt: number | null;
+  /** Total reconnect window for the current seat (15 s in-game, 3 min host lobby / short member lobby); null otherwise. */
+  reconnectWindowMs?: number | null;
 }
 
 export function createInitialLobbyState(profile: PlayerProfile): LobbyViewState {
@@ -260,6 +262,7 @@ export function createInitialLobbyState(profile: PlayerProfile): LobbyViewState 
     rttMs: null,
     reconnectAttempt: 0,
     reconnectDeadlineAt: null,
+    reconnectWindowMs: null,
   };
 }
 

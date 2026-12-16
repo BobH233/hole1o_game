@@ -234,7 +234,7 @@ async function boot(): Promise<void> {
   document.getElementById('btn-online-leave')?.addEventListener('click', () => leaveOnlineMatch());
   // First paint: invite link wins over the ordinary menu; a tab-local unfinished round credential auto-restores.
   const bootInviteCode = parseInviteCode(window.location.search, window.location.hash);
-  const bootRestoring = online.restore();
+  const bootRestoring = online.restore(bootInviteCode);
   if (bootInviteCode || bootRestoring) openOnlineLobby();
 
   // -------------------------------------------------------------------------

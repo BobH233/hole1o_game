@@ -41,6 +41,8 @@ curl -fsS http://127.0.0.1:8080/healthz
 | `BACKPRESSURE_HARD_BYTES` | `2097152` | 超过此值断开慢客户端（走正常掉线/AI 接管） |
 | `ENDED_TTL_MS` | `600000` | 终局房间最长保留（10 分钟，即使有人在线） |
 | `LOBBY_IDLE_TTL_MS` | `1800000` | 大厅空闲回收（30 分钟） |
+| `LOBBY_RECONNECT_HOST_MS` | `180000` | 开局前房主掉线保留席位与原房主权限（3 分钟） |
+| `LOBBY_RECONNECT_MEMBER_MS` | `30000` | 开局前普通成员掉线短时重连窗口（30 秒） |
 
 固定规则常量（20Hz、3 秒倒计时、1700/1800 金箱、300 帧重连窗口、道具时长等）在 `shared/protocol.ts` 的 `NET_RULES` 中，客户端与服务端共享，不通过环境变量修改。
 
@@ -149,7 +151,7 @@ Caddy 自动处理 WebSocket 升级与证书；如设置超时，确保读超时
 - **启动日志**：仅一行 `[black-hole-multiplayer] listening on http://0.0.0.0:8080 (ws path /ws, dist ...)`；不会打印 token/昵称/重连信息。收到 SIGINT/SIGTERM 时优雅关闭（关闭 WS/HTTP、清理定时器）并退出 0。
 - **健康检查**：`GET /healthz` 返回 `{ok:true, service, protocolVersion, rooms, roomsByPhase, connections, uptimeSec}`；只读、无凭据、`Cache-Control: no-store`。Compose 健康检查使用 `wget -q -O /dev/null http://127.0.0.1:8080/healthz`。
 - **资源估算**：单房空载可忽略；真实种子城市 + 行人状态同步下，满 8 真人房每局出站约 121 MB/120s（约 8.0 Mbps，每客户端均值 ~1.0 Mbps），详见 [network.md §10.1](network.md)。Node 单进程 0.37ms/帧引擎耗时（50ms 预算）。实际可承载房间数取决于目标机器的 CPU、内存与上行带宽，**尚未在具体 NAS 上做满载实测**；请先用下方 `deploy-smoke.mjs` 在目标机器上跑短测与 8 客户端长测，再按实测结果调整 `MAX_ROOMS/MAX_CONNECTIONS`（默认上限 200 房/1000 连接）。
-- **房间回收**：大厅无人立即回收；对局中全员离线保留剩余 15 秒重连窗口，全部过期即回收；终局后全员离线保留 15 秒供重连查看成绩，在线终局房间最长保留 10 分钟；大厅空闲 30 分钟回收。进程重启/容器重建会丢失所有内存房间（预期行为）。
+- **房间回收**：大厅无人立即回收；声明 `lobbyReconnect` 能力的房主掉线保留席位与房主权限 3 分钟、普通成员 30 秒，超时清理后转交房主或回收空房；对局中全员离线保留剩余 15 秒重连窗口，全部过期即回收；终局后全员离线保留 15 秒供重连查看成绩，在线终局房间最长保留 10 分钟；大厅空闲 30 分钟回收。进程重启/容器重建会丢失所有内存房间（预期行为）。
 - **时钟与追帧**：单调时钟 20Hz 推进；进程短暂卡顿后每次回调最多补 8 帧，不跳帧；若机器持续过载导致帧积压，房间仍在之后尽快追上到 2399 帧，不会出现帧 2400。
 - **慢客户端**：服务端跳过差量等待全量重同步，超过 2MB 发送缓冲直接断开；NAS 上行带宽很小时只会影响该慢客户端，不阻塞同房其他人。
 - **安全边界**：无账号体系，房间码即邀请；六位码空间较小，若公网担心被扫描可在外层反代增加连接/创建频率限制或仅在内网/VPN 使用；当前服务端已有限制：每连接消息 30/s、输入 20/s、单连接消息 ≤8KB、每房 8 真人、总连接 1000、总房间 200。重连只凭 128-bit 随机 token，不能按昵称恢复。
@@ -199,7 +201,7 @@ DEPLOY_SMOKE_PORT=8080 DEPLOY_SMOKE_CLIENTS=8 node server/test/deploy-smoke.mjs 
 | 页面 404 / `dist not built` | 先 `npm run build` 生成 `dist/`，或设置正确 `DIST_DIR` |
 | 浏览器 WS 连接失败 404 | 客户端是否连了同源 `/ws`；Vite 开发是否配置 `/ws` 代理（见 network.md §1.2）；反代是否转发 Upgrade |
 | 连接约 1 分钟后掉线且无操作 | 反代读超时小于心跳或未转发 ping/pong；调到 ≥120s，确认 `proxy_buffering off` |
-| 刷新后回不去原席位 | 客户端必须保存 `{roomId, matchId, playerId, reconnectToken}` 并发 `reconnect`；超过 15 秒或已 AI 接管时只观战；大厅掉线席位已释放（需重新加入） |
+| 刷新后回不去原席位 | 客户端必须保存 `{roomId, matchId, playerId, reconnectToken}` 并发 `reconnect`（大厅/倒计时 `matchId` 为空，凭据来自 `welcome` 且需声明 `lobbyReconnect`）；对局超过 15 秒或已 AI 接管时只观战；大厅房主席位保留 3 分钟、普通成员 30 秒 |
 | 重连提示 `ROOM_NOT_FOUND` | 服务重启/房间已回收；回大厅重新建房 |
 | 多副本后频繁“房间已结束” | 房间只在单进程内存；改回单副本或自行实现房间路由 |
 | `npm run build` 失败 | 前端依赖/类型问题，检查根 `npm ci` 与最新 `src/`；服务端运行不依赖该构建之外的源码 |

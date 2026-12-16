@@ -9,6 +9,7 @@ import '@fontsource/fredoka/latin-700.css';
 import { CAMERA_AZIMUTH } from '../../src/game/sim/constants';
 import type { SimState } from '../../src/game/sim/types';
 import { LobbyUI } from '../lobby/LobbyUI';
+import { parseInviteCode } from '../lobby/model';
 import { OnlineSession } from '../net/session';
 
 const UP_X = -Math.sin(CAMERA_AZIMUTH);
@@ -32,8 +33,9 @@ const ui = new LobbyUI({
   },
 });
 
-// Page-refresh recovery: the tab-local credential reconnects straight into the round.
-const restored = session.restore();
+// Page-refresh recovery: the tab-local credential reconnects straight into the round,
+// unless this page was opened from an invite link for a different room.
+const restored = session.restore(parseInviteCode(window.location.search, window.location.hash));
 ui.show();
 
 const keys = new Set<string>();

@@ -2752,6 +2752,219 @@ try {
     ok(frameEnded.sim.result.ranking[0].score === 2600 && cachedResult.playerRank === 1, 'cached ended result keeps the authoritative ranking values');
   }
 
+  // =========================================================================
+  console.log('\n[27] lobby/countdown seat resume: capability, host 3 min keep, auto reconnect, restore, rematch, abandon');
+  {
+    const capMember = (id, name, isHost, ready, online = true) => ({
+      playerId: id, name, color: id === 'p1' ? 'grape' : 'pink',
+      colorA: id === 'p1' ? '#9a6bff' : '#ff3d9a', colorB: id === 'p1' ? '#e3d0ff' : '#22e3ff', colorC: '#ffffff',
+      isHost, ready, seat: null, isAI: false, aiControlled: false, online,
+    });
+    const capLobby = (h, opts = {}) => lobbyRoom(protocol, {
+      roomId: opts.roomId ?? 'K7M2QX', phase: opts.phase ?? 'lobby', hostId: opts.hostId ?? 'p1',
+      humans: opts.humans ?? [capMember('p1', '房主', true, opts.hostReady ?? false, opts.hostOnline ?? true), capMember('p2', '朋友', false, opts.guestReady ?? false, opts.guestOnline ?? true)],
+      countdownMs: opts.countdownMs,
+    });
+    const capWelcome = (id, token = 'tok-1', hostId = 'p1') => ({
+      type: 'welcome', protocolVersion: 1, roomId: 'K7M2QX', playerId: id,
+      reconnectToken: token, hostId, capabilities: ['lobbyReconnect'],
+    });
+
+    // Host creates with capability; welcome stores a lobby credential immediately (before playing).
+    const h = makeHarness();
+    const s = h.session;
+    s.updateProfile({ name: '房主', colorId: 'grape' });
+    s.createRoom();
+    const sock = h.sock;
+    sock.open();
+    const createMsg = sock.lastSent('createRoom');
+    ok(createMsg && Array.isArray(createMsg.capabilities) && createMsg.capabilities.includes('lobbyReconnect'), 'createRoom advertises lobbyReconnect capability', createMsg);
+    sock.receive(capWelcome('p1', 'tok-host', 'p1'));
+    let st = s.getViewState();
+    let cred = s.getCredential();
+    ok(st.phase === 'entry' && cred && cred.lobby === true && cred.matchId === '' && cred.roomId === 'K7M2QX' && cred.playerId === 'p1' && cred.reconnectToken === 'tok-host', 'lobby credential saved immediately from capable welcome before roomState', cred);
+    sock.receive(capLobby(h, { humans: [capMember('p1', '房主', true, false)], hostReady: false }));
+    st = s.getViewState();
+    cred = s.getCredential();
+    ok(st.phase === 'lobby' && cred && cred.lobby === true && cred.matchId === '' && cred.reconnectToken === 'tok-host', 'lobby credential kept after roomState lobby', cred);
+    ok(cred.lobbyGraceMs === 180000 && h.store.load()?.lobby === true, 'host lobby credential carries the 3 minute reconnect window in sessionStorage');
+    ok(st.room.members[0].online === true, 'online member maps to LobbyUI online=true');
+
+    // Host disconnect alone → keeps lobby visible under reconnect overlay, retries with credential (no matchId).
+    sock.serverClose(1006, 'network lost');
+    st = s.getViewState();
+    ok(st.phase === 'lobby' && st.connection === 'reconnecting' && st.reconnectDeadlineAt === h.clock.wall + 180000 && st.reconnectWindowMs === 180000, 'host lobby drop keeps room phase and 3 minute deadline', { phase: st.phase, conn: st.connection, deadline: st.reconnectDeadlineAt - h.clock.wall, window: st.reconnectWindowMs });
+    ok(s.hasStoredCredential() && s.getCredential()?.reconnectToken === 'tok-host', 'credential survives lobby disconnect');
+    h.advance(30);
+    h.tick();
+    ok(h.sockets.length === 2 && h.sock.readyState === 0, 'lobby reconnect opens a replacement socket');
+    const sock2 = h.sock;
+    sock2.open();
+    const rc = sock2.lastSent('reconnect');
+    ok(rc && rc.roomId === 'K7M2QX' && rc.playerId === 'p1' && rc.reconnectToken === 'tok-host' && !('matchId' in rc), 'lobby reconnect carries roomId/playerId/token and omits matchId', rc);
+    sock2.receive(capWelcome('p1', 'tok-host', 'p1'));
+    sock2.receive(capLobby(h, { humans: [capMember('p1', '房主', true, false), capMember('p2', '朋友', false, false)], hostReady: false }));
+    st = s.getViewState();
+    ok(st.phase === 'lobby' && st.connection === 'connected' && st.reconnectAttempt === 0 && st.reconnectDeadlineAt === null && st.reconnectWindowMs === null, 'lobby roomState completes reconnect and clears overlay state', st);
+    ok(st.room.hostId === 'p1' && st.room.members.find((m) => m.isSelf)?.isHost === true && st.room.members.length === 2, 'host reconnect restores host identity and friend list');
+    ok(s.getCredential()?.lobby === true && s.getCredential().playerId === 'p1', 'lobby credential remains available for subsequent backgrounding');
+    ok(s.leaveRoom() === undefined && s.getViewState().phase === 'entry' && !s.hasStoredCredential(), 'active leave clears lobby credential immediately');
+    const leave = sock2.lastSent('leave');
+    ok(leave && leave.roomId === 'K7M2QX' && leave.playerId === 'p1' && leave.reconnectToken === 'tok-host' && !('matchId' in leave), 'active lobby leave carries room + credential proof and no matchId', leave);
+
+    // Regular member gets a shorter lobby reconnect window.
+    const hm = makeHarness();
+    const sm = hm.session;
+    sm.updateProfile({ name: '朋友', colorId: 'pink' });
+    sm.joinRoom('K7M2QX');
+    const sockM = hm.sock;
+    sockM.open();
+    ok(sockM.lastSent('joinRoom').capabilities?.includes('lobbyReconnect'), 'joinRoom advertises lobbyReconnect capability');
+    sockM.receive(capWelcome('p2', 'tok-member', 'p1'));
+    sockM.receive(capLobby(hm));
+    ok(sm.getCredential().lobby === true && sm.getCredential().lobbyGraceMs === 30000, 'regular member lobby credential uses the short 30 s window');
+    sockM.serverClose(1006);
+    ok(sm.getViewState().connection === 'reconnecting' && sm.getViewState().reconnectDeadlineAt === hm.clock.wall + 30000 && sm.getViewState().reconnectWindowMs === 30000, 'regular member lobby disconnect uses short reconnect deadline');
+    hm.advance(30);
+    hm.tick();
+    hm.sock.open();
+    hm.sock.receive(capLobby(hm));
+    ok(sm.getViewState().phase === 'lobby' && sm.getViewState().connection === 'connected' && sm.getCredential().playerId === 'p2', 'regular member lobby reconnect completes on roomState');
+
+    // Offline members map to online:false so LobbyUI shows waiting-for-reconnect.
+    const hostH = makeHarness();
+    const hostS = hostH.session;
+    hostS.updateProfile({ name: '房主', colorId: 'grape' });
+    hostS.createRoom();
+    hostH.sock.open();
+    hostH.sock.receive(capWelcome('p1', 'tok-h', 'p1'));
+    hostH.sock.receive(capLobby(hostH, { humans: [capMember('p1', '房主', true, false, false), capMember('p2', '朋友', false, false, true)] }));
+    const hostView = hostS.getViewState().room;
+    ok(hostView.members.find((m) => m.playerId === 'p2')?.online === true, 'online member flag maps to RoomView.online=true');
+    hostH.sock.receive(capLobby(hostH, { humans: [capMember('p1', '房主', true, false, false), capMember('p2', '朋友', false, false, true)], hostOnline: false }));
+    // Preceding message already had online false for host p1 in members; verify offline mapping directly:
+    const hostEntry = hostS.getViewState().room.members.find((m) => m.playerId === 'p1');
+    ok(hostEntry && hostEntry.online === false && hostEntry.isHost === true && hostEntry.name === '房主', 'offline host retains name/host and maps online=false for LobbyUI', hostEntry);
+
+    // Fake-alive lobby connection: missed heartbeats trigger reconnect instead of silent frozen lobby.
+    const hb = makeHarness();
+    const shb = hb.session;
+    shb.updateProfile({ name: '房主', colorId: 'grape' });
+    shb.createRoom();
+    const sockHb = hb.sock;
+    sockHb.open();
+    sockHb.receive(capWelcome('p1', 'tok-hb', 'p1'));
+    sockHb.receive(capLobby(hb, { humans: [capMember('p1', '房主', true, false)] }));
+    hb.clock.now = 7000;
+    hb.tick();
+    ok(shb.getViewState().phase === 'lobby' && shb.getViewState().connection === 'reconnecting' && shb.getViewState().reconnectWindowMs === 180000, 'fake-alive lobby connection missing heartbeats enters lobby reconnect', shb.getViewState());
+    ok(sockHb.readyState === 3 && hb.sockets.length === 2, 'heartbeat timeout aborts the dead lobby socket and opens a replacement connection', hb.sockets.length);
+    const sockHb2 = hb.sock;
+    sockHb2.open();
+    const rcHb = sockHb2.lastSent('reconnect');
+    ok(rcHb && rcHb.roomId === 'K7M2QX' && !('matchId' in rcHb) && rcHb.reconnectToken === 'tok-hb', 'heartbeat-triggered lobby reconnect sends the stored lobby credential', rcHb);
+    sockHb2.receive(capWelcome('p1', 'tok-hb', 'p1'));
+    sockHb2.receive(capLobby(hb, { humans: [capMember('p1', '房主', true, false)] }));
+    ok(shb.getViewState().phase === 'lobby' && shb.getViewState().connection === 'connected', 'lobby reconnect after heartbeat timeout restores room state');
+
+    // Restore after refresh / system reload: old stored invite for another room cannot hijack a new invite.
+    const store = new MemoryCredentialStore();
+    store.save({ v: 1, roomId: 'K7M2QX', matchId: '', playerId: 'p1', reconnectToken: 'tok-restore', roundNumber: 1, lobby: true, lobbyReconnect: true, lobbyGraceMs: 180000 });
+    const hx = makeHarness({ store });
+    ok(hx.session.restore('OTHER1') === false && hx.sockets.length === 0 && store.load() === null && !hx.session.hasStoredCredential(), 'restore(inviteCode) ignores old credential for another room and clears it', hx.session.getViewState());
+    const store2 = new MemoryCredentialStore();
+    store2.save({ v: 1, roomId: 'K7M2QX', matchId: '', playerId: 'p1', reconnectToken: 'tok-restore', roundNumber: 2, lobby: true, lobbyReconnect: true, lobbyGraceMs: 180000 });
+    const hy = makeHarness({ store: store2 });
+    ok(hy.session.restore('k7m2qx') === true && hy.sockets.length === 1, 'restore of the same invite room code (case-insensitive) opens reconnect');
+    ok(hy.session.getViewState().connection === 'reconnecting' && hy.session.getViewState().reconnectDeadlineAt === hy.clock.wall + 180000 && hy.session.getViewState().reconnectWindowMs === 180000, 'restored lobby credential waits with its 3 minute deadline');
+    hy.sock.open();
+    const rrc = hy.sock.lastSent('reconnect');
+    ok(rrc && rrc.roomId === 'K7M2QX' && rrc.playerId === 'p1' && rrc.reconnectToken === 'tok-restore' && !('matchId' in rrc), 'restored lobby reconnect omits matchId and reuses stored identity', rrc);
+    hy.sock.receive(capWelcome('p1', 'tok-restore', 'p1'));
+    hy.sock.receive(capLobby(hy, { humans: [capMember('p1', '房主', true, false), capMember('p2', '朋友', false, true)] }));
+    const restored = hy.session.getViewState();
+    ok(restored.phase === 'lobby' && restored.connection === 'connected' && restored.room.hostId === 'p1' && restored.room.members.length === 2, 'refreshed lobby restores room, host and friend list without re-entry');
+    ok(hy.session.getCredential().lobby === true && hy.session.getCredential().roundNumber === 2, 'restored lobby credential is kept after reconnect');
+
+    // Countdown disconnect → reconnect returns into countdown if server kept it, or lobby if canceled.
+    const hc = makeHarness();
+    const sc = hc.session;
+    sc.updateProfile({ name: '房主', colorId: 'grape' });
+    sc.createRoom();
+    const sockC = hc.sock;
+    sockC.open();
+    sockC.receive(capWelcome('p1', 'tok-cd', 'p1'));
+    sockC.receive(capLobby(hc, { phase: 'countdown', countdownMs: 3000, humans: [capMember('p1', '房主', true, true), capMember('p2', '朋友', false, true)], hostReady: true, guestReady: true }));
+    ok(sc.getViewState().phase === 'countdown' && sc.getCredential().lobby === true, 'countdown keeps lobby credential');
+    sockC.serverClose(1006);
+    ok(sc.getViewState().phase === 'countdown' && sc.getViewState().connection === 'reconnecting' && sc.getViewState().reconnectWindowMs === 180000, 'countdown disconnect keeps phase under lobby reconnect overlay');
+    hc.advance(20);
+    hc.tick();
+    hc.sock.open();
+    hc.sock.receive(capWelcome('p1', 'tok-cd', 'p1'));
+    hc.sock.receive(capLobby(hc, { phase: 'countdown', countdownMs: 2500, humans: [capMember('p1', '房主', true, true), capMember('p2', '朋友', false, true)], hostReady: true, guestReady: true }));
+    ok(sc.getViewState().phase === 'countdown' && sc.getViewState().connection === 'connected' && sc.getViewState().countdownMs === undefined, 'countdown roomState completes reconnect');
+    ok(sc.getViewState().room.countdownSeconds === 2.5 && sc.getViewState().reconnectDeadlineAt === null, 'restored countdown deadline comes from server');
+
+    // Rematch into lobby keeps a lobby credential for capable servers (old servers still clear: covered by [6]).
+    const hr = makeHarness();
+    const sr = hr.session;
+    sr.updateProfile({ name: '朋友', colorId: 'pink' });
+    sr.joinRoom('K7M2QX');
+    const sockR = hr.sock;
+    sockR.open();
+    sockR.receive(capWelcome('p2', 'tok-round', 'p1'));
+    sockR.receive(capLobby(hr));
+    hr.startPlaying({ tick: 10, youId: 'p2', token: 'tok-round' });
+    const matchCred = sr.getCredential();
+    ok(matchCred && matchCred.matchId === 'm_K7M2QX_1' && matchCred.lobby !== true && matchCred.lobbyReconnect === true, 'full snapshot replaces lobby credential with round credential while retaining server capability', matchCred);
+    const result = makeResult('m_K7M2QX_1');
+    sockR.receive(deltaMsg(sr.getAuthoritativeView(), { tick: 2399, phase: 'ended', events: [], result }));
+    sr.rematch();
+    sockR.receive(capLobby(hr));
+    const rematchCred = sr.getCredential();
+    ok(sr.getViewState().phase === 'lobby' && rematchCred && rematchCred.lobby === true && rematchCred.matchId === '' && rematchCred.roomId === 'K7M2QX' && rematchCred.reconnectToken === 'tok-round', 'rematch converts the round credential into a lobby credential on capable servers', rematchCred);
+    ok(sr.hasStoredCredential() && hr.store.load()?.lobby === true, 'rematch persists the lobby credential for background/refresh');
+
+    // Abandon reconnect: fresh one-shot socket sends credential LeaveMessage immediately.
+    const ha = makeHarness();
+    const sa = ha.session;
+    sa.updateProfile({ name: '房主', colorId: 'grape' });
+    sa.createRoom();
+    const sockA = ha.sock;
+    sockA.open();
+    sockA.receive(capWelcome('p1', 'tok-abandon', 'p1'));
+    sockA.receive(capLobby(ha, { humans: [capMember('p1', '房主', true, false)] }));
+    sockA.serverClose(1006);
+    ok(sa.getViewState().connection === 'reconnecting', 'precondition: lobby reconnect active');
+    const socketsBeforeAbandon = ha.sockets.length;
+    sa.leaveRoom();
+    ok(sa.getViewState().phase === 'entry' && !sa.hasStoredCredential(), 'abandon reconnect returns to entry and clears local credential');
+    ok(ha.sockets.length === socketsBeforeAbandon + 1, 'abandon opens one temporary socket to release the server seat');
+    const releaseSock = ha.sock;
+    releaseSock.open();
+    const releaseLeave = releaseSock.lastSent('leave');
+    ok(releaseLeave && releaseLeave.roomId === 'K7M2QX' && releaseLeave.playerId === 'p1' && releaseLeave.reconnectToken === 'tok-abandon' && !('matchId' in releaseLeave), 'temporary release socket sends credential leaveRoom', releaseLeave);
+    releaseSock.receive({ type: 'left', protocolVersion: 1, roomId: 'K7M2QX' });
+    ok(releaseSock.readyState === 3, 'release socket closes after server confirms left');
+
+    // Reconnect terminal errors in lobby clear stored credential and return to entry.
+    const he = makeHarness();
+    const se = he.session;
+    se.updateProfile({ name: '房主', colorId: 'grape' });
+    se.createRoom();
+    const sockE = he.sock;
+    sockE.open();
+    sockE.receive(capWelcome('p1', 'tok-exp', 'p1'));
+    sockE.receive(capLobby(he, { humans: [capMember('p1', '房主', true, false)] }));
+    sockE.serverClose(1006);
+    he.advance(20);
+    he.tick();
+    he.sock.open();
+    he.sock.receive({ type: 'error', code: 'NOT_RECONNECTABLE', message: '房间尚未开局，掉线席位已释放，请重新加入' });
+    ok(se.getViewState().phase === 'entry' && se.getViewState().connection === 'idle' && se.getViewState().error.includes('席位已释放') && !se.hasStoredCredential() && he.store.load() === null, 'expired lobby reconnect returns to entry and clears credential', se.getViewState());
+  }
+
   console.log(`\nONLINE SESSION PASS — ${passed} checks`);
 } finally {
   await vite.close();

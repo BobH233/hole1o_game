@@ -336,7 +336,14 @@ try {
     await waitFor(() => A.session.getViewState().phase === 'lobby' && B.session.getViewState().phase === 'lobby', 'both back in lobby', 5000);
     ok(A.session.getViewState().room.code === code && A.session.getViewState().room.roundNumber === 2, '再来一局 keeps the room code and advances the round number', A.session.getViewState().room.roundNumber);
     ok(A.session.getViewState().room.members.every((m) => typeof m.ready === 'boolean' && !m.ready), 'rematch resets readiness');
-    ok(!A.session.hasStoredCredential() && !B.session.hasStoredCredential(), 'rematch clears the old round credential');
+    const rematchCredA = A.session.getCredential();
+    const rematchCredB = B.session.getCredential();
+    ok(
+      rematchCredA && rematchCredB && rematchCredA.lobby === true && rematchCredB.lobby === true &&
+        rematchCredA.matchId === '' && rematchCredB.matchId === '' && A.session.hasStoredCredential() && B.session.hasStoredCredential(),
+      'rematch replaces the old round credential with a lobby seat credential on both clients',
+      { a: rematchCredA, b: rematchCredB },
+    );
     // The original host A dropped in L3, so host ownership moved to B; A came back as a normal member.
     const lobbyAfter = A.session.getViewState().room;
     const hostIsB = lobbyAfter.hostId === bId;

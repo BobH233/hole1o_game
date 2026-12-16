@@ -1,5 +1,5 @@
 import path from 'node:path';
-import { COUNTDOWN_MS } from '../../shared/protocol';
+import { COUNTDOWN_MS, LOBBY_RECONNECT_HOST_MS, LOBBY_RECONNECT_MEMBER_MS } from '../../shared/protocol';
 
 export interface ServerConfig {
   port: number;
@@ -14,6 +14,9 @@ export interface ServerConfig {
   maxCatchupFrames: number;
   countdownMs: number;
   reconnectGraceMs: number;
+  /** 大厅/倒计时掉线保留席位：房主 3 分钟，普通成员短时。 */
+  lobbyReconnectHostMs: number;
+  lobbyReconnectMemberMs: number;
   endedTtlMs: number;
   lobbyIdleTtlMs: number;
   sweepIntervalMs: number;
@@ -46,6 +49,8 @@ export function loadConfigFromEnv(): ServerConfig {
     maxCatchupFrames: 8,
     countdownMs: COUNTDOWN_MS,
     reconnectGraceMs: 15000,
+    lobbyReconnectHostMs: envInt('LOBBY_RECONNECT_HOST_MS', LOBBY_RECONNECT_HOST_MS),
+    lobbyReconnectMemberMs: envInt('LOBBY_RECONNECT_MEMBER_MS', LOBBY_RECONNECT_MEMBER_MS),
     endedTtlMs: envInt('ENDED_TTL_MS', 10 * 60 * 1000),
     lobbyIdleTtlMs: envInt('LOBBY_IDLE_TTL_MS', 30 * 60 * 1000),
     sweepIntervalMs: 1000,
