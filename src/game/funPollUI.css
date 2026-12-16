@@ -1,0 +1,44 @@
+.fun-poll {
+  position: absolute;
+  top: calc(112px + env(safe-area-inset-top, 0px));
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(384px, calc(100% - 24px));
+  padding: 11px 12px 12px;
+  border-radius: 20px;
+  border: 2px solid #fff9e6;
+  background: linear-gradient(160deg, #393979f7, #1a2049fa);
+  box-shadow: 0 4px 0 #141942a6, 0 9px 20px #10163938;
+  color: white;
+  z-index: 32;
+  text-align: center;
+  pointer-events: none;
+}
+.fun-poll[hidden], .fun-poll.is-news :is(.fun-options, .fun-skip, .fun-time),
+.fun-poll:not(.is-news) .fun-broadcast { display: none; }
+.fun-poll strong { display: block; font: 700 16px/1.35 var(--font-body); padding: 0 32px; }
+.fun-poll button { pointer-events: auto; cursor: pointer; touch-action: manipulation; }
+.fun-time, .fun-skip { position: absolute; top: 0; width: 42px; line-height: 42px; }
+.fun-time { left: 0; font-size: 13px; color: #ffde7c; }
+.fun-skip { right: 0; color: white; background: none; padding: 0; border: 0; font-size: 23px; }
+.fun-options { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin-top: 10px; }
+.fun-options button {
+  padding: 5px 6px;
+  border-radius: 13px;
+  border: 0;
+  min-height: 42px;
+  background: #76eeea;
+  color: #192749;
+  box-shadow: inset 0 -3px #162c5d30;
+  font: 700 14px/1.2 var(--font-body);
+}
+.fun-options button + button { background: #ffda6e; }
+.fun-options button:active { transform: translateY(2px); }
+.fun-poll.is-news strong { display: none; }
+.fun-broadcast { font-size: 16px; line-height: 1.45; font-weight: 700; overflow-wrap: anywhere; }
+.fun-broadcast b { color: #ffe279; }
+@media (max-height: 490px) {
+  .fun-poll { top: calc(60px + env(safe-area-inset-top, 0px)); width: min(344px, 54vw); padding: 8px; }
+  .fun-poll strong { font-size: 14px; }
+  .fun-options { margin-top: 6px; }
+}

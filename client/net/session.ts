@@ -25,12 +25,14 @@ import {
   type MatchResult,
   type MatchView,
   type NetEvent,
+  type PartyMessage,
   type ReconnectMessage,
   type ResultMessage,
   type RoomState,
   type ServerMessage,
   type WelcomeMessage,
 } from '../../shared/protocol';
+import type { PartyAction, PartyGame, PartyState } from '../../shared/party';
 import type { SimEvent, SimState } from '../../src/game/sim/types';
 import type { LobbyController } from '../lobby/controller';
 import {
@@ -50,8 +52,10 @@ import {
 import { InputScheduler } from './input';
 import {
   LocalPredictor,
+  P04_SPEED_FACTOR,
   normalizeMove,
   type AuthoritativeMotion,
+  type MotionModifiers,
   type MoveInput,
   type PhysicsConfig,
   type PredictorDiagnostics,
@@ -237,6 +241,10 @@ export interface OnlineDisplayFrame {
   prediction: PredictorDiagnostics;
   remoteHoldingMs: number;
   interpDelayMs: number;
+  /** Authoritative party (friend-room minigame + penalty) state; omitted until first party message. */
+  party?: PartyState;
+  /** Estimated current server time (ms) for party timers/animations. */
+  partyNowMs?: number;
 }
 
 export interface OnlineRoundInfo {
@@ -266,6 +274,97 @@ export interface OnlineClientOptions {
   onPhaseChange?: (phase: OnlinePhase, result: OnlineResultView | null) => void;
   onRoundStart?: (info: OnlineRoundInfo) => void;
   onRoundEnd?: (result: OnlineResultView) => void;
+}
+
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function isValidPartyAction(action: unknown): action is PartyAction {
+  if (!action || typeof action !== 'object') return false;
+  const a = action as { type?: unknown; id?: unknown; choice?: unknown; target?: unknown };
+  if (typeof a.id !== 'string' || a.id.length === 0) return false;
+  if (a.type === 'poll') return a.choice === null || a.choice === 0 || a.choice === 1;
+  if (a.type === 'answer') return typeof a.choice === 'string';
+  if (a.type === 'target') return a.target === null || typeof a.target === 'string';
+  return false;
+}
+
+function isValidPartyState(v: unknown): v is PartyState {
+  if (!v || typeof v !== 'object') return false;
+  const s = v as Partial<PartyState>;
+  if (!Array.isArray(s.markers) || !Array.isArray(s.candies)) return false;
+  const q = s.funPrompt;
+  const news = s.funAnswer;
+  if (q && news) return false;
+  if (q && (typeof q.id !== 'string' || typeof q.prompt !== 'string' || !isFiniteNumber(q.untilTick) ||
+      !Array.isArray(q.choices) || q.choices.length !== 2 || !q.choices.every(v => typeof v === 'string'))) return false;
+  if (news && (typeof news.id !== 'string' || typeof news.name !== 'string' || typeof news.line !== 'string' || !isFiniteNumber(news.untilTick))) return false;
+  if (s.game !== undefined && s.game !== null) {
+    const g = s.game as Partial<PartyGame>;
+    if (!g || typeof g !== 'object') return false;
+    if (typeof g.id !== 'string' || typeof g.game !== 'string') return false;
+    if (!Array.isArray(g.players)) return false;
+    if (!g.question || typeof g.question !== 'object' || !Array.isArray(g.question.choices)) return false;
+    if (!isFiniteNumber(g.startMs) || !isFiniteNumber(g.openMs) || !isFiniteNumber(g.deadlineMs) || !isFiniteNumber(g.closeMs)) {
+      return false;
+    }
+  }
+  if (s.offer !== undefined && s.offer !== null) {
+    const o = s.offer;
+    if (!o || typeof o !== 'object' || typeof o.id !== 'string' || !Array.isArray(o.targets) || !isFiniteNumber(o.untilTick)) {
+      return false;
+    }
+  }
+  if (s.effect !== undefined && s.effect !== null) {
+    const e = s.effect;
+    if (
+      !e ||
+      typeof e !== 'object' ||
+      typeof e.id !== 'string' ||
+      typeof e.target !== 'string' ||
+      typeof e.kind !== 'string' ||
+      !isFiniteNumber(e.untilTick)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function clonePartyState(state: PartyState): PartyState {
+  const out: PartyState = {
+    markers: state.markers.map((m) => ({ ...m })),
+    candies: state.candies.map((c) => ({ ...c })),
+  };
+  if (state.game) {
+    const g = state.game;
+    const q = g.question;
+    out.game = {
+      ...g,
+      players: g.players.map((p) => ({ ...p })),
+      question: {
+        ...q,
+        choices: q.choices.map((c) => ({ ...c })),
+        ...(Array.isArray(q.items) ? { items: [...q.items] } : {}),
+        ...(Array.isArray(q.swaps) ? { swaps: q.swaps.map((sw) => [sw[0], sw[1]] as [number, number]) } : {}),
+        ...(Array.isArray(q.roads) ? { roads: q.roads.map((r) => ({ ...r })) } : {}),
+      },
+      ...(Array.isArray(g.results)
+        ? {
+            results: g.results.map((r) => ({
+              ...r,
+              ...(Array.isArray(r.dice) ? { dice: [...r.dice] } : {}),
+            })),
+          }
+        : {}),
+    };
+  }
+  if (state.funPrompt) out.funPrompt = { ...state.funPrompt, choices: [...state.funPrompt.choices] };
+  if (state.funAnswer) out.funAnswer = { ...state.funAnswer };
+  if (state.offer) out.offer = { ...state.offer, targets: [...state.offer.targets] };
+  if (state.effect) out.effect = { ...state.effect };
+  return out;
 }
 
 function defaultMonotonicNow(): number {
@@ -328,6 +427,21 @@ export class OnlineSession implements LobbyController {
   private pageActive = true;
   private lastTickAt = 0;
   private lastRttUiAt = -Infinity;
+
+  // Party state (friend-room minigames + penalties)
+  private party: PartyState | null = null;
+  /** Estimated server time (ms) at partyRecvAt, derived from serverMs + RTT/2. */
+  private partyAnchorServerMs = 0;
+  /** Local monotonic receive time of the latest accepted party message. */
+  private partyRecvAt = 0;
+  private partyLastTick = -Infinity;
+  private partyLastServerMs = -Infinity;
+  /** True while a minigame is active: world tick, local prediction and movement input are frozen. */
+  private partyFrozen = false;
+  /** Tick of a full snapshot accepted while the minigame pause was active. */
+  private partyFullTickDuringPause: number | null = null;
+  /** Same-tick recovery full expected right after the server resumes from a minigame. */
+  private partyResumeExpectedTick: number | null = null;
 
   // Connection / reconnect
   private pendingCommand: ClientMessage | null = null;
@@ -549,6 +663,7 @@ export class OnlineSession implements LobbyController {
     this.lastFullMatchId = null;
     this.room = null;
     const now = this.now();
+    this.clearPartyState(now);
     this.reconnectActive = true;
     this.reconnectDeadlineMono = now + RECONNECT_GRACE_MS;
     this.reconnectNextAttemptAt = now;
@@ -588,6 +703,12 @@ export class OnlineSession implements LobbyController {
    * Only sampled at ≤20 Hz while the round is live and input is enabled.
    */
   setMoveInput(moveX: number, moveZ: number): void {
+    if (this.partyFrozen) {
+      // Minigame pause: freeze movement input and never store stale intent for after resume.
+      this.inputRaw = { x: 0, z: 0 };
+      this.predictor.setCurrentInput(0, 0);
+      return;
+    }
     const n = normalizeMove(moveX, moveZ);
     const prev = this.inputRaw;
     const changed = n.x !== prev.x || n.z !== prev.z;
@@ -635,6 +756,26 @@ export class OnlineSession implements LobbyController {
 
   getPredictionDiagnostics(): PredictorDiagnostics {
     return this.predictor.getDiagnostics();
+  }
+
+  /**
+   * Sends a minigame answer or penalty target choice for the current party state.
+   * Returns false when there is no live party state / connection or the action is malformed.
+   */
+  sendPartyAction(action: PartyAction): boolean {
+    if (this.destroyed) return false;
+    const view = this.view;
+    if (!view || this.reconnectActive || !this.transport.isOpen) return false;
+    if (this.state.phase !== 'playing' || view.phase !== 'playing' || this.pendingEnded) return false;
+    if (!this.party) return false;
+    if (!isValidPartyAction(action)) return false;
+    return this.transport.send({
+      type: 'partyAction',
+      protocolVersion: PROTOCOL_VERSION,
+      roomId: view.roomId,
+      matchId: view.matchId,
+      action,
+    });
   }
 
   /** RTT belongs to the currently open transport connection only (never a dropped connection). */
@@ -720,6 +861,7 @@ export class OnlineSession implements LobbyController {
     this.pendingSimEvents = [];
     this.pendingRawEvents = [];
 
+    const party = this.party;
     return {
       roundId: view.matchId,
       tick: view.tick,
@@ -739,6 +881,12 @@ export class OnlineSession implements LobbyController {
       prediction: this.predictor.getDiagnostics(),
       remoteHoldingMs,
       interpDelayMs: this.interpDelayMs,
+      ...(party
+        ? {
+            party,
+            partyNowMs: this.partyAnchorServerMs + (nowMs - this.partyRecvAt),
+          }
+        : {}),
     };
   }
 
@@ -780,7 +928,7 @@ export class OnlineSession implements LobbyController {
     // Input sampling (≤20 Hz) + prediction smoothing.
     if (this.view) {
       this.updateInputActivity(now);
-      if (this.scheduler.isActive) {
+      if (!this.partyFrozen && this.scheduler.isActive) {
         const n = normalizeMove(this.inputRaw.x, this.inputRaw.z);
         this.scheduler.setDirection(n.x, n.z);
         this.predictor.setCurrentInput(n.x, n.z);
@@ -839,6 +987,7 @@ export class OnlineSession implements LobbyController {
     this.view = null;
     this.resultView = null;
     this.rematchPending = false;
+    this.clearPartyState(this.now());
     this.pendingCommand = command;
     this.pendingPurpose = 'entry';
     this.entryTimeoutAt = this.now() + ENTRY_TIMEOUT_MS;
@@ -909,6 +1058,9 @@ export class OnlineSession implements LobbyController {
         break;
       case 'left':
         this.handleLeft(message, now);
+        break;
+      case 'party':
+        this.handleParty(message, now);
         break;
       default:
         break;
@@ -1135,7 +1287,13 @@ export class OnlineSession implements LobbyController {
       if (!view) return null;
       if (full.roomId !== view.roomId || full.matchId !== view.matchId) return null;
       if (full.you.playerId !== view.you.playerId) return null;
-      if (full.tick <= view.tick) return null; // never regress to an older/duplicate full of this round
+      if (full.tick < view.tick) return null; // never regress to an older full of this round
+      if (full.tick === view.tick) {
+        // The server freezes tick during a minigame and syncs recovery with a full snapshot
+        // at the same frozen tick (before/after the party message without the game).
+        const sameTickAllowed = this.partyFrozen || this.partyResumeExpectedTick === full.tick;
+        if (!sameTickAllowed) return null;
+      }
       return 'recover';
     }
 
@@ -1153,6 +1311,109 @@ export class OnlineSession implements LobbyController {
     // lobby / entry: no running round exists; only an explicit reconnect/restore may install a full,
     // and that case was handled above. Everything else is an old snapshot (e.g. from the last round).
     return null;
+  }
+
+  private selfPenaltyModifiers(): MotionModifiers {
+    const view = this.view;
+    const effect = this.party?.effect;
+    if (!view || !effect || effect.target !== view.you.playerId) return { rooted: false, speedFactor: undefined };
+    // untilTick is exclusive (same convention as boostUntil/magnetUntil): the next predicted
+    // frame is view.tick + 1.
+    if (view.tick + 1 >= effect.untilTick) return { rooted: false, speedFactor: undefined };
+    if (effect.kind === 'P02') return { rooted: true, speedFactor: undefined };
+    if (effect.kind === 'P04') return { rooted: false, speedFactor: P04_SPEED_FACTOR };
+    return { rooted: false, speedFactor: undefined };
+  }
+
+  private freezePartyWorld(now: number): void {
+    this.partyFrozen = true;
+    this.partyFullTickDuringPause = null;
+    this.partyResumeExpectedTick = null;
+    this.inputRaw = { x: 0, z: 0 };
+    // Drop local movement scheduling without emitting any movement input.
+    this.scheduler.deactivate();
+    this.predictor.setCurrentInput(0, 0);
+    this.predictor.clearPending();
+    // Snap prediction onto the frozen authoritative frame, then freeze extrapolation/offset decay.
+    this.reconcilePredictor(undefined, true);
+    this.predictor.setFrozen(true, now);
+  }
+
+  private unfreezePartyWorld(now: number): void {
+    if (!this.partyFrozen) return;
+    this.partyFrozen = false;
+    this.inputRaw = { x: 0, z: 0 };
+    this.scheduler.deactivate();
+    this.predictor.setCurrentInput(0, 0);
+    this.predictor.clearPending();
+    this.predictor.setFrozen(false, now);
+    const fullDuringPause = this.partyFullTickDuringPause;
+    this.partyFullTickDuringPause = null;
+    const tick = this.view?.tick ?? null;
+    // The server resumes with a party message (without game) followed/preceded by a full snapshot
+    // at the same frozen tick; accept that full snapshot as the resume recovery.
+    this.partyResumeExpectedTick = fullDuringPause !== null && fullDuringPause === tick ? null : tick;
+    this.predictor.setModifiers(this.selfPenaltyModifiers());
+    this.updateInputActivity(now);
+  }
+
+  private clearPartyState(now?: number): void {
+    const wasFrozen = this.partyFrozen;
+    this.party = null;
+    this.partyAnchorServerMs = 0;
+    this.partyRecvAt = 0;
+    this.partyLastTick = -Infinity;
+    this.partyLastServerMs = -Infinity;
+    this.partyFrozen = false;
+    this.partyFullTickDuringPause = null;
+    this.partyResumeExpectedTick = null;
+    this.predictor.setFrozen(false, now);
+    if (wasFrozen) {
+      this.inputRaw = { x: 0, z: 0 };
+      this.scheduler.deactivate();
+      this.predictor.setCurrentInput(0, 0);
+    }
+  }
+
+  private handleParty(msg: PartyMessage, now: number): void {
+    if (!msg || typeof msg !== 'object') return;
+    if (msg.protocolVersion !== PROTOCOL_VERSION) {
+      this.fatalProtocol();
+      return;
+    }
+    if (
+      typeof msg.roomId !== 'string' ||
+      typeof msg.matchId !== 'string' ||
+      !isFiniteNumber(msg.tick) ||
+      !isFiniteNumber(msg.serverMs) ||
+      !isValidPartyState(msg.state)
+    ) {
+      return;
+    }
+    const view = this.view;
+    if (!view || this.reconnectActive) return;
+    if (this.state.phase !== 'playing' || view.phase !== 'playing' || this.pendingEnded) return;
+    if (msg.roomId !== view.roomId || msg.matchId !== view.matchId) return;
+    if (msg.tick < view.tick) return; // stale relative to the authoritative snapshot
+    if (msg.tick < this.partyLastTick) return;
+    if (msg.tick === this.partyLastTick && msg.serverMs < this.partyLastServerMs) return;
+
+    const prevHadGame = this.party?.game != null;
+    const state = clonePartyState(msg.state);
+    const hasGame = state.game != null;
+    this.party = state;
+    const rtt = this.connectionRttMs();
+    this.partyAnchorServerMs = msg.serverMs + (rtt !== null ? rtt / 2 : 0);
+    this.partyRecvAt = now;
+    this.partyLastTick = msg.tick;
+    this.partyLastServerMs = msg.serverMs;
+
+    if (!prevHadGame && hasGame) {
+      this.freezePartyWorld(now);
+    } else if (prevHadGame && !hasGame) {
+      this.unfreezePartyWorld(now);
+    }
+    this.predictor.setModifiers(this.selfPenaltyModifiers());
   }
 
   private handleFull(full: FullSnapshot, now: number): void {
@@ -1190,6 +1451,9 @@ export class OnlineSession implements LobbyController {
 
     const isNewMatch = category === 'new' || (category === 'reconnect' && full.matchId !== this.lastFullMatchId);
     const sameSeatRecovery = category === 'recover';
+    if (this.partyFrozen && sameSeatRecovery) this.partyFullTickDuringPause = full.tick;
+    if (isNewMatch || wasReconnecting) this.clearPartyState(now);
+    if (sameSeatRecovery) this.partyResumeExpectedTick = null;
     if (this.roomRoundNumber < 1) this.roomRoundNumber = Math.max(1, this.credential?.roundNumber ?? 1);
     if (isNewMatch) this.roomRoundNumber = Math.max(1, this.roomRoundNumber);
     this.lastFullMatchId = full.matchId;
@@ -1237,6 +1501,7 @@ export class OnlineSession implements LobbyController {
       this.reconcilePredictor(full.you.lastProcessedSeq, true);
     } else {
       // New round / reconnect / restore: new connection baseline → reset seq to 1 and drop pending inputs.
+      this.predictor.setFrozen(false, now);
       this.predictor.clearPending();
       this.scheduler.deactivate();
       this.scheduler.resetSequence();
@@ -1308,6 +1573,9 @@ export class OnlineSession implements LobbyController {
     }
 
     this.view = res.view;
+    if (this.partyResumeExpectedTick !== null && res.view.tick > this.partyResumeExpectedTick) {
+      this.partyResumeExpectedTick = null;
+    }
     this.feedTracksOnDelta(prevView, delta, now);
 
     if (res.events.length > 0) {
@@ -1435,6 +1703,7 @@ export class OnlineSession implements LobbyController {
 
   private resetRoundState(): void {
     this.lobbyFailure = null;
+    this.clearPartyState();
     this.view = null;
     this.resultView = null;
     this.rematchPending = false;
@@ -1471,6 +1740,7 @@ export class OnlineSession implements LobbyController {
 
     this.pendingEnded = false;
     this.stopSampling(now);
+    this.clearPartyState(now);
     if (view && (view.phase !== 'ended' || view.result === null)) {
       this.view = { ...view, phase: 'ended', result };
     }
@@ -1504,6 +1774,7 @@ export class OnlineSession implements LobbyController {
         : ackOverride === undefined && typeof mapAck === 'number' && Number.isFinite(mapAck)
           ? mapAck
           : prevAck;
+    const modifiers = this.selfPenaltyModifiers();
     const auth: AuthoritativeMotion = {
       roundId: view.matchId,
       tick: view.tick,
@@ -1517,6 +1788,8 @@ export class OnlineSession implements LobbyController {
       alive: h.alive,
       // Spectators have no local control: follow the authoritative AI seat directly.
       snap: snap || this.spectator,
+      rooted: modifiers.rooted,
+      speedFactor: modifiers.speedFactor,
     };
     this.predictor.reconcile(auth);
   }
@@ -1615,6 +1888,7 @@ export class OnlineSession implements LobbyController {
   // -------------------------------------------------------------------------
 
   private sendInput(input: MoveInput, now: number): boolean {
+    if (this.partyFrozen) return false;
     const view = this.view;
     if (!view) return false;
     const msg: InputMessage = {
@@ -1632,8 +1906,13 @@ export class OnlineSession implements LobbyController {
 
   private stopSampling(now: number): void {
     if (this.scheduler.isActive) {
-      const msg = this.scheduler.stop(now);
-      if (msg) this.sendInput(msg.input, now);
+      if (this.partyFrozen) {
+        // Paused minigame: drop the scheduler silently; no movement input may be sent before resume.
+        this.scheduler.deactivate();
+      } else {
+        const msg = this.scheduler.stop(now);
+        if (msg) this.sendInput(msg.input, now);
+      }
     }
     this.predictor.setCurrentInput(0, 0);
   }
@@ -1646,6 +1925,7 @@ export class OnlineSession implements LobbyController {
       view !== null &&
       view.phase === 'playing' &&
       !this.pendingEnded &&
+      !this.partyFrozen &&
       this.state.connection === 'connected' &&
       !this.reconnectActive &&
       !this.spectator &&
@@ -1681,6 +1961,7 @@ export class OnlineSession implements LobbyController {
     this.pendingPurpose = null;
     this.pendingEnded = false;
     this.stopSampling(now);
+    this.clearPartyState(now);
     this.scheduler.deactivate();
     this.inputRaw = { x: 0, z: 0 };
     this.state = {

@@ -4,6 +4,10 @@ import '@fontsource/fredoka/latin-600.css';
 import '@fontsource/fredoka/latin-700.css';
 import './style.css';
 
+import { FunPollUI } from './game/funPollUI';
+import { PartyGameUI } from './game/partyGameUI';
+import { PenaltyUI } from './game/penaltyUI';
+import { PartyMarkers } from './game/render/partyMarkers';
 import { AudioEngine } from './game/audio';
 import { InputController } from './game/input';
 import {
@@ -198,6 +202,13 @@ async function boot(): Promise<void> {
     onRoundStart: (info) => handleOnlineRoundStart(info),
     onRoundEnd: (result) => handleOnlineRoundEnd(result),
   });
+  const polls = new FunPollUI(appEl, action => online.sendPartyAction(action));
+  const partyGame = new PartyGameUI(appEl, action => online.sendPartyAction(action));
+  const penaltyUi = new PenaltyUI(appEl, action => online.sendPartyAction(action));
+  const partyMarkers = new PartyMarkers(renderer.scene);
+  let partyPaused = false;
+  let lastMarkerId = '';
+  let disguised = false;
   const lobby = new LobbyUI({
     controller: online,
     container: appEl,
@@ -371,7 +382,7 @@ async function boot(): Promise<void> {
 
   /** True only when the live online round accepts local movement from this client. */
   function onlineControlsDesired(frame: OnlineDisplayFrame | null): boolean {
-    if (!onlineInLiveUi || onlinePauseOpen || !frame) return false;
+    if (!onlineInLiveUi || onlinePauseOpen || !frame || frame.party?.game) return false;
     if (frame.phase !== 'playing' || frame.spectator) return false;
     const view = online.getViewState();
     if (view.phase !== 'playing' || view.connection !== 'connected') return false;
@@ -416,6 +427,14 @@ async function boot(): Promise<void> {
 
   /** Return the main flow to the single-player menu backdrop (lobby overlay stays if onlineOpen). */
   function leaveOnlineToMenu(): void {
+    partyPaused = false;
+    lastMarkerId = '';
+    disguised = false;
+    minimap.setFog(false);
+    partyMarkers.sync(undefined, 0);
+    polls.update(undefined, 0);
+    partyGame.update(undefined, '', 0);
+    penaltyUi.update(undefined, '', 0, []);
     const wasOnline = onlineInLiveUi || onlineUiMatchId !== null || onlinePauseOpen;
     onlinePauseOpen = false;
     onlineInLiveUi = false;
@@ -505,7 +524,7 @@ async function boot(): Promise<void> {
   }
 
   function openOnlinePause(): void {
-    if (onlinePauseOpen || !onlineInLiveUi) return;
+    if (partyPaused || onlinePauseOpen || !onlineInLiveUi) return;
     const view = online.getViewState();
     const av = online.getAuthoritativeView();
     if (view.phase !== 'playing' || view.connection !== 'connected' || !av || av.phase !== 'playing') return;
@@ -626,10 +645,30 @@ async function boot(): Promise<void> {
     // First live frame of a match / reconnect: ensure HUD, input and audio are attached.
     if (!ended && onlineLiveUiMatchId !== frame.roundId) beginOnlineLiveUi(frame);
 
+    const party = ended ? undefined : frame.party;
+    partyPaused = !!party?.game;
+    if (partyPaused && onlinePauseOpen) closeOnlinePause(false, false);
+    const selfId = frame.selfHoleId;
+    const effect = party?.effect?.target === selfId && frame.tick < party.effect.untilTick && !frame.spectator ? party.effect.kind : null;
+    const fog = effect === 'P08';
+    minimap.setFog(fog);
+    polls.update(onlinePauseOpen ? undefined : party, frame.tick);
+    partyGame.update(party?.game, selfId, frame.partyNowMs ?? 0);
+    penaltyUi.update(onlinePauseOpen || frame.spectator ? undefined : party, selfId, frame.tick, frame.seats);
+    partyMarkers.sync(party, frame.tick);
+    const marker = party?.markers.at(-1);
+    if (marker && marker.id !== lastMarkerId && !frame.spectator && !partyPaused) {
+      lastMarkerId = marker.id;
+      ui.toast(marker.kind === 'game' ? '彩骰出现 · 吞下开启小游戏' : '捣蛋礼盒出现', 'gold', 1800);
+    }
     const controlsActive = onlineControlsDesired(frame);
     setOnlineControlsActive(controlsActive);
 
-    renderer.sync(frame.sim, frame.events, ended ? 0 : dt, dt);
+    renderer.sync(frame.sim, frame.events, ended || partyPaused ? 0 : dt, partyPaused ? 0 : dt);
+    if (disguised || effect === 'P10') {
+      disguised = effect === 'P10';
+      for (const h of frame.sim.holes) renderer.getHoleView(h.id)?.setBoxDisguise(disguised && h.id !== selfId);
+    }
     renderer.setOnlineGoldPreview(!ended && !frame.goldActive ? frame.goldPreview : null);
     renderer.render();
 
@@ -661,7 +700,7 @@ async function boot(): Promise<void> {
         spectator: frame.spectator,
       });
       syncOnlineMinimap(frame, layout, now);
-      syncNearbyMarkers(frame);
+      syncNearbyMarkers(fog || partyPaused ? null : frame);
       audio.tick();
       adaptQuality(dt);
     }

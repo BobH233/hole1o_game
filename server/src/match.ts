@@ -55,6 +55,20 @@ import {
   isSmallPropDef,
   type SupplyStats,
 } from './supply';
+import {
+  P04_SPEED_FACTOR,
+  P04_TURN_MIN_COS,
+  P07_CLEAR_ITEMS,
+  P09_CANDY_DURATION_FRAMES,
+  P09_CANDY_SCORE,
+  P09_DISTANCE_PER_CANDY,
+  P09_MAX_CANDIES,
+  PENALTY_DURATION_FRAMES,
+  isP07AllowedProp,
+  isPenaltyId,
+  type PenaltyEffectRuntime,
+} from './penalties';
+import type { Candy, PartyResult, PenaltyEffect, PenaltyId } from '../../shared/party';
 import type {
   DeltaMessage,
   EntityDef,
@@ -136,6 +150,8 @@ export interface MatchSeat extends Omit<MatchSeatConfig, 'ai'> {
   inputDz: number;
   /** 被吞前半径，用于 T+60 复活计算。 */
   deathR: number;
+  /** 小游戏结算时等待复活者暂存的复活半径（复活时优先使用并清空）。 */
+  pendingPartyRespawnR: number | null;
   ai: AIState | null;
   // 运行时洞状态
   x: number;
@@ -328,6 +344,9 @@ export class Match {
   private readonly goldSpawns: GoldSpawnDef[];
   private readonly supply: SupplyManager;
   private rngState: number;
+  private penaltyEffect: PenaltyEffectRuntime | null = null;
+  private penaltyCandies: Candy[] = [];
+  private nextCandySeq = 0;
 
   constructor(opts: MatchOptions) {
     if (opts.seats.length < MIN_ROOM_HUMANS || opts.seats.length > MAX_MATCH_SEATS) {
@@ -433,6 +452,7 @@ export class Match {
         inputDx: 0,
         inputDz: 0,
         deathR: 0,
+        pendingPartyRespawnR: null,
         ai: aiControlled ? this.makeAI(isHuman, cfg.ai, sp.x, sp.z) : null,
         x: sp.x,
         z: sp.z,
@@ -593,6 +613,7 @@ export class Match {
         s.inputDz = 0;
         s.vx = 0;
         s.vz = 0;
+        this.clearPenaltyForSeatIndex(s.index);
         s.ai = this.makeAI(s.isHuman, undefined, s.x, s.z);
         taken.push(s.index);
       }
@@ -613,6 +634,7 @@ export class Match {
     s.inputDz = 0;
     s.vx = 0;
     s.vz = 0;
+    this.clearPenaltyForSeatIndex(s.index);
     s.ai = this.makeAI(s.isHuman, undefined, s.x, s.z);
     return true;
   }
@@ -635,6 +657,250 @@ export class Match {
     s.vx = 0;
     s.vz = 0;
     return { control: true, spectator: false };
+  }
+
+  // -------------------------------------------------------------------------
+  // 多人限定惩罚道具 / 小游戏分数体型结算（由服务器接入）
+  // -------------------------------------------------------------------------
+
+  /**
+   * 施加一次惩罚效果（P01/P02/P04/P07/P08/P09/P10）。
+   * - 仅可选择存活、未离开、非 AI、无护盾且当前无效果的真人目标。
+   * - frame 为服务器当前帧号；效果从下一个未处理帧开始计时，重连保留。
+   * - 成功返回 true；非法目标、已有效果或未知类型返回 false（不产生部分修改）。
+   */
+  applyPenalty(id: string, kind: PenaltyId, target: string, frame: number): boolean {
+    if (this.phase !== 'playing') return false;
+    if (typeof id !== 'string' || id.length === 0) return false;
+    if (!isPenaltyId(kind)) return false;
+    if (typeof target !== 'string' || target.length === 0) return false;
+    if (!Number.isFinite(frame)) return false;
+    const startFrame = Math.max(Math.floor(frame), this.tick + 1);
+    if (this.penaltyEffect) {
+      const existingTarget = this.seats[this.penaltyEffect.targetIndex];
+      if (
+        startFrame >= this.penaltyEffect.untilTick ||
+        !existingTarget ||
+        !existingTarget.alive ||
+        !existingTarget.isHuman ||
+        existingTarget.aiControlled
+      ) {
+        this.penaltyEffect = null;
+      } else {
+        return false;
+      }
+    }
+    const seat = this.seats.find((s) => s.playerId === target);
+    if (!seat) return false;
+    if (!seat.isHuman || seat.aiControlled || !seat.alive) return false;
+    if (startFrame < seat.shieldUntil) return false;
+    const duration = PENALTY_DURATION_FRAMES[kind];
+    const eff: PenaltyEffectRuntime = {
+      id,
+      kind,
+      target,
+      targetIndex: seat.index,
+      untilTick: startFrame + duration,
+    };
+    if (kind === 'P07') eff.progress = 0;
+    if (kind === 'P04') {
+      const dir = this.penaltyDirectionBaseline(seat, startFrame);
+      if (dir) {
+        eff.turnDirX = dir.x;
+        eff.turnDirZ = dir.z;
+      }
+    }
+    if (kind === 'P09') {
+      eff.distance = 0;
+      eff.spawned = 0;
+    }
+    this.penaltyEffect = eff;
+    return true;
+  }
+
+  /** 当前惩罚效果与场上糖果快照（返回副本，调用方修改不会影响权威状态）。 */
+  penaltyState(): { effect?: PenaltyEffect; candies: Candy[] } {
+    this.prunePenalties(this.tick);
+    const out: { effect?: PenaltyEffect; candies: Candy[] } = {
+      candies: this.penaltyCandies.map((c) => ({ ...c })),
+    };
+    const e = this.penaltyEffect;
+    if (e) {
+      const effect: PenaltyEffect = {
+        id: e.id,
+        kind: e.kind,
+        target: e.target,
+        untilTick: e.untilTick,
+      };
+      if (e.progress !== undefined) effect.progress = e.progress;
+      out.effect = effect;
+    }
+    return out;
+  }
+
+  /**
+   * 原子应用小游戏结算：先完成所有分数与半径计算，再统一提交。
+   * 存活者立即更新半径；等待复活者暂存以复活半径为基础缩放后的半径，复活时应用。
+   */
+  applyPartyResults(results: PartyResult[], scale: (r: number, delta: number) => number): void {
+    if (!Array.isArray(results)) return;
+    interface PendingUpdate {
+      seat: MatchSeat;
+      delta: number;
+      nextR: number;
+    }
+    const bySeat = new Map<number, { seat: MatchSeat; deltas: number[] }>();
+    for (const result of results) {
+      if (!result || typeof result.playerId !== 'string') continue;
+      const seat = this.seats.find((s) => s.playerId === result.playerId);
+      if (!seat) continue;
+      if (typeof result.delta !== 'number' || !Number.isFinite(result.delta)) continue;
+      const entry = bySeat.get(seat.index);
+      if (entry) entry.deltas.push(result.delta);
+      else bySeat.set(seat.index, { seat, deltas: [result.delta] });
+    }
+    const pending: PendingUpdate[] = [];
+    for (const { seat, deltas } of bySeat.values()) {
+      let delta = 0;
+      for (const d of deltas) delta += d;
+      let nextR = seat.alive
+        ? seat.r
+        : seat.pendingPartyRespawnR ?? this.respawnBaseRadius(seat.deathR);
+      for (const d of deltas) nextR = scale(nextR, d);
+      pending.push({ seat, delta, nextR });
+    }
+    for (const { seat, delta, nextR } of pending) {
+      seat.score += delta;
+      if (seat.alive) {
+        seat.r = nextR;
+        seat.level = levelForRadius(nextR);
+      } else seat.pendingPartyRespawnR = nextR;
+    }
+  }
+
+  /** 小游戏暂停/恢复时清空所有席位的输入方向与移动遗留，不改体型和任何计时。 */
+  stopPartyMovement(): void {
+    for (const s of this.seats) {
+      s.inputDx = 0;
+      s.inputDz = 0;
+      s.lastInputFrame = null;
+      s.vx = 0;
+      s.vz = 0;
+      if (s.ai) s.ai.pushing = false;
+    }
+  }
+
+  private penaltyDirectionBaseline(seat: MatchSeat, frame: number): { x: number; z: number } | null {
+    if (
+      seat.lastInputFrame !== null &&
+      frame >= seat.lastInputFrame &&
+      frame <= seat.lastInputFrame + INPUT_TTL_FRAMES - 1
+    ) {
+      const len = Math.hypot(seat.inputDx, seat.inputDz);
+      if (len > MOVE_MODEL.stopDeadzone) return { x: seat.inputDx / len, z: seat.inputDz / len };
+    }
+    const speed = Math.hypot(seat.vx, seat.vz);
+    if (speed > MOVE_MODEL.stopDeadzone) return { x: seat.vx / speed, z: seat.vz / speed };
+    return null;
+  }
+
+  private seatPenaltyKind(seatIndex: number): PenaltyId | null {
+    const e = this.penaltyEffect;
+    return e && e.targetIndex === seatIndex ? e.kind : null;
+  }
+
+  private clearPenaltyForSeatIndex(index: number): void {
+    if (this.penaltyEffect && this.penaltyEffect.targetIndex === index) this.penaltyEffect = null;
+  }
+
+  private prunePenalties(frame: number): void {
+    const e = this.penaltyEffect;
+    if (e) {
+      const target = this.seats[e.targetIndex];
+      if (
+        frame >= e.untilTick ||
+        !target ||
+        !target.alive ||
+        !target.isHuman ||
+        target.aiControlled
+      ) {
+        this.penaltyEffect = null;
+      }
+    }
+    if (this.penaltyCandies.length > 0) {
+      this.penaltyCandies = this.penaltyCandies.filter((c) => frame < c.untilTick);
+    }
+  }
+
+  private tryCancelP04(eff: PenaltyEffectRuntime, dx: number, dz: number): boolean {
+    const len = Math.hypot(dx, dz);
+    if (len <= MOVE_MODEL.stopDeadzone) return false;
+    const nx = dx / len;
+    const nz = dz / len;
+    if (eff.turnDirX === undefined || eff.turnDirZ === undefined) {
+      eff.turnDirX = nx;
+      eff.turnDirZ = nz;
+      return false;
+    }
+    const dot = eff.turnDirX * nx + eff.turnDirZ * nz;
+    if (dot <= P04_TURN_MIN_COS) {
+      if (this.penaltyEffect === eff) this.penaltyEffect = null;
+      return true;
+    }
+    return false;
+  }
+
+  private advanceP09(eff: PenaltyEffectRuntime, seat: MatchSeat, frame: number, moved: number): void {
+    if (!(moved > 0) || eff.kind !== 'P09') return;
+    eff.distance = (eff.distance ?? 0) + moved;
+    while (eff.distance >= P09_DISTANCE_PER_CANDY - EPS && (eff.spawned ?? 0) < P09_MAX_CANDIES) {
+      eff.distance -= P09_DISTANCE_PER_CANDY;
+      if (eff.distance < 0) eff.distance = 0;
+      eff.spawned = (eff.spawned ?? 0) + 1;
+      const id = `candy_${this.nextCandySeq++}`;
+      this.penaltyCandies.push({
+        id,
+        owner: eff.target,
+        x: seat.x,
+        z: seat.z,
+        untilTick: frame + P09_CANDY_DURATION_FRAMES,
+      });
+    }
+  }
+
+  private eatPenaltyCandies(survivors: MatchSeat[], r0: number[]): void {
+    if (this.penaltyCandies.length === 0) return;
+    const remaining: Candy[] = [];
+    for (const candy of this.penaltyCandies) {
+      let winner: MatchSeat | null = null;
+      let bestD = Infinity;
+      for (const s of survivors) {
+        if (!s.alive || s.playerId === candy.owner) continue;
+        if (!s.isHuman || s.aiControlled || s.offline) continue;
+        if (this.seatPenaltyKind(s.index) === 'P07') continue;
+        const reach = r0[s.index] + EPS;
+        const dx = candy.x - s.x;
+        const dz = candy.z - s.z;
+        if (Math.abs(dx) > reach + DIST_PREFILTER_MARGIN || Math.abs(dz) > reach + DIST_PREFILTER_MARGIN) continue;
+        const d = Math.hypot(dx, dz);
+        if (d > reach) continue;
+        if (!winner || d < bestD - EPS || (Math.abs(d - bestD) <= EPS && s.index < winner.index)) {
+          winner = s;
+          bestD = d;
+        }
+      }
+      if (winner) {
+        // 每颗固定 5 分：不受连击/双倍倍率影响，不增加体型与吞食计数。
+        winner.score += P09_CANDY_SCORE;
+      } else {
+        remaining.push(candy);
+      }
+    }
+    this.penaltyCandies = remaining;
+  }
+
+  private respawnBaseRadius(deathR: number): number {
+    return Math.min(MAX_RADIUS, Math.max(NET_START_RADIUS, deathR * RESPAWN_RADIUS_FACTOR));
   }
 
   // -------------------------------------------------------------------------
@@ -668,6 +934,7 @@ export class Match {
     }
 
     // 1. 帧初到期：道具/连击/复活/再生/金箱事件
+    this.prunePenalties(frame);
     for (const s of this.seats) {
       for (const p of PICKUP_TYPES) {
         const key = PICKUP_UNTIL_KEY[p];
@@ -779,6 +1046,15 @@ export class Match {
         s.vz = 0;
         continue;
       }
+      let penaltyKind = this.seatPenaltyKind(s.index);
+      if (penaltyKind === 'P02') {
+        // 定身：立即止动且本帧不积分位移。
+        s.vx = 0;
+        s.vz = 0;
+        continue;
+      }
+      const prevX = s.x;
+      const prevZ = s.z;
       if (s.aiControlled) {
         this.stepAIMovement(s, frame, r0[s.index]);
       } else {
@@ -793,8 +1069,15 @@ export class Match {
           s.vx = 0;
           s.vz = 0;
         }
+        if (penaltyKind === 'P04' && this.penaltyEffect) {
+          if (this.tryCancelP04(this.penaltyEffect, dx, dz)) penaltyKind = null;
+        }
         const moving = Math.hypot(dx, dz) > MOVE_MODEL.stopDeadzone;
         const target = targetVelocityFor(r0[s.index], boostActive[s.index], { x: dx, z: dz });
+        if (penaltyKind === 'P04') {
+          target.vx *= P04_SPEED_FACTOR;
+          target.vz *= P04_SPEED_FACTOR;
+        }
         const maxDelta = (moving ? MOVE_MODEL.accel : MOVE_MODEL.decel) * DT;
         const v = approachVelocity(s.vx, s.vz, target.vx, target.vz, maxDelta);
         s.vx = v.vx;
@@ -804,6 +1087,10 @@ export class Match {
       s.z += s.vz * DT;
       s.x = clamp(s.x, this.bounds.minX, this.bounds.maxX);
       s.z = clamp(s.z, this.bounds.minZ, this.bounds.maxZ);
+      if (penaltyKind === 'P09' && this.penaltyEffect && this.penaltyEffect.kind === 'P09') {
+        const moved = Math.hypot(s.x - prevX, s.z - prevZ);
+        this.advanceP09(this.penaltyEffect, s, frame, moved);
+      }
     }
     // AI 卡住检测（移动与推出后）
     for (const s of this.seats) {
@@ -819,6 +1106,7 @@ export class Match {
     const aliveSet = new Set<MatchSeat>(this.seats.filter((s) => s.alive));
     const canEat = (eater: MatchSeat, victim: MatchSeat): boolean => {
       if (eater === victim || !aliveSet.has(eater) || !aliveSet.has(victim)) return false;
+      if (this.seatPenaltyKind(eater.index) === 'P07') return false;
       if (protected0[eater.index] || protected0[victim.index]) return false;
       if (r0[eater.index] + EPS < r0[victim.index] * HOLE_EAT_RATIO) return false;
       const d = Math.hypot(victim.x - eater.x, victim.z - eater.z);
@@ -892,6 +1180,7 @@ export class Match {
       if (def.kind === 'gold') {
         if (!this.goldActive || frame < GOLD_SPAWN_FRAME) continue;
         for (const s of survivors) {
+          if (this.seatPenaltyKind(s.index) === 'P07') continue;
           const dx = st.x - s.x;
           const dz = st.z - s.z;
           const limit = r0[s.index] + EPS;
@@ -902,6 +1191,7 @@ export class Match {
       } else {
         for (const s of survivors) {
           const r = r0[s.index];
+          if (this.seatPenaltyKind(s.index) === 'P07' && !isP07AllowedProp(def)) continue;
           if (def.size > r * EAT_RATIO + EPS) continue;
           const dx = st.x - s.x;
           const dz = st.z - s.z;
@@ -979,6 +1269,13 @@ export class Match {
       winner.eaten += 1;
       if (BUILDING_KINDS.has(def.kind)) winner.buildingsEaten += 1;
       winner.r = Math.min(MAX_RADIUS, Math.sqrt(winner.r * winner.r + balancedGrowthArea(def.size, def.kind, winner.r)));
+      if (this.seatPenaltyKind(winner.index) === 'P07' && isP07AllowedProp(def)) {
+        const eff = this.penaltyEffect;
+        if (eff && eff.kind === 'P07' && eff.targetIndex === winner.index) {
+          eff.progress = (eff.progress ?? 0) + 1;
+          if (eff.progress >= P07_CLEAR_ITEMS) this.penaltyEffect = null;
+        }
+      }
       const newLevel = levelForRadius(winner.r);
       if (newLevel > winner.level) {
         winner.level = newLevel;
@@ -1011,6 +1308,9 @@ export class Match {
         landmarkIndex: def.landmarkIndex,
       });
     }
+
+    // 5b. 惩罚糖果争抢：仅其他在线真人可吃，每颗固定 5 分、不受倍率、不成长。
+    this.eatPenaltyCandies(survivors, r0);
 
     // 6. 道具争抢（T 帧拾取，T+1..T+N 生效）
     for (const def of this.layout.pickups) {
@@ -1845,8 +2145,10 @@ export class Match {
     victim.vx = 0;
     victim.vz = 0;
     victim.deathR = victimR;
+    victim.pendingPartyRespawnR = null;
     victim.respawnAt = frame + RESPAWN_DELAY_FRAMES;
     victim.shieldUntil = 0;
+    this.clearPenaltyForSeatIndex(victim.index);
     victim.combo = 0;
     victim.comboUntil = 0;
     for (const p of PICKUP_TYPES) {
@@ -1893,7 +2195,9 @@ export class Match {
     frame: number,
     pushEvent: PushEvent,
   ): void {
-    const newR = Math.min(MAX_RADIUS, Math.max(NET_START_RADIUS, s.deathR * RESPAWN_RADIUS_FACTOR));
+    const newR = s.pendingPartyRespawnR !== null
+      ? s.pendingPartyRespawnR
+      : this.respawnBaseRadius(s.deathR);
     const candidates = this.layout.respawnPoints.length > 0
       ? this.layout.respawnPoints
       : this.layout.initialSpawns.length > 0
@@ -1971,6 +2275,7 @@ export class Match {
     s.alive = true;
     s.respawnAt = 0;
     s.deathR = 0;
+    s.pendingPartyRespawnR = null;
     s.shieldUntil = frame + PROTECT_FRAMES;
     s.level = levelForRadius(newR);
     if (s.aiControlled) {

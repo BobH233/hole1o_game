@@ -94,6 +94,7 @@ export interface MinimapDebugMarker {
 
 export interface MinimapStats {
   visible: boolean;
+  fog: boolean;
   size: number;
   dpr: number;
   pixelSize: number;
@@ -545,6 +546,8 @@ export class MinimapController {
 
   // Layout / projection
   private visible = false;
+  /** P08 fog: hides the edible heat layer while keeping the base map and player markers. */
+  private fog = false;
   private sizeDirty = true;
   private cssSize = 0;
   private dpr = 1;
@@ -684,6 +687,24 @@ export class MinimapController {
     this.sizeDirty = true;
   }
 
+  /**
+   * P08 mist navigation: hide the edible-resource heat layer while preserving the base map and
+   * every player marker (including self). Toggling is cheap; heat recomputes on the next update
+   * after fog clears.
+   */
+  setFog(active: boolean): void {
+    const next = active === true;
+    if (this.fog === next) return;
+    this.fog = next;
+    this.forceHeat = true;
+    this.forceDraw = true;
+    this.drawDirty = true;
+  }
+
+  isFogged(): boolean {
+    return this.fog;
+  }
+
   /** Stop rendering and clear the visible canvas; no work is done until the next update. */
   hide(): void {
     if (!this.visible && this.container.classList.contains('is-hidden')) return;
@@ -704,6 +725,7 @@ export class MinimapController {
   /** Cleanup on round switch / leave / return to menu: hide + drop all round caches. */
   reset(): void {
     this.hide();
+    this.fog = false;
     this.curRoundId = '';
     this.curLayout = null;
     this.curSeed = -1;
@@ -933,7 +955,7 @@ export class MinimapController {
     this.lastActiveAt = nowMs;
 
     let didWork = false;
-    if (this.forceHeat || this.heatLastAt < 0 || nowMs - this.heatLastAt >= MINIMAP_HEAT_INTERVAL_MS) {
+    if (!this.fog && (this.forceHeat || this.heatLastAt < 0 || nowMs - this.heatLastAt >= MINIMAP_HEAT_INTERVAL_MS)) {
       this.computeHeat(nowMs, state, layout);
       didWork = true;
     }
@@ -1119,7 +1141,8 @@ export class MinimapController {
     }
 
     // 2) cached warm heat layer, rotated with the same world->map transform
-    if (this.heatHasData) {
+    //    (P08 fog hides only this layer; player markers below are still drawn)
+    if (this.heatHasData && !this.fog) {
       const w = this.bMaxX - this.bMinX;
       const h = this.bMaxZ - this.bMinZ;
       const m11 = proj.ax * w / this.cols;
@@ -1439,6 +1462,7 @@ export class MinimapController {
   getStats(): MinimapStats {
     return {
       visible: this.visible,
+      fog: this.fog,
       size: this.cssSize,
       dpr: this.dpr,
       pixelSize: this.pixelSize,
@@ -1489,6 +1513,7 @@ export class MinimapController {
 
   getDebugSnapshot(): {
     visible: boolean;
+    fog: boolean;
     size: number;
     dpr: number;
     bounds: MinimapBounds;
@@ -1531,6 +1556,7 @@ export class MinimapController {
     }
     return {
       visible: this.visible,
+      fog: this.fog,
       size: this.cssSize,
       dpr: this.dpr,
       bounds: { minX: this.bMinX, maxX: this.bMaxX, minZ: this.bMinZ, maxZ: this.bMaxZ },

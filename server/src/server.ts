@@ -1,6 +1,7 @@
 // 联机服务端：HTTP 静态资源 + /healthz + 同源 /ws 的权威房间服务器。
 
 import http from 'node:http';
+import { PartyDirector } from './party';
 import crypto from 'node:crypto';
 import { WebSocketServer, WebSocket, type RawData } from 'ws';
 import {
@@ -75,6 +76,7 @@ export interface ClientConnection {
   msgBucket: { tokens: number; at: number };
   inputBucket: { tokens: number; at: number };
   needsFull: boolean;
+  needsParty?: boolean;
   sentFullTick: number | null;
   bytesSent: number;
   messagesSent: number;
@@ -116,6 +118,7 @@ export interface Room {
   aiFill: boolean;
   humans: HumanMember[];
   match: Match | null;
+  party?: PartyDirector;
   lastResult: MatchResult | null;
   /** 最近几局冻结结算（按 matchId），用于旧局 getResult 幂等；有界 */
   resultHistory: Map<string, MatchResult>;
@@ -503,6 +506,18 @@ export class GameServer {
       case 'ping':
         this.sendToConn(conn, { type: 'pong', ...(typeof (parsed as { t?: unknown }).t === 'number' ? { t: (parsed as { t: number }).t } : {}) });
         return;
+      case 'partyAction': {
+        const room = conn.room;
+        if (!room?.party || !room.match || room.phase !== 'playing' || conn.spectator || !conn.playerId ||
+            msg.roomId !== room.code || msg.matchId !== room.match.matchId || msg.protocolVersion !== PROTOCOL_VERSION ||
+            !isPlainObject(parsed.action) || this.findMember(room, conn.playerId)?.conn !== conn) return;
+        const now = this.clock.now();
+        if (room.party.act(conn.playerId, msg.action, now)) {
+          if (msg.action.type === 'answer') this.sendParty(room, conn, now);
+          else this.broadcastParty(room, now);
+        }
+        return;
+      }
       case 'input':
         this.handleInput(conn, parsed);
         return;
@@ -601,6 +616,7 @@ export class GameServer {
     conn.pendingInputs = [];
     conn.lastSeq = 0;
     conn.needsFull = false;
+    conn.needsParty = false;
     conn.sentFullTick = null;
   }
 
@@ -611,6 +627,7 @@ export class GameServer {
     conn.pendingInputs = [];
     conn.lastSeq = 0;
     conn.needsFull = false;
+    conn.needsParty = false;
     conn.sentFullTick = null;
   }
 
@@ -1186,6 +1203,7 @@ export class GameServer {
     room.pendingDisconnects = [];
     room.lastBroadcastTick = -1;
     room.match = match;
+    room.party = new PartyDirector(match, () => crypto.randomInt(0x100000000) / 0x100000000);
     room.phase = 'playing';
     room.matchStartAt = this.clock.now();
     room.endedAtMs = null;
@@ -1239,6 +1257,7 @@ export class GameServer {
     this.cancelLayoutJob(room);
     room.countdownElapsed = false;
     room.match = null;
+    room.party = undefined;
     room.phase = 'lobby';
     for (const h of room.humans) {
       h.ready = false;
@@ -1269,7 +1288,7 @@ export class GameServer {
     const nextFrame = room.match.tick + 1;
     if (nextFrame >= FRAME_COUNT) return;
     const nextDue = room.matchStartAt + (nextFrame + 1) * TICK_MS;
-    const delay = Math.max(0, nextDue - this.clock.now());
+    const delay = room.party?.paused ? TICK_MS : Math.max(0, nextDue - this.clock.now());
     room.timer = this.clock.setTimeout(() => {
       room.timer = null;
       this.runRoomFrames(room);
@@ -1278,6 +1297,11 @@ export class GameServer {
 
   private runRoomFrames(room: Room): void {
     if (room.deleted || room.phase !== 'playing' || !room.match) return;
+    if (room.party?.paused) {
+      this.processFrame(room);
+      this.scheduleMatch(room);
+      return;
+    }
     const dueCount = Math.min(
       FRAME_COUNT,
       Math.floor((this.clock.now() - room.matchStartAt + 1e-6) / TICK_MS),
@@ -1291,6 +1315,7 @@ export class GameServer {
       steps < this.config.maxCatchupFrames
     ) {
       this.processFrame(room);
+      if (room.party?.paused) break;
       steps += 1;
     }
     if (!room.deleted && room.phase === 'playing') this.scheduleMatch(room);
@@ -1326,7 +1351,7 @@ export class GameServer {
       if (seat && seat.isHuman && !seat.aiControlled) match.applyDisconnect(seat.index, f);
     }
     // 2. 帧初：D+300 到期 AI 接管（先于同帧重连请求）
-    match.processDeadlines(f);
+    if (!room.party?.paused) match.processDeadlines(f);
 
     // 3. 帧初：连接变更（重连 / 主动退出），按到达顺序处理
     const controls = room.frameControls;
@@ -1404,6 +1429,32 @@ export class GameServer {
       return;
     }
 
+    // Keep connection changes and heartbeat live without advancing gameplay or deadlines.
+    if (room.party?.paused) {
+      const now = this.clock.now();
+      try {
+        room.party.advancePause(now);
+      } catch (err) {
+        console.error('Party round cancelled', err);
+        room.party.resume();
+      }
+      const resumed = !room.party.paused;
+      if (resumed) room.matchStartAt = now - (match.tick + 1) * TICK_MS;
+      const broadcast = room.party.shouldBroadcast(now);
+      for (const conn of this.onlineConns(room)) {
+        conn.pendingInputs = [];
+        const full = resumed || reconnectedConns.has(conn) || conn.needsFull;
+        if (!this.canSendParty(conn, full || broadcast)) continue;
+        if (full) {
+          // Send the matching unfreeze alongside the full, checking the buffer only once.
+          conn.needsParty = true;
+          this.sendFull(room, conn);
+          conn.needsFull = false;
+        } else if (broadcast) this.sendParty(room, conn, now);
+      }
+      return;
+    }
+
     // 4. 截取本帧各连接待处理输入：取最高有效序号（重复/过期/旧局忽略）
     const collected: Record<string, { moveX: number; moveZ: number }> = {};
     for (const h of room.humans) {
@@ -1467,10 +1518,22 @@ export class GameServer {
       this.sendDeltaToConn(conn, delta, deltaCache);
     }
     room.lastBroadcastTick = f;
+    if (!step.ended && room.party) {
+      const now = this.clock.now();
+      try {
+        room.party.afterStep(now);
+        this.broadcastParty(room, now);
+      } catch (err) {
+        console.error('Party pickup cancelled', err);
+        room.party.resume();
+        this.broadcastParty(room, now);
+      }
+    }
 
     if (step.ended && step.result) {
       const result = step.result;
       room.phase = 'ended';
+      room.party = undefined;
       room.lastResult = result;
       room.resultHistory.set(result.matchId, result);
       while (room.resultHistory.size > 4) {
@@ -1524,7 +1587,7 @@ export class GameServer {
     if (room) {
       if (room.phase === 'playing' && room.match) {
         if (msg.roomId !== room.code || msg.matchId !== room.match.matchId) return; // 旧局/跨房消息直接丢弃
-        this.pushPendingInput(conn, msg);
+        if (!room.party?.paused) this.pushPendingInput(conn, msg);
       }
       return;
     }
@@ -1718,6 +1781,7 @@ export class GameServer {
       }
     }
     room.match = null;
+    room.party = undefined;
     room.phase = 'lobby';
     room.endedAtMs = null;
     room.endedOfflineSinceMs = null;
@@ -1796,6 +1860,31 @@ export class GameServer {
   // 全量快照
   // -------------------------------------------------------------------------
 
+  private sendParty(room: Room, conn: ClientConnection, now: number): void {
+    if (!room.match || !room.party || !conn.playerId) return;
+    conn.needsParty = false;
+    this.sendToConn(conn, {
+      type: 'party', protocolVersion: PROTOCOL_VERSION, roomId: room.code,
+      matchId: room.match.matchId, tick: room.match.tick, serverMs: now,
+      state: room.party.view(conn.playerId, now),
+    });
+  }
+
+  private canSendParty(conn: ClientConnection, pending: boolean): boolean {
+    const decision = decideBackpressure(conn.ws.bufferedAmount, this.config.backpressureSoftBytes, this.config.backpressureHardBytes);
+    if (decision === 'send') return true;
+    if (decision === 'terminate') conn.ws.terminate();
+    else if (pending) conn.needsFull = conn.needsParty = true;
+    return false;
+  }
+
+  private broadcastParty(room: Room, now: number): void {
+    if (!room.party?.shouldBroadcast(now)) return;
+    for (const conn of this.onlineConns(room)) {
+      if (this.canSendParty(conn, true)) this.sendParty(room, conn, now);
+    }
+  }
+
   private sendFull(room: Room, conn: ClientConnection): void {
     const match = room.match;
     const member = this.findMember(room, conn.playerId);
@@ -1814,6 +1903,7 @@ export class GameServer {
     );
     this.sendToConn(conn, full);
     conn.sentFullTick = match.tick;
+    if (room.party?.active || conn.needsParty) this.sendParty(room, conn, this.clock.now());
   }
 
   private generateRoomCode(): string | null {

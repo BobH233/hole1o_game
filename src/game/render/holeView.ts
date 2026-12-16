@@ -77,13 +77,18 @@ export class HoleView {
   readonly shield: THREE.Group;
 
   private readonly material: THREE.ShaderMaterial;
+  private readonly disk: THREE.Mesh;
   private readonly rim: THREE.Mesh;
   private readonly accentRim: THREE.Mesh;
+  private readonly innerLip: THREE.Mesh;
   private readonly arcGroup: THREE.Group;
   private readonly sparkGroup: THREE.Group;
+  /** P10 counterfactual disguise: neutral cardboard box shown instead of the hole visuals. */
+  private readonly boxGroup: THREE.Group;
   private pulse = 0;
   private ySmooth = 0;
   private hidden = false;
+  private boxDisguised = false;
   /** Attract-scene only visual magnifier so the hero hole reads clearly on the title screen. */
   private attractScale = 1;
 
@@ -119,9 +124,11 @@ export class HoleView {
       polygonOffsetUnits: -2,
     });
     const disk = new THREE.Mesh(new THREE.PlaneGeometry(2.06, 2.06), this.material);
+    disk.name = 'hole-disk';
     disk.rotation.x = -Math.PI / 2;
     disk.position.y = 0.025;
     disk.renderOrder = 2;
+    this.disk = disk;
     this.body.add(disk);
 
     // Raised glossy rim gives the hole real toy-like thickness.
@@ -152,6 +159,7 @@ export class HoleView {
     );
     innerLip.rotation.x = Math.PI / 2;
     innerLip.position.y = 0.045;
+    this.innerLip = innerLip;
     this.body.add(innerLip);
 
     // Three rotating arc highlights: the player's signature multi-colour crown.
@@ -200,6 +208,32 @@ export class HoleView {
     if (sparks.instanceColor) sparks.instanceColor.needsUpdate = true;
     this.sparkGroup.add(sparks);
     this.body.add(this.sparkGroup);
+
+    // P10 disguise model: one identical cardboard box for every opponent, scaled with the real hole
+    // radius via `body.scale` so danger size is preserved. Neutral materials only (no player colors
+    // or extra texture resources).
+    const boxGroup = new THREE.Group();
+    boxGroup.name = 'box-disguise';
+    boxGroup.visible = false;
+    const cardboardMat = new THREE.MeshStandardMaterial({ color: 0xbf8f58, roughness: 0.92, metalness: 0 });
+    const tapeMat = new THREE.MeshStandardMaterial({ color: 0xe7d2a5, roughness: 0.78, metalness: 0 });
+    const edgeMat = new THREE.MeshStandardMaterial({ color: 0x9b7041, roughness: 0.95, metalness: 0 });
+    const boxBody = new THREE.Mesh(new THREE.BoxGeometry(1.86, 1.05, 1.86), cardboardMat);
+    boxBody.name = 'box-body';
+    boxBody.position.y = 0.525;
+    boxBody.castShadow = true;
+    boxGroup.add(boxBody);
+    const tapeLong = new THREE.Mesh(new THREE.BoxGeometry(0.3, 0.035, 1.88), tapeMat);
+    tapeLong.position.y = 1.062;
+    boxGroup.add(tapeLong);
+    const tapeShort = new THREE.Mesh(new THREE.BoxGeometry(1.88, 0.036, 0.3), tapeMat);
+    tapeShort.position.y = 1.064;
+    boxGroup.add(tapeShort);
+    const baseBand = new THREE.Mesh(new THREE.BoxGeometry(1.9, 0.09, 1.9), edgeMat);
+    baseBand.position.y = 0.045;
+    boxGroup.add(baseBand);
+    this.boxGroup = boxGroup;
+    this.body.add(boxGroup);
 
     // Shield bubble shown during start / respawn protection.
     this.shield = new THREE.Group();
@@ -253,6 +287,28 @@ export class HoleView {
   setHidden(hidden: boolean): void {
     this.hidden = hidden;
     this.container.visible = !hidden;
+  }
+
+  /**
+   * P10 cardboard disguise: replace this opponent's visual model with a uniform neutral box.
+   * Collision, position, real radius scale, shield and floating name label are untouched.
+   */
+  setBoxDisguise(active: boolean): void {
+    const next = active === true;
+    if (this.boxDisguised === next) return;
+    this.boxDisguised = next;
+    const showHole = !next;
+    this.disk.visible = showHole;
+    this.rim.visible = showHole;
+    this.accentRim.visible = showHole;
+    this.innerLip.visible = showHole;
+    this.arcGroup.visible = showHole;
+    this.sparkGroup.visible = showHole;
+    this.boxGroup.visible = next;
+  }
+
+  isBoxDisguised(): boolean {
+    return this.boxDisguised;
   }
 
   setAttractScale(scale: number): void {
@@ -309,7 +365,7 @@ export class HoleView {
 
     this.label.visible = showLabel;
     if (showLabel) {
-      const baseY = 2.55 + rVis * 0.24;
+      const baseY = this.boxDisguised ? Math.max(2.55 + rVis * 0.24, rVis * 1.2 + 0.62) : 2.55 + rVis * 0.24;
       this.label.position.y = baseY + Math.sin(ambientTime * 2.6 + (hole.isHuman ? 0 : hole.x)) * 0.08;
       const labelScale = hole.isHuman ? 1 + (this.attractScale - 1) * 0.55 : 1;
       this.label.scale.set(3.0 * labelScale, 1.5 * labelScale, 1);

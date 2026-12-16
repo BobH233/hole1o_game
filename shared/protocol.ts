@@ -1,3 +1,4 @@
+import type { PartyAction, PartyState } from './party';
 // 黑洞大冒险 · 好友联机共享协议（纯 TypeScript，无 DOM / Node / 三方依赖）
 //
 // 客户端与服务端都 import 本文件：
@@ -628,7 +629,16 @@ export interface PingMessage {
   t?: number;
 }
 
+export interface PartyActionMessage {
+  type: 'partyAction';
+  protocolVersion: number;
+  roomId: string;
+  matchId: string;
+  action: PartyAction;
+}
+
 export type ClientMessage =
+  | PartyActionMessage
   | CreateRoomMessage
   | JoinRoomMessage
   | ReadyMessage
@@ -685,7 +695,18 @@ export interface PongMessage {
   t?: number;
 }
 
+export interface PartyMessage {
+  type: 'party';
+  protocolVersion: number;
+  roomId: string;
+  matchId: string;
+  tick: number;
+  serverMs: number;
+  state: PartyState;
+}
+
 export type ServerMessage =
+  | PartyMessage
   | WelcomeMessage
   | RoomState
   | ErrorMessage
