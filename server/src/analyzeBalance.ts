@@ -1,5 +1,6 @@
 // 只读离线平衡分析 CLI：递归读取服务器对局记录 *.json.gz，按规则版本与席位构成分组输出指标。
 // 不访问服务、不写文件、不引入额外依赖；每次只解压并分析一局。
+// 可选顶层 seatNames 仅做契约校验，不进入报告、文本/JSON 输出，也不参与分组。
 //
 // 用法（server 目录下）：
 //   node --import tsx src/analyzeBalance.ts --dir <记录目录> [--json]
@@ -324,6 +325,13 @@ function validateRecord(raw: unknown): GameRecord | null {
     });
   }
   const seatCount = seats.length;
+
+  // 可选扩展 seatNames：旧 v1 记录可缺失；若存在必须是长度等于席位数的字符串数组。
+  // 分析器不保留、不输出、不用于分组，避免昵称进入任何 CLI 文本或 JSON 聚合结果。
+  if (raw.seatNames !== undefined) {
+    if (!Array.isArray(raw.seatNames) || raw.seatNames.length !== seatCount) return null;
+    if (!raw.seatNames.every((name) => typeof name === 'string')) return null;
+  }
 
   if (!Array.isArray(raw.samples)) return null;
   const samples: SampleRow[] = [];

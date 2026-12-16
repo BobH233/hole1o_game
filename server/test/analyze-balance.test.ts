@@ -529,6 +529,64 @@ test('rules 含地图版本与小游戏投放规则后按完整指纹分组，�
   assert.equal(report.groups.every((g) => g.humans === 2 && g.ai === 0), true);
 });
 
+test('seatNames 可选：新版字符串数组校验、不参与分组也不进入 CLI 文本/JSON，旧版缺字段照常分析', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bh-balance-seat-names-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  const names = ['中文😀甲', 'Ｂｅｔａ🍵乙'];
+  writeGz(root, '2026-12-15/with-names.json.gz', {
+    ...makeFinishedB1(),
+    startedAt: 1765800700000,
+    seatNames: names,
+  });
+  writeGz(root, '2026-12-15/legacy-no-names.json.gz', {
+    ...makeFinishedB1(),
+    startedAt: 1765800700001,
+  });
+  writeGz(root, '2026-12-15/bad-length.json.gz', {
+    ...makeFinishedB1(),
+    startedAt: 1765800700002,
+    seatNames: ['只给一个'],
+  });
+  writeGz(root, '2026-12-15/bad-type.json.gz', {
+    ...makeFinishedB1(),
+    startedAt: 1765800700003,
+    seatNames: ['甲', 2],
+  });
+
+  const report = analyzeBalanceDir(root);
+  assert.equal(report.files.scanned, 4);
+  assert.equal(report.files.valid, 2);
+  assert.equal(report.files.invalid, 2);
+  assert.equal(report.files.unsupportedVersion, 0);
+  assert.equal(report.groups.length, 1, '昵称不作为分组键，含与不含 seatNames 的旧新记录同组');
+  assert.equal(report.groups[0].humans, 2);
+  assert.equal(report.groups[0].ai, 0);
+  assert.equal(report.groups[0].games.total, 2);
+  assert.equal(report.groups[0].games.finished, 2);
+
+  const json = JSON.stringify(report);
+  const text = formatReportText(report);
+  for (const name of names) {
+    assert.equal(json.includes(name), false, `JSON 聚合输出不得暴露昵称: ${name}`);
+    assert.equal(text.includes(name), false, `文本报告不得暴露昵称: ${name}`);
+  }
+
+  const serverDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  for (const extraArgs of [['--json'], []]) {
+    const res = spawnSync(
+      process.execPath,
+      ['--import', 'tsx', 'src/analyzeBalance.ts', '--dir', root, ...extraArgs],
+      { cwd: serverDir, encoding: 'utf8' },
+    );
+    assert.equal(res.status, 0, res.stderr);
+    for (const name of names) {
+      assert.equal(res.stdout.includes(name), false, `CLI 输出不得暴露昵称: ${name}`);
+      assert.equal(res.stderr.includes(name), false, `CLI 错误输出不得暴露昵称: ${name}`);
+    }
+  }
+});
+
 test('平衡分析：空目录与仅空日期目录不报错', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bh-balance-empty-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

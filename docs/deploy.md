@@ -75,7 +75,7 @@ docker compose down          # 停止并移除容器；命名卷 balance-records
 
 ### 平衡记录的目录、读取、备份与容量监控
 
-记录布局（两种部署路径一致）：`<BALANCE_RECORD_DIR>/YYYY-MM-DD/<startedAt毫秒>-<8位随机短ID>.json.gz`，日期按 UTC 划分；文件名不含房间码、昵称或会话标识，内部为 `v:1`、`startedAt` 等字段的 GZip JSON。写入使用临时文件 + 原子重命名，便于读取时忽略以 `.tmp` 结尾的临时文件；**每局保留，不静默丢弃，也不自动清理历史**。
+记录布局（两种部署路径一致）：`<BALANCE_RECORD_DIR>/YYYY-MM-DD/<startedAt毫秒>-<8位随机短ID>.json.gz`，日期按 UTC 划分；文件名不含房间码、昵称或会话标识，内部为 `v:1`、`startedAt` 等字段的 GZip JSON。记录正文含可选顶层 `seatNames` 字符串数组（按 0 起席位索引记录本局开局最终展示昵称，含补位 AI，每局一份，供离线核对），该字段只保存在记录正文中；服务日志、`/healthz`、HTTP 响应及离线分析 CLI 文本/JSON 聚合输出均不暴露昵称，昵称也不作为分组键。备份文件因此包含昵称信息，请按与记录同级的隐私要求保管和限制访问。写入使用临时文件 + 原子重命名，便于读取时忽略以 `.tmp` 结尾的临时文件；**每局保留，不静默丢弃，也不自动清理历史**。
 
 - 直接启动路径：默认 `~/.black-hole-game/balance-records`（或 `BALANCE_RECORD_DIR` 指定路径）。确保运行进程的用户拥有该目录，查看/读取示例：
   ```sh
@@ -102,7 +102,7 @@ docker compose down          # 停止并移除容器；命名卷 balance-records
   ```
   直接启动路径可直接用 `tar czf backups/balance-records-$(date +%Y%m%d).tar.gz -C ~/.black-hole-game balance-records`，或 `rsync -a` 到备份盘。
 - 权限：目录 `700`、文件 `600`；服务进程用户需对根目录及日期子目录有读写/创建权限。容器使用 `node`（uid 1000），不要把记录目录设为 `dist/` 或任何静态公开路径；若告警写失败，先检查属主、磁盘空间与只读挂载。
-- 容量监控：记录不会自动轮转删除，容量随对局数持续增长。建议监控 `df -h <记录目录所在挂载点>` 或 `docker system df -v` / `du -sh /data/balance-records`，按阈值告警，并把备份移到其他磁盘或人工归档后再按保留策略处理；不要删除运行中服务正在写入的卷。写失败或内部写队列积压时，服务日志会输出以 `[balance-store]` 开头的告警（仅含错误码/计数，不含记录内容或玩家标识）；对局仍会继续，但相关记录可能缺失，需及时处理磁盘/权限。`close`/SIGTERM 优雅关闭时会等待已入队记录排空尝试落盘（`stop_grace_period: 10s`）。
+- 容量与隐私监控：记录不会自动轮转删除，容量随对局数持续增长（新增 `seatNames` 会带来少量每局增量，可参考 `server/test/balance-live.mjs` 的 2/4/8 人真实完赛样本报告）。记录正文含玩家展示昵称，目录权限须保持 `700`/文件 `600`，备份与导出按敏感数据管理；离线分析命令只读且其文本/JSON 输出不含昵称。建议监控 `df -h <记录目录所在挂载点>` 或 `docker system df -v` / `du -sh /data/balance-records`，按阈值告警，并把备份移到其他磁盘或人工归档后再按保留策略处理；不要删除运行中服务正在写入的卷。写失败或内部写队列积压时，服务日志会输出以 `[balance-store]` 开头的告警（仅含错误码/计数，不含记录内容或玩家标识）；对局仍会继续，但相关记录可能缺失，需及时处理磁盘/权限。`close`/SIGTERM 优雅关闭时会等待已入队记录排空尝试落盘（`stop_grace_period: 10s`）。
 
 ---
 

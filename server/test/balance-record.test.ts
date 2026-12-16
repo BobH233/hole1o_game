@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import {
+  AI_ROSTER,
   COUNTDOWN_MS,
   LAST_FRAME,
   MAX_RADIUS,
@@ -99,6 +100,7 @@ const TOP_LEVEL_KEYS = [
   'seed',
   'rules',
   'seats',
+  'seatNames',
   'samples',
   'kills',
   'respawns',
@@ -113,13 +115,31 @@ const TOP_LEVEL_KEYS = [
   'worldSamples',
 ].sort();
 
-function assertPrivacyWhitelist(record: BalanceRecord, secrets: string[]): void {
+function assertPrivacyWhitelist(
+  record: BalanceRecord,
+  secrets: string[],
+  expectedSeatNames?: string[],
+): void {
   assert.deepEqual(Object.keys(record).sort(), TOP_LEVEL_KEYS, '顶层字段必须严格为白名单');
-  const strings = collectStrings(record);
+  const seatNames = record.seatNames;
+  assert.ok(Array.isArray(seatNames), 'seatNames 必须是顶层字符串数组');
+  assert.equal(seatNames.length, record.seats.length, '每个席位恰好一个昵称');
+  assert.ok(
+    seatNames.every((name) => typeof name === 'string' && name.length > 0),
+    'seatNames 每项必须是非空字符串',
+  );
+  if (expectedSeatNames !== undefined) {
+    assert.deepEqual(seatNames, expectedSeatNames, 'seatNames 按 seat.index 映射开局展示昵称');
+  }
+  // 仅精确放行顶层 seatNames 内的昵称字符串；其余字符串仍只允许 reason 枚举与小游戏编号。
+  const withoutSeatNames = Object.fromEntries(
+    Object.entries(record).filter(([key]) => key !== 'seatNames'),
+  );
+  const strings = collectStrings(withoutSeatNames);
   for (const s of strings) {
     assert.ok(
       s === 'finished' || s === 'abandoned' || s === 'shutdown' || /^G\d{2}$/.test(s),
-      `记录中不应出现非白名单字符串值: ${JSON.stringify(s)}`,
+      `记录中 seatNames 之外不应出现非白名单字符串值: ${JSON.stringify(s)}`,
     );
   }
   const json = JSON.stringify(record);
@@ -287,14 +307,16 @@ test('真实 Match 采集：击杀/复活半径、里程碑、采样 flags、吞
       .reduce((acc, row) => acc + (row[8] + row[9] + row[10] + row[11] + row[12] + row[13] + row[14] + row[15] + row[16]), 0);
     assert.equal(sum, record!.seats[seat].score, `seat ${seat} 得分来源总和等于最终分数`);
   }
-  assertPrivacyWhitelist(record!, [
-    'SECRET_PLAYER_A_9f3k',
-    'SECRET_PLAYER_B_7x2q',
-    'SECRET_NICK_A_9f3k',
-    'SECRET_NICK_B_7x2q',
-    'SECRET_ROOM_88',
-    'SECRET_MATCH_77',
-  ]);
+  assertPrivacyWhitelist(
+    record!,
+    [
+      'SECRET_PLAYER_A_9f3k',
+      'SECRET_PLAYER_B_7x2q',
+      'SECRET_ROOM_88',
+      'SECRET_MATCH_77',
+    ],
+    ['SECRET_NICK_A_9f3k', 'SECRET_NICK_B_7x2q'],
+  );
 });
 
 test('小游戏暂停跨帧只记一次；取消记零分且不重记；partyPoints 与分数变化一致', () => {
@@ -509,10 +531,10 @@ test('WS 正常结算 + 再来一局 + 优雅停服：每局独立 gzip JSON，�
     layoutFactory: (seed) => testLayout({ seed }),
   });
   try {
-    const names = ['SECRET_NICK_HOST_7f3a', 'SECRET_NICK_GUEST_5c1d'];
+    const names = ['SECRET_HOST_7f3a', 'SECRET_GUES_5c1d'];
     const [host, guest] = await openRoom(h, names);
     const roomCode = host.roomId!;
-    const clientSecrets = [roomCode, host.playerId!, guest.playerId!, host.token!, guest.token!, ...names];
+    const clientSecrets = [roomCode, host.playerId!, guest.playerId!, host.token!, guest.token!];
     await readyAll([host, guest]);
     await startToFull(h, host, [host, guest]);
     const room = h.server.getRoom(roomCode)!;
@@ -533,6 +555,10 @@ test('WS 正常结算 + 再来一局 + 优雅停服：每局独立 gzip JSON，�
     assert.equal(room.balance, null, '结算后采集器已交付并清空，避免重复记录');
     const result1 = host.results[0].result;
     const expectedRank = new Map(result1.ranking.map((r) => [r.seat, r.rank]));
+    const expectedSeatNames1 = [...result1.ranking]
+      .sort((a, b) => a.seat - b.seat)
+      .map((r) => r.name);
+    assert.deepEqual([...expectedSeatNames1].sort(), [...names].sort());
 
     // 再来一局：回大厅、更新对局、独立采集新记录。
     const lobbyP = host.waitForNew((m) => m.type === 'roomState' && m.phase === 'lobby');
@@ -551,6 +577,10 @@ test('WS 正常结算 + 再来一局 + 优雅停服：每局独立 gzip JSON，�
     await flush();
     const match2 = room.match!;
     const m2 = match2.matchId;
+    assert.ok(host.full, '第二局应有全量快照');
+    const expectedSeatNames2 = [...host.full.seats]
+      .sort((a, b) => a.seat - b.seat)
+      .map((s) => s.name);
     assert.notEqual(m2, m1);
     assert.ok(room.balance, '第二局开始新的采集器');
     await advanceDrained(h, 100, 16);
@@ -561,6 +591,10 @@ test('WS 正常结算 + 再来一局 + 优雅停服：每局独立 gzip JSON，�
     await h.server.close();
     const files = await listGzFiles(dir);
     assert.equal(files.length, 2, '恰好两局各一份记录');
+    for (const file of files) {
+      const rel = path.relative(dir, file);
+      for (const name of names) assert.equal(rel.includes(name), false, '记录文件名/路径不得含昵称');
+    }
     const records = await readAllRecords(dir);
     const finishedRec = records.find((r) => r.reason === 'finished')!;
     const shutdownRec = records.find((r) => r.reason === 'shutdown')!;
@@ -596,7 +630,7 @@ test('WS 正常结算 + 再来一局 + 优雅停服：每局独立 gzip JSON，�
       assert.equal(recSeat.spawnZ10, spawnAt(seat)[2]);
     }
     assert.equal(finishedRec.worldSamples.length, 60);
-    assertPrivacyWhitelist(finishedRec, [...clientSecrets, m1]);
+    assertPrivacyWhitelist(finishedRec, [...clientSecrets, m1], expectedSeatNames1);
 
     assert.equal(shutdownRec.v, 1);
     assert.equal(shutdownRec.reason, 'shutdown');
@@ -605,9 +639,115 @@ test('WS 正常结算 + 再来一局 + 优雅停服：每局独立 gzip JSON，�
     assert.notEqual(shutdownRec.seed, finishedRec.seed);
     assert.ok(shutdownRec.seats.every((s) => s.rank === null));
     assert.equal(shutdownRec.samples.at(-1)![0], Math.max(0, match2.tick));
-    assertPrivacyWhitelist(shutdownRec, [...clientSecrets, m2]);
+    assertPrivacyWhitelist(shutdownRec, [...clientSecrets, m2], expectedSeatNames2);
     assert.notEqual(JSON.stringify(finishedRec.samples), JSON.stringify(shutdownRec.samples));
   } finally {
+    await h.close();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('seatNames 开局快照：后续改名/控制状态变化不影响，按 seat.index 每席一份', () => {
+  const match = testMatch({
+    ids: ['PLAYER_ONE_4c9', 'PLAYER_TWO_7a2', 'PLAYER_AI_8b1'],
+    seats: [
+      testSeat('PLAYER_ONE_4c9', { name: '中文😀甲' }),
+      testSeat('PLAYER_TWO_7a2', { name: 'Ｂｅｔａ🍵乙' }),
+      testSeat('PLAYER_AI_8b1', { name: '桃桃', isHuman: false }),
+    ],
+  });
+  const rec = new BalanceRecorder(match, 1_700_000_000_000);
+  match.seats[0].name = '后来改名';
+  match.seats[1].offline = true;
+  match.seats[1].aiControlled = true;
+  const record = rec.finalize('shutdown')!;
+  assert.deepEqual(record.seatNames, ['中文😀甲', 'Ｂｅｔａ🍵乙', '桃桃']);
+  assertPrivacyWhitelist(
+    record,
+    ['PLAYER_ONE_4c9', 'PLAYER_TWO_7a2', 'PLAYER_AI_8b1'],
+    ['中文😀甲', 'Ｂｅｔａ🍵乙', '桃桃'],
+  );
+});
+
+test('WS seatNames：中文/非ASCII安全清洗、补位AI全收录、离房转AI保留原名且日志/文件名不泄露', async () => {
+  const root = await makeTempDir();
+  const dir = path.join(root, 'seat-names');
+  const h = await createHarness({
+    config: { balanceRecordDir: dir },
+    layoutFactory: (seed) => testLayout({ seed }),
+  });
+  const logs: string[] = [];
+  const originalLog = console.log;
+  const originalError = console.error;
+  const originalWarn = console.warn;
+  console.log = (...args: unknown[]) => logs.push(args.map(String).join(' '));
+  console.error = (...args: unknown[]) => logs.push(args.map(String).join(' '));
+  console.warn = (...args: unknown[]) => logs.push(args.map(String).join(' '));
+  try {
+    const rawNames = ['  中文😀\t甲\u200b  ', ' Ａ"乙\\🍵\u0007 '];
+    const expectedHumanNames = ['中文😀 甲', 'Ａ"乙\\🍵'];
+    const [host, guest] = await openRoom(h, rawNames);
+    const code = host.roomId!;
+    host.send({ type: 'setAiFill', roomId: code, enabled: true });
+    await host.waitFor((m) => m.type === 'roomState' && m.aiFill === true);
+    await readyAll([host, guest]);
+    await startToFull(h, host, [host, guest]);
+    const room = h.server.getRoom(code)!;
+    const match = room.match!;
+    assert.equal(match.seats.length, 8, '2 真人 + 6 补位 AI');
+    assert.ok(host.full, '开局应收到全量快照');
+    const expectedSeatNames = [...host.full.seats]
+      .sort((a, b) => a.seat - b.seat)
+      .map((s) => s.name);
+    assert.equal(expectedSeatNames.length, 8);
+    assert.deepEqual(
+      match.seats
+        .filter((s) => s.isHuman)
+        .map((s) => s.name)
+        .sort(),
+      [...expectedHumanNames].sort(),
+      '服务端清洗后保留中文/全角/emoji 与可见符号，移除控制/不可见字符并折叠空白',
+    );
+    const aiNames = match.seats.filter((s) => !s.isHuman).map((s) => s.name);
+    assert.equal(aiNames.length, 6);
+    const rosterNames = new Set(AI_ROSTER.map((r) => r.name));
+    assert.ok(aiNames.every((name) => rosterNames.has(name)), '补位 AI 使用最终展示昵称');
+    assert.equal(new Set(expectedSeatNames).size, 8, '真实与补位 AI 展示名均唯一');
+
+    await advanceDrained(h, 20, 8);
+    host.send({ type: 'leave', roomId: code, matchId: match.matchId });
+    guest.send({ type: 'leave', roomId: code, matchId: match.matchId });
+    await flush(4);
+    await advanceDrained(h, 2, 8);
+    await flush();
+    await waitUntil(() => h.server.getRoom(code) === undefined);
+    await h.close();
+    await h.server.close();
+
+    const files = await listGzFiles(dir);
+    assert.equal(files.length, 1);
+    const rel = path.relative(dir, files[0]);
+    for (const name of expectedSeatNames) {
+      assert.equal(rel.includes(name), false, '记录文件名/路径不得含昵称');
+      assert.ok(logs.every((line) => !line.includes(name)), '运行日志不得含昵称');
+    }
+    const rec = await readGzJson(files[0]);
+    assert.equal(rec.reason, 'abandoned');
+    assert.ok(rec.seats.every((s) => s.aiControlled), '全员离房后席位均已转 AI');
+    assert.deepEqual(rec.seatNames, expectedSeatNames, '离房转 AI 后仍保留开局展示名与 AI 补位名');
+    assert.deepEqual(
+      [...rec.seatNames!].sort(),
+      [...expectedHumanNames, ...aiNames].sort(),
+    );
+    assertPrivacyWhitelist(
+      rec,
+      [code, match.matchId, host.playerId!, guest.playerId!, host.token!, guest.token!],
+      expectedSeatNames,
+    );
+  } finally {
+    console.log = originalLog;
+    console.error = originalError;
+    console.warn = originalWarn;
     await h.close();
     await rm(root, { recursive: true, force: true });
   }
@@ -631,6 +771,11 @@ test('WS 早退与全员掉线删房记 abandoned；重复关闭不重记', asyn
       const room = h1.server.getRoom(code)!;
       const match = room.match!;
       const m = match.matchId;
+      assert.ok(host.full);
+      const expectedNames = [...host.full.seats]
+        .sort((a, b) => a.seat - b.seat)
+        .map((s) => s.name);
+      assert.deepEqual([...expectedNames].sort(), ['早退甲', '早退乙'].sort());
       await advanceDrained(h1, 80, 16);
       const completedBeforeLeave = match.tick + 1;
       host.send({ type: 'leave', roomId: code, matchId: m });
@@ -649,7 +794,8 @@ test('WS 早退与全员掉线删房记 abandoned；重复关闭不重记', asyn
       assert.ok(rec.seats.every((s) => s.rank === null));
       assert.ok(rec.seats.some((s) => s.aiControlled), '离房席位转为 AI 接管');
       assert.ok(rec.samples.at(-1)![0] <= Math.max(0, rec.ticks - 1));
-      assertPrivacyWhitelist(rec, [code, m, host.token!, guest.token!]);
+      assert.deepEqual(rec.seatNames, expectedNames, '离房转 AI 后仍按席位保留开局原名');
+      assertPrivacyWhitelist(rec, [code, m, host.token!, guest.token!], expectedNames);
     } finally {
       await h1.close();
     }
@@ -667,6 +813,11 @@ test('WS 早退与全员掉线删房记 abandoned；重复关闭不重记', asyn
       const room = h2.server.getRoom(code)!;
       const match = room.match!;
       const m = match.matchId;
+      assert.ok(host.full);
+      const expectedNames = [...host.full.seats]
+        .sort((a, b) => a.seat - b.seat)
+        .map((s) => s.name);
+      assert.deepEqual([...expectedNames].sort(), ['掉线甲', '掉线乙'].sort());
       await advanceDrained(h2, 50, 16);
       host.ws.close();
       guest.ws.close();
@@ -685,7 +836,8 @@ test('WS 早退与全员掉线删房记 abandoned；重复关闭不重记', asyn
       assert.ok(rec.seatEvents.some((e) => e[2] === 3), '超时 AI 接管事件');
       assert.ok(rec.seats.every((s) => s.human === true && s.rank === null));
       assert.ok(rec.seats.some((s) => s.aiControlled));
-      assertPrivacyWhitelist(rec, [code, m, host.token!, guest.token!]);
+      assert.deepEqual(rec.seatNames, expectedNames, '掉线超时 AI 接管后仍按席位保留开局原名');
+      assertPrivacyWhitelist(rec, [code, m, host.token!, guest.token!], expectedNames);
     } finally {
       await h2.close();
     }

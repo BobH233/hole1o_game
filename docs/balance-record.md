@@ -2,10 +2,10 @@
 
 服务端为每场**已开始游玩**的多人对局保存一份供事后平衡分析的 JSON 记录，磁盘上由持久层直接 gzip 为 `*.json.gz`（UTC 日期子目录，每局独立文件，不按玩家归档，也不产生跨局用户标识）。本文档是记录字段、单位、编码与生命周期约定的唯一格式说明；与采集实现 `server/src/balanceRecord.ts` 及接线 `server/src/server.ts` 对应。
 
-- 记录版本：`v: 1`；参数变动时通过 `rules` 数值指纹区分，不改变既有字段含义；字段含义/列位置变化时提升 `v`。后续新增的 `rules` 字段（地图生成版本、小游戏投放规则）与 `seatEvents` 均保持在 v1 内向后兼容，旧 v1 记录缺失这些字段仍可被分析器读取。
+- 记录版本：`v: 1`；参数变动时通过 `rules` 数值指纹区分，不改变既有字段含义；字段含义/列位置变化时提升 `v`。后续新增的 `rules` 字段（地图生成版本、小游戏投放规则）、`seatEvents` 与可选顶层 `seatNames` 均保持在 v1 内向后兼容，旧 v1 记录缺失这些字段仍可被分析器读取。
 - 触发对象：仅多人权威 `Match`（房间进入 `playing` 并成功创建对局后）。大厅、倒计时、地图准备失败、单机模式均不记录。
-- 每局恰好一份：正常结算、再来一局（新局独立一份）、所有真人离开/掉线删房、优雅停机未完成局；重复关闭/重复结束绝不重记。
-- 隐私：只有白名单字段与**局内席位索引**，绝不包含昵称、账号、设备/IP、房间码、matchId、playerId、重连 token、原始消息、小游戏题面/选择/答案文本、聊天或问答文本。
+- 每局恰好一份：正常结算、再来一局（新局独立一份）、所有真人离开/掉线删房、优雅停机未完成局；重复关闭/重复结束绝不重记。`seatNames` 也随每局各自快照一份，不跨局合并。
+- 隐私：只有白名单字段、**局内席位索引**与顶层 `seatNames`（每席名称，供事后核对具体玩家表现）；`seatNames` 保存服务端开局最终展示昵称（含补位 AI，真人断线/重连/离房转 AI 后仍保留原名），不包含账号、设备/IP、房间码、matchId、playerId、重连 token、原始消息、小游戏题面/选择/答案文本、聊天或问答文本。昵称只出现在记录正文的顶层 `seatNames` 一处，不重复写入 `events`/`samples`/`rules`/席位对象等其他字段，不进入文件名、日志、`/healthz`、HTTP 响应及离线分析 CLI 文本/JSON 聚合输出，也不作为分析分组键。
 - 存储形态：记录是可直接 `JSON.stringify` 的稀疏数字数组 JSON；避免每帧全量快照（采样 2 秒一次、事件/阶段聚合），由 `BalanceStore` 异步入队并 gzip 落盘，不阻塞 20Hz 主循环。
 
 ## 1. 顶层对象
@@ -22,6 +22,7 @@
 | `seed` | number | 本局地图/规则种子（无符号 32 位整数） |
 | `rules` | object | 数值参数指纹（见 §2） |
 | `seats` | object[] | 按席位索引升序的席位汇总（见 §3） |
+| `seatNames` | string[] | 可选扩展（新版记录恒有，旧 v1 可能缺失）：按 `seat.index`（0 起）一一映射的服务端开局最终展示昵称；每个席位含补位 AI 均收录，每局独立快照；不在其他字段重复出现，不进入分析输出或分组键（见 §3.1） |
 | `samples` | number[][] | 稀疏数字行采样（见 §4） |
 | `kills` | number[][] | 互吞事件行（见 §5） |
 | `respawns` | number[][] | 复活事件行（见 §6） |
@@ -61,7 +62,7 @@
 
 ## 3. `seats`（按 `seat` 升序的席位汇总）
 
-座位顺序是开局按种子固定洗牌后的权威席位索引（0 起），对应本局所有数组/事件中的 `seat`。记录**不含**席位原始 `playerId`/昵称/颜色。
+座位顺序是开局按种子固定洗牌后的权威席位索引（0 起），对应本局所有数组/事件中的 `seat`。记录**不含**席位原始 `playerId`/颜色；展示昵称只按席位索引记录在顶层 `seatNames` 中，不写入 `seats` 行。
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
@@ -86,6 +87,13 @@
 | `aiControlled` / `offline` | boolean | 记录时刻是否处于 AI 控制 / 掉线等待重连状态（扩展） |
 
 恒等式：`buildingEats + towerEats + landmarkEats == MatchSeat.buildingsEaten`（普通楼 + tall 建筑 + 地标）；`rebuiltEats <= buildingEats + towerEats`。
+
+### 3.1 `seatNames`（可选顶层昵称映射）
+
+- 类型为字符串数组，长度恒等于 `seats.length`；下标即 `seat.index`（0 起），值等于开局时服务端对局最终展示昵称（已经过昵称清洗：移除控制/不可见字符、折叠首尾与连续空白，保留中文、全角字符与可见 emoji）。
+- 每个席位都收录，包括 AI 补位席位的最终展示昵称（若补位名与真人冲突，按服务端避让后的展示名记录）。
+- 在采集器创建（开局）时快照；真人之后掉线、重连或主动离房/超时被 AI 接管，仍保持开局原名；再来一局重新创建采集器并生成独立快照。
+- `finished`、`abandoned`、`shutdown` 三种记录都带该字段；旧版 v1 记录没有该字段时分析器照常读取。昵称不写入 `samples`/`kills`/`rules`/`seats` 等其他字段，也不作为分析分组键或 CLI 输出内容。
 
 ## 4. `samples`（紧凑采样行）
 
@@ -280,13 +288,14 @@
 - 优雅停机：`GameServer.close()` 先对所有 `playing` 房间以 `reason='shutdown'` 收尾，再 `await balanceStore.close()` 排空写入队列；重复调用 `close()` 不重记。
 - 再来一局：`rematch` 回大厅后下一次 `startMatch` 创建新采集器和独立文件；两局 `.json.gz` 文件互不影响（文件名为持久层生成的时间戳+随机短 ID，不含房间码/昵称/matchId）。
 - 观测旁路：采集只在内存做轻量事件消费（每 2 秒才做一次全图采样/可吞楼计数），不修改 `Match` 状态/时钟/RNG。任何采集异常都被服务端捕获隔离，按服务进程最多 3 条固定阶段告警（`[black-hole-multiplayer] balance record failed stage=hook|init|finalize|store-close|penalty-hook`，不含异常消息/堆栈/玩家信息）；关闭记录时无采集器开销。
-- 隐私自检：顶层键严格为 §1 白名单；所有字符串值只允许 `reason` 枚举与小游戏编号 `Gxx`；其余均为 number/boolean/null；无跨局/跨玩家标识，因此分析脚本不应也无法按用户关联多局。
+- 隐私自检：顶层键严格为 §1 白名单；`seatNames` 之外的字符串值只允许 `reason` 枚举与小游戏编号 `Gxx`，`seatNames` 内仅允许每席开局展示昵称字符串，其余均为 number/boolean/null；文件名、日志、`/healthz`、HTTP 响应与离线分析 CLI 文本/JSON 聚合输出均不包含昵称；除 `seatNames` 的局内展示名外无跨局/跨玩家标识，昵称也不用于分组或关联多局。旧 v1 记录可缺失 `seatNames`，分析器按空兼容。
 
 ## 16. 快速校验示例
 
 ```bash
 gzip -dc /path/to/records/YYYY-MM-DD/<startedAt>-<id>.json.gz | jq '{
   v, reason, ticks, hz, seed,
+  seatNames,
   seats: [.seats[] | {seat, human, score, rank, kills, deaths, capTick, towerEats, buildingEats, landmarkEats}],
   samples: (.samples | length),
   kills: (.kills | length),

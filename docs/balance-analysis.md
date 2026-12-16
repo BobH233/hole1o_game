@@ -20,7 +20,7 @@ cd server && npm run typecheck
 
 ## 输入与容错
 
-- 对局契约：每局 1 个 `.json.gz`，内容为 `v: 1` 的 JSON（`seats`、`samples`、`kills`、`respawns`、`games` 等字段；新版还包含 `seatEvents`，旧 v1 记录缺失 `seatEvents` 或新增的 `rules` 字段时仍兼容读取）。
+- 对局契约：每局 1 个 `.json.gz`，内容为 `v: 1` 的 JSON（`seats`、`samples`、`kills`、`respawns`、`games` 等字段；新版还包含 `seatEvents` 和可选顶层 `seatNames`，旧 v1 记录缺失 `seatEvents`、`seatNames` 或新增的 `rules` 字段时仍兼容读取）。新版 `seatNames` 必须是长度等于 `seats.length` 的字符串数组（按席位索引记录开局展示昵称，含补位 AI）；分析器仅校验该字段，不将其保留、输出或用于分组，CLI 文本与 JSON 聚合输出均不含昵称。
 - 损坏的 gzip/JSON 或字段不符合契约的记录计入「损坏/无效」并跳过；`v` 为其他整数（例如 `v: 2`）计入「未支持版本」并跳过。
 - 空目录、只有空日期目录的目录正常输出零报告。
 - `samples`/`kills`/`respawns`/`games` 不要求按 tick 排序；分析时按需排序或按 tick 匹配，不依赖文件名顺序。

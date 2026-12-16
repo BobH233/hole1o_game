@@ -57,6 +57,7 @@ const TOP_LEVEL_KEYS = [
   'seed',
   'rules',
   'seats',
+  'seatNames',
   'samples',
   'kills',
   'respawns',
@@ -185,11 +186,31 @@ function assertRecordPrivacy(loaded, secrets, dir) {
   const rel = path.relative(dir, file).split(path.sep).join('/');
   assert.match(rel, /^\d{4}-\d{2}-\d{2}\/\d+-[A-Za-z0-9_-]{8}\.json\.gz$/, `文件名格式异常: ${rel}`);
   assert.deepEqual(Object.keys(record).sort(), TOP_LEVEL_KEYS, '顶层字段必须严格符合白名单');
-  for (const s of collectStrings(record)) {
-    assert.match(s, /^(finished|abandoned|shutdown|G\d{2})$/, `记录中出现白名单之外的字符串值`);
+  const seatNames = record.seatNames;
+  assert.ok(Array.isArray(seatNames), 'seatNames 必须是顶层字符串数组');
+  assert.equal(seatNames.length, record.seats.length, 'seatNames 必须每席恰好一项');
+  assert.ok(
+    seatNames.every((name) => typeof name === 'string' && name.length > 0),
+    'seatNames 每项必须是非空字符串',
+  );
+  // 只精确放行顶层 seatNames 的昵称字符串；其余字符串仍只允许 reason/Gxx。
+  const withoutSeatNames = Object.fromEntries(
+    Object.entries(record).filter(([key]) => key !== 'seatNames'),
+  );
+  for (const s of collectStrings(withoutSeatNames)) {
+    assert.match(s, /^(finished|abandoned|shutdown|G\d{2})$/, `seatNames 之外出现白名单之外的字符串值`);
   }
+  const bodyWithoutSeatNames = JSON.stringify(withoutSeatNames);
   for (const [secret, label] of secrets) {
-    assert.equal(text.includes(secret), false, `记录正文泄露${label}`);
+    if (label === '昵称') {
+      assert.equal(
+        bodyWithoutSeatNames.includes(secret),
+        false,
+        `记录 seatNames 之外泄露${label}`,
+      );
+    } else {
+      assert.equal(text.includes(secret), false, `记录正文泄露${label}`);
+    }
     assert.equal(path.basename(file).includes(secret), false, `记录文件名泄露${label}`);
     assert.equal(rel.includes(secret), false, `记录路径泄露${label}`);
   }
@@ -279,7 +300,10 @@ async function startMatch(h, code, clients, secrets) {
     addSecret(secrets, c.full.you?.reconnectToken, 'token');
     addSecret(secrets, c.full.you?.playerId, 'playerId');
   }
-  return { room, match };
+  const hostFullSeats = clients[0].full?.seats;
+  assert.ok(Array.isArray(hostFullSeats) && hostFullSeats.length === match.seats.length, 'full 应含全部席位');
+  const seatNames = [...hostFullSeats].sort((a, b) => a.seat - b.seat).map((s) => s.name);
+  return { room, match, seatNames };
 }
 
 async function rematchToLobby(h, code, host, clients, oldMatchId) {
@@ -858,6 +882,25 @@ function summarizeSizes(values) {
   return { n: values.length, total, mean: total / values.length, min, max };
 }
 
+function measureSeatNamesOverhead(record) {
+  // 同一份修后真实记录对象：只去掉顶层 seatNames，其余键顺序/内容完全一致，使用相同 JSON 与 gzip 设置。
+  const withoutSeatNames = Object.fromEntries(
+    Object.entries(record).filter(([key]) => key !== 'seatNames'),
+  );
+  const withBuf = Buffer.from(JSON.stringify(record), 'utf8');
+  const withoutBuf = Buffer.from(JSON.stringify(withoutSeatNames), 'utf8');
+  const withGz = zlib.gzipSync(withBuf);
+  const withoutGz = zlib.gzipSync(withoutBuf);
+  return {
+    uncompressedWith: withBuf.length,
+    uncompressedWithout: withoutBuf.length,
+    addedUncompressed: withBuf.length - withoutBuf.length,
+    compressedWith: withGz.length,
+    compressedWithout: withoutGz.length,
+    addedCompressed: withGz.length - withoutGz.length,
+  };
+}
+
 function verifySampleRows(record, expectedFinished) {
   const n = record.seats.length;
   const ticks = record.ticks;
@@ -919,6 +962,7 @@ function verifyRecordBasics(record, loaded, expected) {
   assert.ok(Number.isInteger(record.startedAt) && record.startedAt > 1_600_000_000_000);
   assert.equal(record.seats.length, expected.seatCount);
   assert.deepEqual(record.seats.map((s) => s.seat), Array.from({ length: expected.seatCount }, (_, i) => i));
+  assert.deepEqual(record.seatNames, expected.seatNames, 'seatNames 按 seat.index 映射开局 full 展示昵称');
   assert.equal(record.seats.every((s) => s.human === true), true, '本脚本所有席位均为真实真人');
   assert.equal(loaded.compressedBytes > 0, true);
   assert.ok(loaded.uncompressedBytes >= loaded.compressedBytes, 'JSON 压缩后应小于未压缩字节');
@@ -1107,7 +1151,11 @@ async function verifyHttpDoesNotServeRecords(port, dir, loadedRecords, secrets) 
     const res = await httpGet(port, requestPath);
     assert.notEqual(res.status, 200, `HTTP 不应可下载记录: ${requestPath}`);
     assert.notEqual(res.body.equals(await fsp.readFile(file)), true, 'HTTP 响应不得等于记录文件内容');
-    assert.equal(res.body.toString('utf8').includes('"rebuildSummary"'), false, 'HTTP 响应不得含记录 JSON 字段');
+    const bodyText = res.body.toString('utf8');
+    assert.equal(bodyText.includes('"rebuildSummary"'), false, 'HTTP 响应不得含记录 JSON 字段');
+    for (const [secret, label] of secrets) {
+      assert.equal(bodyText.includes(secret), false, `HTTP 响应不应暴露${label}`);
+    }
   }
   const health = await httpGet(port, '/healthz');
   assert.equal(health.status, 200);
@@ -1297,7 +1345,7 @@ function buildExpectedGroupSummary(groupRecords) {
   };
 }
 
-function verifyCliReport(report, loadedRecords, dir, secrets) {
+function verifyCliReport(report, loadedRecords, dir, secrets, cliJsonOutput, cliTextOutput) {
   assert.equal(report.dir, path.resolve(dir));
   assert.equal(report.files.scanned, loadedRecords.length);
   assert.equal(report.files.valid, loadedRecords.length);
@@ -1351,14 +1399,21 @@ function verifyCliReport(report, loadedRecords, dir, secrets) {
     assert.deepEqual(group.towerEats, expected.towerEats, `${key} 高塔吞食`);
     assert.deepEqual(group.minigames, expected.minigames, `${key} 小游戏统计`);
   }
-  const reportText = JSON.stringify(report);
-  for (const [secret, label] of secrets) {
-    assert.equal(reportText.includes(secret), false, `CLI 报告不应出现${label}`);
+  assert.equal(cliJsonOutput, `${JSON.stringify(report, null, 2)}\n`, 'CLI JSON 输出应与报告对象一致');
+  assert.ok(cliTextOutput.includes('平衡分析（只读）'), 'CLI 文本报告应有固定标题');
+  for (const [outputName, output] of [
+    ['JSON 聚合输出', cliJsonOutput],
+    ['文本报告', cliTextOutput],
+  ]) {
+    for (const [secret, label] of secrets) {
+      assert.equal(output.includes(secret), false, `CLI ${outputName}不应出现${label}`);
+    }
   }
 }
 
-async function runCliAnalysis(dir) {
-  const args = ['--import', 'tsx', 'src/analyzeBalance.ts', '--dir', dir, '--json'];
+async function runCliAnalysis(dir, json) {
+  const args = ['--import', 'tsx', 'src/analyzeBalance.ts', '--dir', dir];
+  if (json) args.push('--json');
   const res = spawnSync(process.execPath, args, {
     cwd: SERVER_DIR,
     encoding: 'utf8',
@@ -1366,8 +1421,8 @@ async function runCliAnalysis(dir) {
     maxBuffer: 64 * 1024 * 1024,
   });
   assert.equal(res.status, 0, `analyzeBalance CLI 失败（status=${res.status}）: ${res.stderr}`);
-  assert.ok(res.stdout && res.stdout.trim().length > 0, 'CLI 应输出 JSON');
-  return JSON.parse(res.stdout);
+  assert.ok(res.stdout && res.stdout.trim().length > 0, json ? 'CLI 应输出 JSON' : 'CLI 应输出文本报告');
+  return res.stdout;
 }
 
 // ---------------------------------------------------------------------------
@@ -1409,7 +1464,7 @@ async function main() {
     {
       const names = uniqueNames(2);
       const { code, host, clients } = await openRoom(h, names, secrets);
-      const { room, match } = await startMatch(h, code, clients, secrets);
+      const { room, match, seatNames } = await startMatch(h, code, clients, secrets);
       const played = await playFullMatch(h, room, match, clients, secrets, {
         reconnectClientIndex: 1,
         reconnectAtTick: 900,
@@ -1427,6 +1482,7 @@ async function main() {
         ticks: FRAME_COUNT,
         seed: match.seed,
         seatCount: 2,
+        seatNames,
       });
       const sampleTicks = verifySampleRows(record, true);
       verifyRecordVsObserved(record, played.observed, played.result, 'finished');
@@ -1472,6 +1528,7 @@ async function main() {
         ticks: FRAME_COUNT,
         seed: second.match.seed,
         seatCount: 2,
+        seatNames: second.seatNames,
       });
       verifySampleRows(loaded2.record, true);
       verifyRecordVsObserved(loaded2.record, played2.observed, played2.result, 'finished');
@@ -1489,7 +1546,7 @@ async function main() {
     {
       const names = uniqueNames(4);
       const { code, clients } = await openRoom(h, names, secrets);
-      const { room, match } = await startMatch(h, code, clients, secrets);
+      const { room, match, seatNames } = await startMatch(h, code, clients, secrets);
       const played = await playFullMatch(h, room, match, clients, secrets, {});
       const loaded = await capture('4人-完赛', {
         players: 4,
@@ -1503,6 +1560,7 @@ async function main() {
         ticks: FRAME_COUNT,
         seed: match.seed,
         seatCount: 4,
+        seatNames,
       });
       verifySampleRows(loaded.record, true);
       verifyRecordVsObserved(loaded.record, played.observed, played.result, 'finished');
@@ -1518,7 +1576,7 @@ async function main() {
     {
       const names = uniqueNames(8);
       const { code, clients } = await openRoom(h, names, secrets);
-      const { room, match } = await startMatch(h, code, clients, secrets);
+      const { room, match, seatNames } = await startMatch(h, code, clients, secrets);
       const played = await playFullMatch(h, room, match, clients, secrets, {});
       const loaded = await capture('8人-完赛', {
         players: 8,
@@ -1532,6 +1590,7 @@ async function main() {
         ticks: FRAME_COUNT,
         seed: match.seed,
         seatCount: 8,
+        seatNames,
       });
       verifySampleRows(loaded.record, true);
       verifyRecordVsObserved(loaded.record, played.observed, played.result, 'finished');
@@ -1547,7 +1606,7 @@ async function main() {
     {
       const names = uniqueNames(2);
       const { code, clients } = await openRoom(h, names, secrets);
-      const { room, match } = await startMatch(h, code, clients, secrets);
+      const { room, match, seatNames } = await startMatch(h, code, clients, secrets);
       const partial = await drivePartialFrames(h, room, match, clients, 120);
       const completedBeforeLeave = match.tick + 1;
       assert.equal(room.phase, 'playing');
@@ -1570,6 +1629,7 @@ async function main() {
         ticks: completedBeforeLeave,
         seed: match.seed,
         seatCount: 2,
+        seatNames,
       });
       verifySampleRows(loaded.record, false);
       verifyRecordVsObserved(loaded.record, partial.observed, null, 'abandoned');
@@ -1592,7 +1652,7 @@ async function main() {
     {
       const names = uniqueNames(4);
       const { code, clients } = await openRoom(h, names, secrets);
-      const { room, match } = await startMatch(h, code, clients, secrets);
+      const { room, match, seatNames } = await startMatch(h, code, clients, secrets);
       const partial = await drivePartialFrames(h, room, match, clients, 100);
       const completedBeforeClose = match.tick + 1;
       assert.equal(room.phase, 'playing');
@@ -1610,6 +1670,7 @@ async function main() {
         ticks: completedBeforeClose,
         seed: match.seed,
         seatCount: 4,
+        seatNames,
       });
       verifySampleRows(loaded.record, false);
       verifyRecordVsObserved(loaded.record, partial.observed, null, 'shutdown');
@@ -1632,12 +1693,14 @@ async function main() {
     for (const item of addedFiles) assertRecordPrivacy(item, secrets, dir);
     await assertRecordFileModes(addedFiles, dir);
 
-    // CLI --dir <临时目录> --json 只读核对摘要。
+    // CLI --dir <临时目录> --json/文本 只读核对摘要，且输出不泄露昵称等敏感信息。
     const beforeCliFiles = listFilesRecursive(dir).map((f) => [f, fs.statSync(f).size]);
-    const report = await runCliAnalysis(dir);
+    const cliJsonOutput = await runCliAnalysis(dir, true);
+    const cliTextOutput = await runCliAnalysis(dir, false);
     const afterCliFiles = listFilesRecursive(dir).map((f) => [f, fs.statSync(f).size]);
     assert.deepEqual(afterCliFiles, beforeCliFiles, 'CLI 运行不应修改/新增记录文件');
-    verifyCliReport(report, addedFiles, dir, secrets);
+    const report = JSON.parse(cliJsonOutput);
+    verifyCliReport(report, addedFiles, dir, secrets, cliJsonOutput, cliTextOutput);
 
     // ---------------------------------------------------------------------
     // 输出报告：逐局字节数、三种人数完赛样本体积及千局估算、正常/中断统计
@@ -1675,8 +1738,25 @@ async function main() {
           `1000 局估算 未压缩 ${estimate(u.mean)}，压缩 ${estimate(c.mean)}`,
       );
     }
+    lines.push('seatNames 每局增量（同一份修后真实完赛记录对象含/去 seatNames，相同 JSON.stringify + gzip 默认设置）:');
+    for (const players of [2, 4, 8]) {
+      const recs = addedFiles.filter((i) => i.record.reason === 'finished' && i.meta.players === players);
+      for (const item of recs) {
+        const d = measureSeatNamesOverhead(item.record);
+        assert.ok(d.addedUncompressed > 0, 'seatNames 应带来正的未压缩增量');
+        assert.ok(d.addedCompressed > 0, 'seatNames 应带来正的压缩增量');
+        const extra = (bytes) => `${((bytes * 1000) / (1024 * 1024)).toFixed(3)} MiB (${Math.round(bytes * 1000)} B)`;
+        lines.push(
+          `  - ${players} 人 ${item.label}: 每局新增 未压缩 +${d.addedUncompressed} B` +
+            `（含 seatNames ${d.uncompressedWith} B / 去 seatNames ${d.uncompressedWithout} B），` +
+            `压缩 +${d.addedCompressed} B（含 ${d.compressedWith} B / 去 ${d.compressedWithout} B）；` +
+            `1000 局额外空间 未压缩 ${extra(d.addedUncompressed)}，压缩 ${extra(d.addedCompressed)}`,
+        );
+      }
+    }
     lines.push(
-      `隐私检查: 逐文件解压与文件名核对 ${addedFiles.length} 个文件，昵称/token/roomId/matchId/playerId/IP 命中 0 次；文件权限 600、目录 700`,
+      `隐私检查: 逐文件解压核对 ${addedFiles.length} 个文件，正文昵称仅存在于顶层 seatNames（每席 1:1）；` +
+        `seatNames 之外昵称/token/roomId/matchId/playerId/IP 命中 0 次，文件名/路径及 HTTP/healthz/CLI 文本与 JSON 均未暴露昵称等敏感信息；文件权限 600、目录 700`,
     );
     lines.push(
       `HTTP 不可下载记录: 对真实记录路径及常见路径 ${httpAttempts} 次请求均非 200 且响应不含记录；/healthz 200 无敏感信息`,
@@ -1687,6 +1767,12 @@ async function main() {
         `分组 ${report.groups.map((g) => `${g.humans}人:${g.games.total}局`).join(' / ')}，摘要核对一致`,
     );
     lines.push('以上均为本临时目录内可重复验收脚本产生的样本，不代表线上长期平均值。');
+    for (const line of lines) {
+      for (const [secret, label] of secrets) {
+        if (label === 'IP' || label === '服务地址') continue;
+        assert.equal(line.includes(secret), false, `验收输出日志不应暴露${label}`);
+      }
+    }
     console.log(lines.join('\n'));
   } finally {
     if (h) {

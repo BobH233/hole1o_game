@@ -1,6 +1,7 @@
 // 多人对局平衡采集器（仅内存聚合，不写盘；由 GameServer 在生命周期点驱动）。
-// 记录只包含固定白名单字段与局内席位索引，绝不保存昵称、账号、IP、房间码、
-// matchId、token、问答选择/文本或原始消息；任何异常都不应影响对局、时钟或 RNG。
+// 记录只包含固定白名单字段、局内席位索引与顶层 seatNames（按 seat 索引记录开局展示昵称，
+// 每局一份，含补位 AI），不保存账号、IP、房间码、matchId、playerId、token、问答选择/文本或原始消息；
+// 昵称不写入文件名、日志、HTTP/CLI 输出，也不作为分组键。任何异常都不应影响对局、时钟或 RNG。
 // 格式说明见 docs/balance-record.md。
 
 import {
@@ -369,6 +370,8 @@ export interface BalanceRecord {
   seed: number;
   rules: BalanceRules;
   seats: BalanceSeatRecord[];
+  /** 可选扩展（新版记录恒有，旧 v1 可能缺失）：按 seat.index 映射开局最终展示昵称，含补位 AI。 */
+  seatNames?: string[];
   samples: number[][];
   kills: number[][];
   respawns: number[][];
@@ -541,6 +544,8 @@ export class BalanceRecorder {
   private readonly seatIds: string[];
   private readonly idToSeat: Map<string, number>;
   private readonly initialHuman: boolean[];
+  /** 开局服务端最终展示昵称快照（按 seat.index）；后续断线/重连/转 AI 不改写。 */
+  private readonly seatNames: string[];
   private readonly entityInfo: Map<string, EntityInfo>;
   private readonly seatState: SeatStateSnapshot[];
 
@@ -586,6 +591,7 @@ export class BalanceRecorder {
     this.seatIds = match.seats.map((s) => s.playerId);
     this.idToSeat = new Map(this.seatIds.map((id, i) => [id, i]));
     this.initialHuman = match.seats.map((s) => s.isHuman);
+    this.seatNames = match.seats.map((s) => s.name);
     this.seatState = match.seats.map((s) => ({ offline: s.offline, aiControlled: s.aiControlled }));
 
     this.entityInfo = new Map();
@@ -1136,6 +1142,7 @@ export class BalanceRecorder {
       seed: finiteNum(match.seed),
       rules: buildBalanceRules(layoutMapVersion),
       seats,
+      seatNames: this.seatNames.slice(),
       samples: this.samples.map((r) => r.slice()),
       kills: this.kills.map((r) => r.slice()),
       respawns: this.respawns.map((r) => r.slice()),
