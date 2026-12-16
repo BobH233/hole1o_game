@@ -2473,6 +2473,285 @@ try {
     ok(st.phase === 'playing' && st.rttMs === 42 && frame && frame.rttMs === 42, 'same-connection new-round full keeps current RTT in state and display', { state: st.rttMs, frameRtt: frame && frame.rttMs });
   }
 
+  // =========================================================================
+  console.log('\n[25] display frame caching: read-only metadata/static entries, snapshot isolation, invalidation');
+  {
+    const h = makeHarness();
+    const s = h.session;
+    const sock = h.guestLobby();
+    const initialEntities = [
+      { id: 'e1', active: true, x: -5, z: 5, rotY: 0.5, respawnAt: 0 },
+      { id: 'e2', active: true, x: 8, z: -4, rotY: 0, respawnAt: 0 },
+      {
+        id: 'ped_1', active: true, x: 0, z: 3, rotY: 0, respawnAt: 0, dist: 0, pedMode: 'walk',
+        vx: 1, vz: 0, alertX: 0, alertZ: 3, threatHoleId: null, fleeDirX: 1, fleeDirZ: 0, avoidSide: 1,
+      },
+      { id: 'gold_01', active: false, x: 0, z: -19, rotY: 0, respawnAt: 0 },
+    ];
+    h.clock.now = 1000;
+    h.startPlaying({ tick: 10, entities: initialEntities });
+    const frameA = s.sampleDisplay(1000);
+    ok(
+      frameA &&
+        Object.isFrozen(frameA.map) &&
+        Object.isFrozen(frameA.map.bounds) &&
+        Object.isFrozen(frameA.map.initialSpawns) &&
+        Object.isFrozen(frameA.map.initialSpawns[0]) &&
+        Object.isFrozen(frameA.map.goldSpawns) &&
+        Object.isFrozen(frameA.map.goldSpawns[0]) &&
+        Object.isFrozen(frameA.map.blockThemes),
+      'map metadata and its nested copies are frozen read-only values',
+    );
+    ok(Object.isFrozen(frameA.seats) && frameA.seats.every((seat) => Object.isFrozen(seat)), 'seat metadata entries are frozen read-only values');
+    ok(
+      Object.isFrozen(frameA.sim.entities.e1) &&
+        Object.isFrozen(frameA.sim.entities.e2) &&
+        Object.isFrozen(frameA.sim.entities.gold_01) &&
+        Object.isFrozen(frameA.sim.pickups.pk_0) &&
+        Object.isFrozen(frameA.sim.pickups.pk_1),
+      'unchanged static entity/pickup display entries are frozen read-only values',
+    );
+    const mapA = frameA.map;
+    const seatsA = frameA.seats;
+    const e1A = frameA.sim.entities.e1;
+    const e2A = frameA.sim.entities.e2;
+    const pedFullA = frameA.sim.entities.ped_1;
+    const goldA = frameA.sim.entities.gold_01;
+    const pk0A = frameA.sim.pickups.pk_0;
+    const pk1A = frameA.sim.pickups.pk_1;
+
+    const frameB = s.sampleDisplay(1016);
+    ok(frameB.map === mapA && frameB.seats === seatsA, 'unchanged frames share cached map and seat metadata');
+    ok(
+      frameB.sim.entities.e1 === e1A &&
+        frameB.sim.entities.e2 === e2A &&
+        frameB.sim.entities.gold_01 === goldA &&
+        frameB.sim.pickups.pk_0 === pk0A &&
+        frameB.sim.pickups.pk_1 === pk1A,
+      'unchanged static entities and pickups reuse cached display entries',
+    );
+    ok(frameB.sim.entities.ped_1 === pedFullA && frameB.sim.entities.ped_1.pedMode === 'walk', 'untracked full-snapshot pedestrian entry is cached until its authoritative sample changes');
+
+    // Delta: hole score/radius, AI takeover flag, dynamic ped, gold crate activation, pickup change, preview.
+    const crates1 = [
+      { id: 'gold_01', x: 0, z: -19 },
+      { id: 'gold_02', x: 36, z: 14 },
+      { id: 'gold_03', x: -36, z: -14 },
+    ];
+    h.clock.now = 1100;
+    sock.receive(deltaMsg(s.getAuthoritativeView(), {
+      tick: 11,
+      holeDeltas: [
+        { id: 'p2', score: 520, r: 1.2, x: 0.2, z: 0, alive: true },
+        { id: 'p1', aiControlled: true, x: 11, z: 5, vx: 1, vz: 0 },
+      ],
+      entities: [
+        { id: 'e1', active: false, respawnAt: 400 },
+        {
+          id: 'ped_1', active: true, x: 1, z: 3, rotY: 0.1, respawnAt: 0, dist: 1, pedMode: 'react',
+          vx: 0, vz: 0, alertX: 2, alertZ: 4, threatHoleId: 'p2', reactUntil: 40, fleeDirX: 1, fleeDirZ: 0, avoidSide: 1,
+        },
+        { id: 'gold_01', active: true, x: 0, z: -19, rotY: 0, respawnAt: 0 },
+      ],
+      pickups: [{ id: 'pk_1', active: true, respawnAt: 0 }],
+      goldPreview: crates1,
+    }));
+    h.clock.now = 1250;
+    const frameC = s.sampleDisplay(1250); // renderTime 1150 > disappearance sample 1100 for e1
+    ok(frameC.map === mapA && frameC.seats === seatsA, 'same-match delta keeps cached map/seat metadata');
+    ok(frameC.sim.entities.e2 === e2A && frameC.sim.pickups.pk_0 === pk0A, 'untouched static entities/pickups stay cached after an unrelated delta');
+    ok(frameC.sim.entities.e1 !== e1A && frameC.sim.entities.e1.active === false, 'changed entity invalidates its cached display entry');
+    ok(frameC.sim.entities.gold_01 !== goldA && frameC.sim.entities.gold_01.active === true, 'gold crate activation invalidates its cached inactive entry');
+    ok(frameC.sim.pickups.pk_1 !== pk1A && frameC.sim.pickups.pk_1.active === true, 'changed pickup invalidates its cached display entry');
+    ok(
+      frameC.sim.holes.find((x) => x.id === 'p2').score === 520 &&
+        frameC.sim.holes.find((x) => x.id === 'p2').r === 1.2,
+      'authoritative hole delta still reaches fresh render holes',
+    );
+    ok(
+      frameC.sim.entities.ped_1.pedMode === 'react' &&
+        frameC.sim.entities.ped_1.threatHoleId === 'p2' &&
+        frameC.sim.entities.ped_1.reactUntil === 2,
+      'pedestrian sample animation state updates the tracked display entry',
+    );
+    ok(
+      Object.isFrozen(frameC.goldPreview) &&
+        frameC.goldPreview.every((c) => Object.isFrozen(c)) &&
+        frameC.goldPreview[0].id === 'gold_01' &&
+        frameC.goldPreview[1].x === 36,
+      'gold preview copy is frozen and carries the new authoritative crates',
+    );
+    const previewC = frameC.goldPreview;
+    ok(frameC.goldPreview !== crates1 && frameC.goldPreview[0] !== crates1[0], 'display gold preview does not alias mutable authoritative preview objects');
+    ok(
+      frameA.tick === 10 &&
+        frameA.sim.holes[0].score === 0 &&
+        e1A.active === true &&
+        pedFullA.pedMode === 'walk' &&
+        goldA.active === false &&
+        pk1A.active === false,
+      'previous frame holes/entities/pickups stay unchanged after later deltas',
+    );
+    ok(
+      mapA.seed === 424242 && seatsA.find((x) => x.playerId === 'p1').aiControlled === false,
+      'previous frame map/seat metadata stays unchanged after later deltas',
+    );
+
+    const frameC2 = s.sampleDisplay(1266);
+    ok(frameC2.goldPreview === previewC, 'unchanged gold preview reuses its frozen display copy');
+    h.clock.now = 1300;
+    sock.receive(deltaMsg(s.getAuthoritativeView(), {
+      tick: 12,
+      holeDeltas: [{ id: 'p2', x: 0.3, z: 0 }],
+      entities: [],
+      goldPreview: crates1.map((c) => ({ ...c, x: c.x + 1 })),
+    }));
+    const frameD = s.sampleDisplay(1300);
+    ok(frameD.goldPreview !== previewC && frameD.goldPreview[0].x === 1, 'new authoritative gold preview array invalidates the cached copy');
+    ok(previewC[0].x === 0 && frameC.goldPreview[0].x === 0, 'older frame gold preview stays unchanged after a new preview');
+
+    // Pedestrian disappearance and same-ID respawn: old tracked frame entry is never mutated.
+    const pedC = frameC.sim.entities.ped_1;
+    h.clock.now = 1400;
+    sock.receive(deltaMsg(s.getAuthoritativeView(), {
+      tick: 13,
+      holeDeltas: [{ id: 'p2', x: 0.4, z: 0 }],
+      entities: [{ id: 'ped_1', active: false, respawnAt: 400 }],
+    }));
+    h.clock.now = 1500;
+    let frame = s.sampleDisplay(1500);
+    ok(
+      frame.sim.entities.ped_1.active === false && frame.sim.entities.ped_1.respawnAt === 20,
+      'hidden pedestrian updates after its disappearance sample',
+    );
+    ok(
+      pedC.active === true && pedC.x === 1 && pedC.pedMode === 'react' && pedC.threatHoleId === 'p2',
+      'earlier pedestrian display entry is not mutated by disappearance',
+    );
+    h.clock.now = 1600;
+    sock.receive(deltaMsg(s.getAuthoritativeView(), {
+      tick: 14,
+      holeDeltas: [{ id: 'p2', x: 0.5, z: 0 }],
+      entities: [{
+        id: 'ped_1', active: true, x: 10, z: 5, rotY: 0, respawnAt: 0, dist: 0, pedMode: 'flee',
+        vx: -2, vz: 0.5, reactUntil: 60, alertX: 4, alertZ: 1, threatHoleId: 'p1', fleeDirX: -1, fleeDirZ: 0, avoidSide: 1,
+      }],
+    }));
+    frame = s.sampleDisplay(1600);
+    ok(
+      frame.sim.entities.ped_1.active === true &&
+        frame.sim.entities.ped_1.x === 10 &&
+        frame.sim.entities.ped_1.z === 5 &&
+        frame.sim.entities.ped_1.pedMode === 'flee' &&
+        frame.sim.entities.ped_1.threatHoleId === 'p1',
+      'same-ID respawn bypasses stale cache and shows the new life immediately',
+    );
+    ok(
+      pedC.active === true && pedC.x === 1 && pedC.z === 3 && pedC.pedMode === 'react',
+      'earlier tracked pedestrian frame remains unchanged after same-ID respawn',
+    );
+
+    // Full recovery replacement: new layout + seat AI takeover flags invalidate cached metadata/entries.
+    const fullSeats = makeSeats();
+    fullSeats.find((x) => x.playerId === 'p1').aiControlled = true;
+    const fullLayout = { ...baseLayout, seed: 777777, mapVersion: 7, goldSpawns: [] };
+    const newEntities = [
+      { id: 'e1', active: true, x: -5, z: 5, rotY: 0, respawnAt: 0 },
+      { id: 'e2', active: false, x: 9, z: -4, rotY: 0, respawnAt: 0 },
+      {
+        id: 'ped_1', active: true, x: 3, z: 3, rotY: 0, respawnAt: 0, dist: 2, pedMode: 'calm',
+        vx: 2, vz: 0, alertX: 0, alertZ: 3, threatHoleId: null, fleeDirX: 1, fleeDirZ: 0, avoidSide: 1,
+      },
+      { id: 'gold_01', active: false, x: 0, z: -19, rotY: 0, respawnAt: 0 },
+    ];
+    h.clock.now = 1700;
+    sock.receive(fullMsg({
+      tick: 25, youId: 'p2', token: 'tok-full', seats: fullSeats, layout: fullLayout, entities: newEntities, goldPreview: null,
+    }));
+    const frameFull = s.sampleDisplay(1700);
+    ok(
+      frameFull.map !== mapA && frameFull.map.seed === 777777 && frameFull.map.mapVersion === 7 && frameFull.map.goldSpawns.length === 0,
+      'full replacement invalidates cached map metadata for the new layout',
+    );
+    ok(
+      frameFull.seats !== seatsA && frameFull.seats.find((x) => x.playerId === 'p1').aiControlled === true,
+      'full replacement invalidates cached seat metadata after AI takeover',
+    );
+    ok(
+      seatsA.find((x) => x.playerId === 'p1').aiControlled === false && mapA.seed === 424242,
+      'older frame seat/map metadata stays unchanged after full replacement',
+    );
+    ok(
+      frameFull.sim.entities.e1 !== e1A &&
+        frameFull.sim.entities.e1.active === true &&
+        frameFull.sim.entities.e2.active === false &&
+        frameFull.sim.entities.ped_1.x === 3 &&
+        frameFull.sim.entities.ped_1.pedMode === 'calm' &&
+        frameFull.sim.entities.gold_01.active === false,
+      'full replacement invalidates cached static/pedestrian/gold entity entries',
+    );
+    ok(frameC.sim.entities.ped_1.pedMode === 'react' && pedC.x === 1, 'older tracked pedestrian frame stays unchanged after full replacement');
+
+    // Reconnect full replacement on a new connection also invalidates cached metadata.
+    sock.serverClose(1006, 'network lost');
+    h.advance(5);
+    h.tick();
+    const reconnectSock = h.sock;
+    ok(reconnectSock !== sock, 'precondition: reconnect opens a new socket');
+    reconnectSock.open();
+    const reconnectLayout = { ...baseLayout, seed: 888888, mapVersion: 8 };
+    const reconnectSeats = makeSeats();
+    h.clock.now = 1800;
+    reconnectSock.receive(fullMsg({
+      tick: 30, youId: 'p2', token: 'tok-re', seats: reconnectSeats, layout: reconnectLayout, entities: newEntities,
+    }));
+    const frameRe = s.sampleDisplay(1800);
+    ok(
+      frameRe.map !== frameFull.map && frameRe.map.seed === 888888 && frameRe.map.mapVersion === 8,
+      'reconnect full replaces cached map metadata',
+    );
+    ok(
+      frameRe.seats !== frameFull.seats &&
+        frameRe.seats.find((x) => x.playerId === 'p1').aiControlled === false &&
+        frameFull.seats.find((x) => x.playerId === 'p1').aiControlled === true,
+      'reconnect full replaces cached seat metadata without mutating the older frame',
+    );
+    ok(
+      frameRe.sim.entities.ped_1.x === 3 && frameRe.sim.entities.ped_1.pedMode === 'calm' && frameFull.sim.entities.ped_1.x === 3,
+      'reconnect full rebuilds entity display entries from the replacement snapshot',
+    );
+  }
+
+  // =========================================================================
+  console.log('\n[26] ended-frame compatible result cache is frozen and stable');
+  {
+    const h = makeHarness();
+    const s = h.session;
+    const sock = h.guestLobby();
+    h.clock.now = 5000;
+    h.startPlaying({ tick: 10 });
+    const result = makeResult('m_K7M2QX_1');
+    sock.receive(deltaMsg(s.getAuthoritativeView(), {
+      tick: 2399, phase: 'ended',
+      holeDeltas: [{ id: 'p2', score: 2600, r: 3.0, buildingsEaten: 7, opponentsEaten: 2 }],
+      events: [],
+      result,
+    }));
+    const frameEnded = s.sampleDisplay(5000);
+    const cachedResult = frameEnded.sim.result;
+    ok(
+      cachedResult &&
+        Object.isFrozen(cachedResult) &&
+        Object.isFrozen(cachedResult.ranking) &&
+        cachedResult.ranking.every((row) => Object.isFrozen(row)) &&
+        cachedResult.ranking.length === 3,
+      'ended-frame compatible result and ranking rows are frozen read-only values',
+    );
+    const frameEnded2 = s.sampleDisplay(5016);
+    ok(frameEnded2.sim.result === cachedResult, 'ended-frame compatible result is reused while result and tick are unchanged');
+    ok(frameEnded.sim.result.ranking[0].score === 2600 && cachedResult.playerRank === 1, 'cached ended result keeps the authoritative ranking values');
+  }
+
   console.log(`\nONLINE SESSION PASS — ${passed} checks`);
 } finally {
   await vite.close();

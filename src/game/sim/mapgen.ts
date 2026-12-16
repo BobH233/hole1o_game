@@ -378,25 +378,34 @@ const normRot = (r: number): number => ((r % TAU) + TAU) % TAU;
 // Routes and flee/walk behaviour are untouched; only startDist changes.
 // ---------------------------------------------------------------------------
 const PED_PHASE_STEP = 0.2;
-const pedPhaseCache = new Map<string, number[]>();
+interface LegalPedPhase {
+  dist: number;
+  x: number;
+  z: number;
+}
+const pedPhaseCache = new Map<string, LegalPedPhase[]>();
+const DIST_PREFILTER_MARGIN = 1e-9;
 
 function pedPhaseReservedClear(x: number, z: number): boolean {
   for (const s of SPAWN_RESERVED_POINTS) {
-    if (Math.hypot(x - s.x, z - s.z) < PED_SPAWN_CLEARANCE) return false;
+    const dx = x - s.x;
+    const dz = z - s.z;
+    if (Math.abs(dx) > PED_SPAWN_CLEARANCE + DIST_PREFILTER_MARGIN || Math.abs(dz) > PED_SPAWN_CLEARANCE + DIST_PREFILTER_MARGIN) continue;
+    if (Math.hypot(dx, dz) < PED_SPAWN_CLEARANCE) return false;
   }
   return true;
 }
 
-function legalPedPhases(routeId: string, len: number): number[] {
+function legalPedPhases(routeId: string, len: number): LegalPedPhase[] {
   const cached = pedPhaseCache.get(routeId);
   if (cached) return cached;
-  const out: number[] = [];
+  const out: LegalPedPhase[] = [];
   const n = Math.max(1, Math.round(len / PED_PHASE_STEP));
   const stride = len / n;
   for (let i = 0; i < n; i++) {
     const d = i * stride;
     const pose = sampleRoute(routeId, d);
-    if (pedPhaseReservedClear(pose.x, pose.z)) out.push(d);
+    if (pedPhaseReservedClear(pose.x, pose.z)) out.push({ dist: d, x: pose.x, z: pose.z });
   }
   pedPhaseCache.set(routeId, out);
   return out;
@@ -415,17 +424,18 @@ function choosePedStartDist(
     return { dist, pose: { x: pose.x, z: pose.z } };
   }
   let best = allowed[0];
-  let bestPose = sampleRoute(routeId, best);
   let bestScore = Infinity;
-  for (const d of allowed) {
-    const pose = sampleRoute(routeId, d);
-    let delta = Math.abs(d - ideal);
+  for (const cand of allowed) {
+    let delta = Math.abs(cand.dist - ideal);
     if (delta > len / 2) delta = len - delta;
     // Keep opening centres apart across every route (only the frame-0 pose; no runtime
     // ped-ped collision is added). Hard-penalise anything below the minimum spacing.
     let spacing = 0;
     for (const p of chosen) {
-      const gap = Math.hypot(pose.x - p.x, pose.z - p.z);
+      const dx = cand.x - p.x;
+      const dz = cand.z - p.z;
+      if (Math.abs(dx) > 1.1 + DIST_PREFILTER_MARGIN || Math.abs(dz) > 1.1 + DIST_PREFILTER_MARGIN) continue;
+      const gap = Math.hypot(dx, dz);
       if (gap < PED_START_MIN_SPACING) {
         spacing += 1e6 + (PED_START_MIN_SPACING - gap) * 1e5;
       } else if (gap < 1.1) {
@@ -435,11 +445,10 @@ function choosePedStartDist(
     const score = delta + spacing;
     if (score < bestScore - 1e-9) {
       bestScore = score;
-      best = d;
-      bestPose = pose;
+      best = cand;
     }
   }
-  return { dist: best, pose: { x: bestPose.x, z: bestPose.z } };
+  return { dist: best.dist, pose: { x: best.x, z: best.z } };
 }
 
 // Fixed road furniture derived from the road network (markings in baseWorld).
@@ -500,6 +509,8 @@ const LANE_SAMPLES: Array<{ x: number; z: number }> = (() => {
   return out;
 })();
 const LANE_HALF = 0.63;
+/** Conservative axis cull for parked-car lane clearance checks: beyond this, gap - LANE_HALF > 0.06. */
+const PARKED_LANE_CULL = Math.hypot(1.28, 0.61) + LANE_HALF + 0.06 + 1e-6;
 
 // ---------------------------------------------------------------------------
 // Pedestrian / spawn resource scoring shared by generator + validation.
@@ -884,6 +895,7 @@ function buildMap(mapSeed: number, attempt: number): MapLayout {
     for (const b of BLOCKS) if (rectOverlap(rect, { x0: b.x0, x1: b.x1, z0: b.z0, z1: b.z1 })) return false;
     // moving lanes
     for (const s of LANE_SAMPLES) {
+      if (Math.abs(s.x - spot.x) > PARKED_LANE_CULL || Math.abs(s.z - spot.z) > PARKED_LANE_CULL) continue;
       if (orientedGap(s.x, s.z, spot.x, spot.z, spot.rotY, 1.28, 0.61) - LANE_HALF < 0.06) return false;
     }
     for (const r of INTERSECTION_RECTS) if (rectOverlap(rr, r)) return false;
@@ -1246,8 +1258,12 @@ function buildMap(mapSeed: number, attempt: number): MapLayout {
   const insideZone = (r: ZoneRect, x: number, z: number, rad: number): boolean =>
     x >= r.x0 + rad + 0.05 && x <= r.x1 - rad - 0.05 && z >= r.z0 + rad + 0.05 && z <= r.z1 - rad - 0.05;
   const newLaneClear = (x: number, z: number, rad: number): boolean => {
+    const minDist = LANE_HALF + rad + 0.25;
     for (const s of LANE_SAMPLES) {
-      if (Math.hypot(x - s.x, z - s.z) < LANE_HALF + rad + 0.25) return false;
+      const dx = x - s.x;
+      const dz = z - s.z;
+      if (Math.abs(dx) > minDist + DIST_PREFILTER_MARGIN || Math.abs(dz) > minDist + DIST_PREFILTER_MARGIN) continue;
+      if (Math.hypot(dx, dz) < minDist) return false;
     }
     return true;
   };
@@ -1782,20 +1798,23 @@ export function validateMap(layout: MapLayout): string[] {
       pedObstacles.push({ id: d.id, kind: 'circle', hx: 0, hz: 0, r: 0.45, x: d.x, z: d.z });
     }
   }
-  const pedClear = (x: number, z: number): number => {
-    let min = Infinity;
+  const pedPointBlocked = (x: number, z: number): boolean => {
     for (const ob of pedObstacles) {
       const dx = x - ob.x;
       const dz = z - ob.z;
-      let c: number;
       if (ob.kind === 'aabb') {
         const qx = Math.abs(dx) - ob.hx;
         const qz = Math.abs(dz) - ob.hz;
-        c = qx < 0 && qz < 0 ? Math.max(qx, qz) : Math.hypot(Math.max(qx, 0), Math.max(qz, 0));
-      } else c = Math.hypot(dx, dz) - ob.r;
-      if (c < min) min = c;
+        if (qx >= 0.02 || qz >= 0.02) continue;
+        const c = qx < 0 && qz < 0 ? Math.max(qx, qz) : Math.hypot(Math.max(qx, 0), Math.max(qz, 0));
+        if (c < 0.02) return true;
+      } else {
+        const cull = 0.02 + DIST_PREFILTER_MARGIN;
+        if (Math.abs(dx) - ob.r >= cull || Math.abs(dz) - ob.r >= cull) continue;
+        if (Math.hypot(dx, dz) - ob.r < 0.02) return true;
+      }
     }
-    return min;
+    return false;
   };
   for (const r of ALL_PED_ROUTES) {
     for (const s of r.segs) {
@@ -1805,7 +1824,7 @@ export function validateMap(layout: MapLayout): string[] {
         const t = k / n;
         const x = s[0] + (s[2] - s[0]) * t;
         const z = s[1] + (s[3] - s[1]) * t;
-        if (pedClear(x, z) < 0.02) {
+        if (pedPointBlocked(x, z)) {
           issues.push(`ped route ${r.id} blocked near (${x.toFixed(1)},${z.toFixed(1)})`);
           break;
         }
@@ -1924,7 +1943,10 @@ export function validateMap(layout: MapLayout): string[] {
       }
       if (rect.x0 < PLAY_BOUNDS.minX || rect.x1 > PLAY_BOUNDS.maxX || rect.z0 < PLAY_BOUNDS.minZ || rect.z1 > PLAY_BOUNDS.maxZ) issues.push(`${d.id} outside bounds`);
       let minLane = Infinity;
-      for (const s of LANE_SAMPLES) minLane = Math.min(minLane, orientedGap(s.x, s.z, d.x, d.z, d.rotY, 1.28, 0.61) - LANE_HALF);
+      for (const s of LANE_SAMPLES) {
+        if (Math.abs(s.x - d.x) > PARKED_LANE_CULL || Math.abs(s.z - d.z) > PARKED_LANE_CULL) continue;
+        minLane = Math.min(minLane, orientedGap(s.x, s.z, d.x, d.z, d.rotY, 1.28, 0.61) - LANE_HALF);
+      }
       if (minLane < 0.04) issues.push(`${d.id} blocks moving lane (${minLane.toFixed(2)})`);
       for (const r of INTERSECTION_RECTS) if (rectOverlap(rr, r)) issues.push(`${d.id} in intersection`);
       for (const r of CROSSWALK_RECTS) if (rectOverlap(rr, r)) issues.push(`${d.id} on crosswalk`);
@@ -2064,8 +2086,12 @@ export function validateMap(layout: MapLayout): string[] {
       if (blocked) break;
     }
     if (Math.abs(d.z) < 58 && d.x > -70 && d.x < 59) {
+      const need = LANE_HALF + d.solidR + 0.05;
       for (const s of LANE_SAMPLES) {
-        if (Math.hypot(d.x - s.x, d.z - s.z) < LANE_HALF + d.solidR + 0.05) {
+        const dx = d.x - s.x;
+        const dz = d.z - s.z;
+        if (Math.abs(dx) > need + DIST_PREFILTER_MARGIN || Math.abs(dz) > need + DIST_PREFILTER_MARGIN) continue;
+        if (Math.hypot(dx, dz) < need) {
           issues.push(`${d.id} new prop too close to moving lane`);
           break;
         }

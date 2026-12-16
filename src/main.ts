@@ -163,10 +163,20 @@ async function boot(): Promise<void> {
     fixedQuality = qParam;
   }
 
+  let lastRenderWidth = -1;
+  let lastRenderHeight = -1;
+  let lastRenderDpr = -1;
   const resize = (): void => {
     const w = appEl.clientWidth || window.innerWidth;
     const h = appEl.clientHeight || window.innerHeight;
-    renderer.resize(w, h);
+    const dpr = window.devicePixelRatio || 1;
+    // Window resize and ResizeObserver often report the same box for one layout change.
+    if (w !== lastRenderWidth || h !== lastRenderHeight || dpr !== lastRenderDpr) {
+      lastRenderWidth = w;
+      lastRenderHeight = h;
+      lastRenderDpr = dpr;
+      renderer.resize(w, h);
+    }
     ui.invalidateNearbyLayout();
     minimap.invalidateLayout();
   };

@@ -113,6 +113,19 @@ function samplePedAt(samples: readonly PedTrackSample[], renderTimeMs: number): 
 const RECONNECT_RESPONSE_TIMEOUT_MS = 5000;
 const FULL_REQUEST_THROTTLE_MS = 250;
 
+// The authoritative view replaces its goldPreview array on each preview delta/full, so deriving
+// one frozen copy per source array keeps old display frames stable without re-copying every frame.
+const goldPreviewCopyCache = new WeakMap<readonly GoldCratePosition[], GoldCratePosition[]>();
+
+function copyGoldPreview(preview: readonly GoldCratePosition[]): GoldCratePosition[] {
+  const cached = goldPreviewCopyCache.get(preview);
+  if (cached) return cached;
+  const copies = preview.map((c) => Object.freeze({ ...c }) as GoldCratePosition);
+  Object.freeze(copies);
+  goldPreviewCopyCache.set(preview, copies);
+  return copies;
+}
+
 export interface ReconnectCredential {
   v: 1;
   roomId: string;
@@ -721,7 +734,7 @@ export class OnlineSession implements LobbyController {
       result: this.resultView,
       spectator: this.spectator,
       goldActive: view.goldActive,
-      goldPreview: view.goldPreview ? view.goldPreview.map((c) => ({ ...c })) : null,
+      goldPreview: view.goldPreview ? copyGoldPreview(view.goldPreview) : null,
       rttMs: this.connectionRttMs(),
       prediction: this.predictor.getDiagnostics(),
       remoteHoldingMs,

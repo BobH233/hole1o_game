@@ -112,6 +112,10 @@ const PED_TRIGGER_BASE = 2.75;
 const PED_TRIGGER_PER_RADIUS = 1.1;
 const PED_TRIGGER_MAX_RADIUS = 4.2;
 const PED_KEEP_FACTOR = 1.34;
+const PED_AVOID_BASE_ANGLES = [0.42, 0.78, 1.1, 1.4, 1.75, 2.1, 2.5, 3.05] as const;
+/** Conservative axis prefilter margin (coordinates stay far below 1e3). */
+const DIST_PREFILTER_MARGIN = 1e-9;
+const PED_GRID_CELL = 4;
 
 function pedTriggerRadius(holeRadius: number, traits: PedTraits): number {
   return (PED_TRIGGER_BASE + Math.min(holeRadius, PED_TRIGGER_MAX_RADIUS) * PED_TRIGGER_PER_RADIUS) * traits.vision;
@@ -206,6 +210,11 @@ export class Simulation {
   private holeDefMap = new Map<string, HoleDef>();
   private pedTraits = new Map<string, PedTraits>();
   private pedObstacles: PedObstacle[] = [];
+  private pedObstacleIds = new Set<string>();
+  private pedGrid: Array<number[] | undefined> = [];
+  private pedGridNx = 0;
+  private pedGridNz = 0;
+  private pedGridDirty = true;
   /** Single-player-only renewal of swallowed low-value street props. */
   private renewal!: RenewalSystem;
 
@@ -240,6 +249,8 @@ export class Simulation {
     this.holeDefMap = new Map(L.holes.map((d) => [d.id, d]));
     this.pedTraits = new Map();
     this.pedObstacles = [];
+    this.pedObstacleIds.clear();
+    this.pedGridDirty = true;
     for (const def of this.pedRouteDefs) {
       if (def.kind !== 'ped') continue;
       const n = parseInt(def.id.replace(/\D+/g, ''), 10) || 1;
@@ -269,6 +280,7 @@ export class Simulation {
         this.pedObstacles.push({ id: def.id, shape: 'circle', hx: 0, hz: 0, r: 0.42 });
       }
     }
+    for (const ob of this.pedObstacles) this.pedObstacleIds.add(ob.id);
   }
 
   private makeRound(mode: GameMode, phase: SimPhase, opts?: RoundOptions): SimState {
@@ -583,6 +595,70 @@ export class Simulation {
   // Street pedestrians: stroll → startle → sprint → calm return
   // -------------------------------------------------------------------------
 
+  private rebuildPedGrid(): void {
+    const s = this.state;
+    const b = PLAY_BOUNDS;
+    const cell = PED_GRID_CELL;
+    const nx = Math.max(1, Math.ceil((b.maxX - b.minX) / cell));
+    const nz = Math.max(1, Math.ceil((b.maxZ - b.minZ) / cell));
+    const grid: Array<number[] | undefined> = new Array(nx * nz);
+    const clear = PED_RADIUS + PED_AVOID_MARGIN;
+    for (let i = 0; i < this.pedObstacles.length; i++) {
+      const ob = this.pedObstacles[i];
+      const os = s.entities[ob.id];
+      if (!os) continue;
+      const ox = os.x;
+      const oz = os.z;
+      let x0: number;
+      let x1: number;
+      let z0: number;
+      let z1: number;
+      if (ob.shape === 'aabb') {
+        const ex = ob.hx + clear;
+        const ez = ob.hz + clear;
+        x0 = ox - ex;
+        x1 = ox + ex;
+        z0 = oz - ez;
+        z1 = oz + ez;
+      } else {
+        const rr = ob.r + clear;
+        x0 = ox - rr;
+        x1 = ox + rr;
+        z0 = oz - rr;
+        z1 = oz + rr;
+      }
+      let ix0 = Math.floor((x0 - b.minX) / cell);
+      let ix1 = Math.floor((x1 - b.minX) / cell);
+      let iz0 = Math.floor((z0 - b.minZ) / cell);
+      let iz1 = Math.floor((z1 - b.minZ) / cell);
+      if (ix0 < 0) ix0 = 0;
+      if (iz0 < 0) iz0 = 0;
+      if (ix1 >= nx) ix1 = nx - 1;
+      if (iz1 >= nz) iz1 = nz - 1;
+      if (ix0 > ix1 || iz0 > iz1) continue;
+      for (let iz = iz0; iz <= iz1; iz++) {
+        for (let ix = ix0; ix <= ix1; ix++) {
+          const k = iz * nx + ix;
+          const bucket = grid[k];
+          if (bucket) bucket.push(i);
+          else grid[k] = [i];
+        }
+      }
+    }
+    this.pedGrid = grid;
+    this.pedGridNx = nx;
+    this.pedGridNz = nz;
+    this.pedGridDirty = false;
+  }
+
+  private pedGridAt(x: number, z: number): number[] | undefined {
+    if (this.pedGridDirty) this.rebuildPedGrid();
+    // A push can temporarily move a pedestrian outside the field before the end-of-pass clamp.
+    const ix = clamp(Math.floor((x - PLAY_BOUNDS.minX) / PED_GRID_CELL), 0, this.pedGridNx - 1);
+    const iz = clamp(Math.floor((z - PLAY_BOUNDS.minZ) / PED_GRID_CELL), 0, this.pedGridNz - 1);
+    return this.pedGrid[iz * this.pedGridNx + ix];
+  }
+
   private pedPointFree(x: number, z: number): boolean {
     const s = this.state;
     if (
@@ -593,8 +669,11 @@ export class Simulation {
     ) {
       return false;
     }
+    const bucket = this.pedGridAt(x, z);
+    if (!bucket) return true;
     const clear = PED_RADIUS + PED_AVOID_MARGIN;
-    for (const ob of this.pedObstacles) {
+    for (const i of bucket) {
+      const ob = this.pedObstacles[i];
       const os = s.entities[ob.id];
       if (!os.active) continue;
       const dx = x - os.x;
@@ -602,9 +681,11 @@ export class Simulation {
       if (ob.shape === 'aabb') {
         const ex = ob.hx + clear;
         const ez = ob.hz + clear;
-        if (dx > -ex && dx < ex && dz > -ez && dz < ez) return false;
+        if (dx <= -ex || dx >= ex || dz <= -ez || dz >= ez) continue;
+        return false;
       } else {
         const rr = ob.r + clear;
+        if (Math.abs(dx) >= rr || Math.abs(dz) >= rr) continue;
         if (dx * dx + dz * dz < rr * rr) return false;
       }
     }
@@ -630,14 +711,19 @@ export class Simulation {
     const dz = desiredZ / dl;
     if (this.pedPathFree(st.x, st.z, dx, dz, reach)) return { x: dx, z: dz };
     const side = st.avoidSide ?? traits.avoidSide;
-    const base = [0.42, 0.78, 1.1, 1.4, 1.75, 2.1, 2.5, 3.05];
-    const angles: number[] = [];
-    for (const a of base) angles.push(a * side);
-    for (const a of base) angles.push(-a * side);
-    angles.push(Math.PI);
-    for (const a of angles) {
-      const c = Math.cos(a);
-      const s = Math.sin(a);
+    for (let pass = 0; pass < 2; pass++) {
+      for (const a of PED_AVOID_BASE_ANGLES) {
+        const angle = pass === 0 ? a * side : -a * side;
+        const c = Math.cos(angle);
+        const s = Math.sin(angle);
+        const cx = dx * c - dz * s;
+        const cz = dx * s + dz * c;
+        if (this.pedPathFree(st.x, st.z, cx, cz, reach)) return { x: cx, z: cz };
+      }
+    }
+    {
+      const c = Math.cos(Math.PI);
+      const s = Math.sin(Math.PI);
       const cx = dx * c - dz * s;
       const cz = dx * s + dz * c;
       if (this.pedPathFree(st.x, st.z, cx, cz, reach)) return { x: cx, z: cz };
@@ -655,7 +741,20 @@ export class Simulation {
     st.x = clamp(st.x, minX, maxX);
     st.z = clamp(st.z, minZ, maxZ);
     for (let iter = 0; iter < 2; iter++) {
-      for (const ob of this.pedObstacles) {
+      let last = -1;
+      for (;;) {
+        const bucket = this.pedGridAt(st.x, st.z);
+        if (!bucket) break;
+        let idx = -1;
+        for (let k = 0; k < bucket.length; k++) {
+          if (bucket[k] > last) {
+            idx = bucket[k];
+            break;
+          }
+        }
+        if (idx < 0) break;
+        last = idx;
+        const ob = this.pedObstacles[idx];
         const os = s.entities[ob.id];
         if (!os.active) continue;
         const dx = st.x - os.x;
@@ -663,7 +762,8 @@ export class Simulation {
         if (ob.shape === 'aabb') {
           const ex = ob.hx + PED_RADIUS;
           const ez = ob.hz + PED_RADIUS;
-          if (Math.abs(dx) < ex && Math.abs(dz) < ez) {
+          if (Math.abs(dx) >= ex || Math.abs(dz) >= ez) continue;
+          {
             const px = ex - Math.abs(dx);
             const pz = ez - Math.abs(dz);
             if (px < pz) {
@@ -678,6 +778,7 @@ export class Simulation {
           }
         } else {
           const rr = ob.r + PED_RADIUS;
+          if (Math.abs(dx) >= rr || Math.abs(dz) >= rr) continue;
           const d2 = dx * dx + dz * dz;
           if (d2 < rr * rr) {
             const d = Math.sqrt(d2);
@@ -717,7 +818,13 @@ export class Simulation {
       const preferred = s.holes.find((h) => h.id === preferredId);
       if (preferred && preferred.alive) {
         const radius = pedTriggerRadius(preferred.r, traits) * (keep ? PED_KEEP_FACTOR : 1);
-        if (dist2D(st.x, st.z, preferred.x, preferred.z) < radius) return preferred;
+        if (
+          Math.abs(st.x - preferred.x) <= radius + DIST_PREFILTER_MARGIN &&
+          Math.abs(st.z - preferred.z) <= radius + DIST_PREFILTER_MARGIN &&
+          dist2D(st.x, st.z, preferred.x, preferred.z) < radius
+        ) {
+          return preferred;
+        }
       }
     }
     let best: HoleState | null = null;
@@ -725,6 +832,7 @@ export class Simulation {
     for (const h of s.holes) {
       if (!h.alive) continue;
       const radius = pedTriggerRadius(h.r, traits) * (keep ? PED_KEEP_FACTOR : 1);
+      if (Math.abs(st.x - h.x) > radius + DIST_PREFILTER_MARGIN || Math.abs(st.z - h.z) > radius + DIST_PREFILTER_MARGIN) continue;
       const d = dist2D(st.x, st.z, h.x, h.z);
       if (d < radius && d < bestD) {
         bestD = d;
@@ -749,6 +857,7 @@ export class Simulation {
       const keep = pedTriggerRadius(h.r, traits) * PED_KEEP_FACTOR;
       const dx = st.x - h.x;
       const dz = st.z - h.z;
+      if (Math.abs(dx) > keep + DIST_PREFILTER_MARGIN || Math.abs(dz) > keep + DIST_PREFILTER_MARGIN) continue;
       const d = Math.hypot(dx, dz);
       if (d >= keep) continue;
       if (d < nearestD) {
@@ -823,6 +932,7 @@ export class Simulation {
       const r = pedTriggerRadius(h.r, traits) * dangerFactor;
       const dx = x - h.x;
       const dz = z - h.z;
+      if (Math.abs(dx) >= r || Math.abs(dz) >= r) continue;
       if (dx * dx + dz * dz < r * r) return true;
     }
     return false;
@@ -1021,6 +1131,8 @@ export class Simulation {
         (!threat.alive ||
           threat.shieldUntil > now ||
           threat.r < h.r * 1.09 ||
+          Math.abs(h.x - threat.x) > threatRange(threat) * 1.16 + DIST_PREFILTER_MARGIN ||
+          Math.abs(h.z - threat.z) > threatRange(threat) * 1.16 + DIST_PREFILTER_MARGIN ||
           dist2D(h.x, h.z, threat.x, threat.z) > threatRange(threat) * 1.16)
       ) {
         threat = null;
@@ -1031,8 +1143,10 @@ export class Simulation {
         for (const o of s.holes) {
           if (o === h || !o.alive || o.shieldUntil > now) continue;
           if (o.r < h.r * 1.09) continue;
+          const range = threatRange(o);
+          if (Math.abs(h.x - o.x) > range + DIST_PREFILTER_MARGIN || Math.abs(h.z - o.z) > range + DIST_PREFILTER_MARGIN) continue;
           const d = dist2D(h.x, h.z, o.x, o.z);
-          if (d < threatRange(o) && d < closest) {
+          if (d < range && d < closest) {
             closest = d;
             threat = o;
           }
@@ -1059,8 +1173,10 @@ export class Simulation {
         const st = s.entities[id];
         if (!st.active) continue;
         const isLate = def.kind === 'cargo' || def.kind === 'drop';
+        const range = isLate ? 88 : seekRange;
+        if (Math.abs(st.x - h.x) > range + DIST_PREFILTER_MARGIN || Math.abs(st.z - h.z) > range + DIST_PREFILTER_MARGIN) continue;
         const d = dist2D(st.x, st.z, h.x, h.z);
-        if (d > (isLate ? 88 : seekRange)) continue;
+        if (d > range) continue;
         let value = (def.score + def.size * 15) / (d + 9);
         if (d < h.r + 1.5) value *= 1.3;
         if (def.kind === 'gold') value *= 1.2;
@@ -1078,6 +1194,7 @@ export class Simulation {
       for (const pd of L.pickups) {
         const ps = s.pickups[pd.id];
         if (!ps || !ps.active) continue;
+        if (Math.abs(pd.x - h.x) > pickupRange + DIST_PREFILTER_MARGIN || Math.abs(pd.z - h.z) > pickupRange + DIST_PREFILTER_MARGIN) continue;
         const d = dist2D(pd.x, pd.z, h.x, h.z);
         if (d > pickupRange) continue;
         const weight = pd.type === 'double' ? 110 : pd.type === 'magnet' ? 70 : 60;
@@ -1097,8 +1214,10 @@ export class Simulation {
           // Don't farm tiny, recently respawned holes: they get room to grow back.
           if (o.r < h.r * 0.48) continue;
           if (o.id === ai.lastPreyId && now - ai.lastPreyAt < AI_PREY_COOLDOWN) continue;
+          const range = 6.5 + h.r * 1.3;
+          if (Math.abs(h.x - o.x) > range + DIST_PREFILTER_MARGIN || Math.abs(h.z - o.z) > range + DIST_PREFILTER_MARGIN) continue;
           const d = dist2D(h.x, h.z, o.x, o.z);
-          if (d > 6.5 + h.r * 1.3) continue;
+          if (d > range) continue;
           let value = ((105 + o.score * 0.07) / (d + 10)) * ai.aggression;
           if (o.score > h.score * 1.2) value *= 1.15;
           if (o.id === ai.chaseId) value *= 1.1;
@@ -1135,12 +1254,16 @@ export class Simulation {
     // Validate chase target between think ticks.
     let chase: HoleState | null = ai.chaseId ? this.hole(ai.chaseId) ?? null : null;
     if (chase) {
-      const d = dist2D(h.x, h.z, chase.x, chase.z);
+      const chaseRange = 16 + h.r * 1.9;
+      const farAxis =
+        Math.abs(h.x - chase.x) > chaseRange + DIST_PREFILTER_MARGIN ||
+        Math.abs(h.z - chase.z) > chaseRange + DIST_PREFILTER_MARGIN;
+      const d = farAxis ? Infinity : dist2D(h.x, h.z, chase.x, chase.z);
       if (
         !chase.alive ||
         chase.shieldUntil > now ||
         h.r < chase.r * 1.45 ||
-        d > 16 + h.r * 1.9
+        d > chaseRange
       ) {
         ai.chaseId = null;
         chase = null;
@@ -1388,6 +1511,7 @@ export class Simulation {
         if (def.size > h.r * EAT_RATIO || !st.active) continue;
         const dx = h.x - st.x;
         const dz = h.z - st.z;
+        if (Math.abs(dx) > range + DIST_PREFILTER_MARGIN || Math.abs(dz) > range + DIST_PREFILTER_MARGIN) continue;
         const d = Math.hypot(dx, dz);
         if (d > range) continue;
         if (d < 0.02) {
@@ -1401,6 +1525,7 @@ export class Simulation {
         const step = Math.min(d, pullSpeed * dt);
         st.x += (dx / d) * step;
         st.z += (dz / d) * step;
+        if (this.pedObstacleIds.has(id)) this.pedGridDirty = true;
         st.grabbed = true;
         pulled.add(id);
         if (def.kind === 'ped') {
@@ -1447,8 +1572,10 @@ export class Simulation {
         if (def.size > h.r * EAT_RATIO) continue;
         const st = s.entities[id];
         if (!st.active) continue;
+        const reach = h.r + def.size * 0.28;
+        if (Math.abs(st.x - h.x) > reach + DIST_PREFILTER_MARGIN || Math.abs(st.z - h.z) > reach + DIST_PREFILTER_MARGIN) continue;
         const d = dist2D(st.x, st.z, h.x, h.z);
-        if (d > h.r + def.size * 0.28) continue;
+        if (d > reach) continue;
         const ended = this.eatEntity(h, def, st, now, events);
         if (ended) return true;
       }

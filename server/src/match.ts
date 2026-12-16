@@ -205,6 +205,10 @@ const PED_TRIGGER_BASE = 2.75;
 const PED_TRIGGER_PER_RADIUS = 1.1;
 const PED_TRIGGER_MAX_RADIUS = 4.2;
 const PED_KEEP_FACTOR = 1.34;
+const PED_AVOID_BASE_ANGLES = [0.42, 0.78, 1.1, 1.4, 1.75, 2.1, 2.5, 3.05] as const;
+/** Conservative axis prefilter margin (coordinates stay far below 1e3). */
+const DIST_PREFILTER_MARGIN = 1e-9;
+const PED_GRID_CELL = 4;
 
 export interface StepOutput {
   tick: number;
@@ -316,6 +320,10 @@ export class Match {
   private readonly vehicleRouteDefs: EntityDef[] = [];
   private readonly pedTraits: Map<string, PedTraits> = new Map();
   private readonly pedObstacles: PedObstacle[] = [];
+  private pedGrid: Array<number[] | undefined> = [];
+  private pedGridNx = 0;
+  private pedGridNz = 0;
+  private pedGridBuilt = false;
   private readonly routes: Map<string, RouteInternal> = new Map();
   private readonly goldSpawns: GoldSpawnDef[];
   private readonly supply: SupplyManager;
@@ -884,16 +892,27 @@ export class Match {
       if (def.kind === 'gold') {
         if (!this.goldActive || frame < GOLD_SPAWN_FRAME) continue;
         for (const s of survivors) {
-          const d = Math.hypot(st.x - s.x, st.z - s.z);
-          if (d <= r0[s.index] + EPS) eligible.push({ s, d });
+          const dx = st.x - s.x;
+          const dz = st.z - s.z;
+          const limit = r0[s.index] + EPS;
+          if (Math.abs(dx) > limit + DIST_PREFILTER_MARGIN || Math.abs(dz) > limit + DIST_PREFILTER_MARGIN) continue;
+          const d = Math.hypot(dx, dz);
+          if (d <= limit) eligible.push({ s, d });
         }
       } else {
         for (const s of survivors) {
           const r = r0[s.index];
           if (def.size > r * EAT_RATIO + EPS) continue;
-          const d = Math.hypot(st.x - s.x, st.z - s.z);
-          let reachable = d <= r + def.size * 0.28 + EPS;
-          if (!reachable && magnetActive[s.index] && SMALL_KINDS.has(def.kind)) {
+          const dx = st.x - s.x;
+          const dz = st.z - s.z;
+          const baseReach = r + def.size * 0.28 + EPS;
+          const canMagnet = magnetActive[s.index] && SMALL_KINDS.has(def.kind);
+          const magnetReach = canMagnet ? MAGNET_RANGE_BASE + r * MAGNET_RANGE_PER_RADIUS + EPS : -Infinity;
+          const maxReach = magnetReach > baseReach ? magnetReach : baseReach;
+          if (Math.abs(dx) > maxReach + DIST_PREFILTER_MARGIN || Math.abs(dz) > maxReach + DIST_PREFILTER_MARGIN) continue;
+          const d = Math.hypot(dx, dz);
+          let reachable = d <= baseReach;
+          if (!reachable && canMagnet) {
             const magnetRange = MAGNET_RANGE_BASE + r * MAGNET_RANGE_PER_RADIUS;
             reachable = d <= magnetRange + EPS;
           }
@@ -1078,11 +1097,78 @@ export class Match {
     st.rotY = Math.atan2(st.vx, st.vz);
   }
 
+  private rebuildPedGrid(): void {
+    const b = this.bounds;
+    const cell = PED_GRID_CELL;
+    const nx = Math.max(1, Math.ceil((b.maxX - b.minX) / cell));
+    const nz = Math.max(1, Math.ceil((b.maxZ - b.minZ) / cell));
+    const grid: Array<number[] | undefined> = new Array(nx * nz);
+    const clear = PED_RADIUS + PED_AVOID_MARGIN;
+    for (let i = 0; i < this.pedObstacles.length; i++) {
+      const ob = this.pedObstacles[i];
+      const os = this.entities[ob.id];
+      if (!os) continue;
+      const ox = os.x;
+      const oz = os.z;
+      let x0: number;
+      let x1: number;
+      let z0: number;
+      let z1: number;
+      if (ob.shape === 'aabb') {
+        const ex = ob.hx + clear;
+        const ez = ob.hz + clear;
+        x0 = ox - ex;
+        x1 = ox + ex;
+        z0 = oz - ez;
+        z1 = oz + ez;
+      } else {
+        const rr = ob.r + clear;
+        x0 = ox - rr;
+        x1 = ox + rr;
+        z0 = oz - rr;
+        z1 = oz + rr;
+      }
+      let ix0 = Math.floor((x0 - b.minX) / cell);
+      let ix1 = Math.floor((x1 - b.minX) / cell);
+      let iz0 = Math.floor((z0 - b.minZ) / cell);
+      let iz1 = Math.floor((z1 - b.minZ) / cell);
+      if (ix0 < 0) ix0 = 0;
+      if (iz0 < 0) iz0 = 0;
+      if (ix1 >= nx) ix1 = nx - 1;
+      if (iz1 >= nz) iz1 = nz - 1;
+      if (ix0 > ix1 || iz0 > iz1) continue;
+      for (let iz = iz0; iz <= iz1; iz++) {
+        for (let ix = ix0; ix <= ix1; ix++) {
+          const k = iz * nx + ix;
+          const bucket = grid[k];
+          if (bucket) bucket.push(i);
+          else grid[k] = [i];
+        }
+      }
+    }
+    this.pedGrid = grid;
+    this.pedGridNx = nx;
+    this.pedGridNz = nz;
+    this.pedGridBuilt = true;
+  }
+
+  private pedGridAt(x: number, z: number): number[] | undefined {
+    if (!this.pedGridBuilt) this.rebuildPedGrid();
+    const b = this.bounds;
+    // A push can temporarily move a pedestrian outside the field before the end-of-pass clamp.
+    const ix = clamp(Math.floor((x - b.minX) / PED_GRID_CELL), 0, this.pedGridNx - 1);
+    const iz = clamp(Math.floor((z - b.minZ) / PED_GRID_CELL), 0, this.pedGridNz - 1);
+    return this.pedGrid[iz * this.pedGridNx + ix];
+  }
+
   private pedPointFree(x: number, z: number): boolean {
     const b = this.bounds;
     if (x < b.minX + 0.3 || x > b.maxX - 0.3 || z < b.minZ + 0.3 || z > b.maxZ - 0.3) return false;
+    const bucket = this.pedGridAt(x, z);
+    if (!bucket) return true;
     const clear = PED_RADIUS + PED_AVOID_MARGIN;
-    for (const ob of this.pedObstacles) {
+    for (const i of bucket) {
+      const ob = this.pedObstacles[i];
       const os = this.entities[ob.id];
       if (!os || !os.active) continue;
       const dx = x - os.x;
@@ -1090,9 +1176,11 @@ export class Match {
       if (ob.shape === 'aabb') {
         const ex = ob.hx + clear;
         const ez = ob.hz + clear;
-        if (dx > -ex && dx < ex && dz > -ez && dz < ez) return false;
+        if (dx <= -ex || dx >= ex || dz <= -ez || dz >= ez) continue;
+        return false;
       } else {
         const rr = ob.r + clear;
+        if (Math.abs(dx) >= rr || Math.abs(dz) >= rr) continue;
         if (dx * dx + dz * dz < rr * rr) return false;
       }
     }
@@ -1121,14 +1209,19 @@ export class Match {
     const dz = desiredZ / dl;
     if (this.pedPathFree(st.x, st.z, dx, dz, reach)) return { x: dx, z: dz };
     const side = st.avoidSide ?? traits.avoidSide;
-    const base = [0.42, 0.78, 1.1, 1.4, 1.75, 2.1, 2.5, 3.05];
-    const angles: number[] = [];
-    for (const a of base) angles.push(a * side);
-    for (const a of base) angles.push(-a * side);
-    angles.push(Math.PI);
-    for (const a of angles) {
-      const c = Math.cos(a);
-      const sn = Math.sin(a);
+    for (let pass = 0; pass < 2; pass++) {
+      for (const a of PED_AVOID_BASE_ANGLES) {
+        const angle = pass === 0 ? a * side : -a * side;
+        const c = Math.cos(angle);
+        const sn = Math.sin(angle);
+        const cx = dx * c - dz * sn;
+        const cz = dx * sn + dz * c;
+        if (this.pedPathFree(st.x, st.z, cx, cz, reach)) return { x: cx, z: cz };
+      }
+    }
+    {
+      const c = Math.cos(Math.PI);
+      const sn = Math.sin(Math.PI);
       const cx = dx * c - dz * sn;
       const cz = dx * sn + dz * c;
       if (this.pedPathFree(st.x, st.z, cx, cz, reach)) return { x: cx, z: cz };
@@ -1146,7 +1239,20 @@ export class Match {
     st.x = clamp(st.x, minX, maxX);
     st.z = clamp(st.z, minZ, maxZ);
     for (let iter = 0; iter < 2; iter++) {
-      for (const ob of this.pedObstacles) {
+      let last = -1;
+      for (;;) {
+        const bucket = this.pedGridAt(st.x, st.z);
+        if (!bucket) break;
+        let idx = -1;
+        for (let k = 0; k < bucket.length; k++) {
+          if (bucket[k] > last) {
+            idx = bucket[k];
+            break;
+          }
+        }
+        if (idx < 0) break;
+        last = idx;
+        const ob = this.pedObstacles[idx];
         const os = this.entities[ob.id];
         if (!os || !os.active) continue;
         const dx = st.x - os.x;
@@ -1154,7 +1260,8 @@ export class Match {
         if (ob.shape === 'aabb') {
           const ex = ob.hx + PED_RADIUS;
           const ez = ob.hz + PED_RADIUS;
-          if (Math.abs(dx) < ex && Math.abs(dz) < ez) {
+          if (Math.abs(dx) >= ex || Math.abs(dz) >= ez) continue;
+          {
             const px = ex - Math.abs(dx);
             const pz = ez - Math.abs(dz);
             if (px < pz) {
@@ -1169,6 +1276,7 @@ export class Match {
           }
         } else {
           const rr = ob.r + PED_RADIUS;
+          if (Math.abs(dx) >= rr || Math.abs(dz) >= rr) continue;
           const d2 = dx * dx + dz * dz;
           if (d2 < rr * rr) {
             const d = Math.sqrt(d2);
@@ -1200,7 +1308,13 @@ export class Match {
       const preferred = this.seats.find((h) => h.playerId === preferredId);
       if (preferred && preferred.alive) {
         const radius = pedTriggerRadius(preferred.r, traits) * (keep ? PED_KEEP_FACTOR : 1);
-        if (Math.hypot(st.x - preferred.x, st.z - preferred.z) < radius) return preferred;
+        if (
+          Math.abs(st.x - preferred.x) <= radius + DIST_PREFILTER_MARGIN &&
+          Math.abs(st.z - preferred.z) <= radius + DIST_PREFILTER_MARGIN &&
+          Math.hypot(st.x - preferred.x, st.z - preferred.z) < radius
+        ) {
+          return preferred;
+        }
       }
     }
     let best: MatchSeat | null = null;
@@ -1208,6 +1322,7 @@ export class Match {
     for (const h of this.seats) {
       if (!h.alive) continue;
       const radius = pedTriggerRadius(h.r, traits) * (keep ? PED_KEEP_FACTOR : 1);
+      if (Math.abs(st.x - h.x) > radius + DIST_PREFILTER_MARGIN || Math.abs(st.z - h.z) > radius + DIST_PREFILTER_MARGIN) continue;
       const d = Math.hypot(st.x - h.x, st.z - h.z);
       if (d < radius && d < bestD) {
         bestD = d;
@@ -1228,6 +1343,7 @@ export class Match {
       const keep = pedTriggerRadius(h.r, traits) * PED_KEEP_FACTOR;
       const dx = st.x - h.x;
       const dz = st.z - h.z;
+      if (Math.abs(dx) > keep + DIST_PREFILTER_MARGIN || Math.abs(dz) > keep + DIST_PREFILTER_MARGIN) continue;
       const d = Math.hypot(dx, dz);
       if (d >= keep) continue;
       if (d < nearestD) {
@@ -1298,6 +1414,7 @@ export class Match {
       const r = pedTriggerRadius(h.r, traits) * dangerFactor;
       const dx = x - h.x;
       const dz = z - h.z;
+      if (Math.abs(dx) >= r || Math.abs(dz) >= r) continue;
       if (dx * dx + dz * dz < r * r) return true;
     }
     return false;
@@ -1462,6 +1579,8 @@ export class Match {
         (!threat.alive ||
           frame < threat.shieldUntil ||
           threat.r < h.r * 1.09 ||
+          Math.abs(h.x - threat.x) > threatRange(threat) * 1.16 + DIST_PREFILTER_MARGIN ||
+          Math.abs(h.z - threat.z) > threatRange(threat) * 1.16 + DIST_PREFILTER_MARGIN ||
           Math.hypot(h.x - threat.x, h.z - threat.z) > threatRange(threat) * 1.16)
       ) {
         threat = null;
@@ -1472,8 +1591,10 @@ export class Match {
         for (const o of this.seats) {
           if (o === h || !o.alive || frame < o.shieldUntil) continue;
           if (o.r < h.r * 1.09) continue;
+          const range = threatRange(o);
+          if (Math.abs(h.x - o.x) > range + DIST_PREFILTER_MARGIN || Math.abs(h.z - o.z) > range + DIST_PREFILTER_MARGIN) continue;
           const d = Math.hypot(h.x - o.x, h.z - o.z);
-          if (d < threatRange(o) && d < closest) {
+          if (d < range && d < closest) {
             closest = d;
             threat = o;
           }
@@ -1498,7 +1619,10 @@ export class Match {
         if (isGold && !st.active) continue;
         if (!isGold && def.size > r0 * EAT_RATIO * 0.985) continue;
         if (!st.active) continue;
-        const d = Math.hypot(st.x - h.x, st.z - h.z);
+        const dx = st.x - h.x;
+        const dz = st.z - h.z;
+        if (Math.abs(dx) > seekRange + DIST_PREFILTER_MARGIN || Math.abs(dz) > seekRange + DIST_PREFILTER_MARGIN) continue;
+        const d = Math.hypot(dx, dz);
         if (d > seekRange) continue;
         let value = (def.score + def.size * 22) / (d + 5);
         if (d < h.r + 1.5) value *= 1.45;
@@ -1517,8 +1641,10 @@ export class Match {
           if (h.r < o.r * 1.2) continue;
           if (o.r < h.r * 0.32) continue;
           if (o.playerId === ai.lastPreyId && frame - ai.lastPreyAt < 260) continue;
+          const range = 15 + h.r * 2.4;
+          if (Math.abs(o.x - h.x) > range + DIST_PREFILTER_MARGIN || Math.abs(o.z - h.z) > range + DIST_PREFILTER_MARGIN) continue;
           const d = Math.hypot(o.x - h.x, o.z - h.z);
-          if (d > 15 + h.r * 2.4) continue;
+          if (d > range) continue;
           let value = (280 + o.score * 0.2) / (d + 6);
           if (o.score > h.score * 1.2) value *= 1.25;
           if (o.playerId === ai.chaseId) value *= 1.1;
@@ -1549,8 +1675,12 @@ export class Match {
 
     let chase: MatchSeat | null = ai.chaseId ? this.seats.find((o) => o.playerId === ai.chaseId) ?? null : null;
     if (chase) {
-      const d = Math.hypot(h.x - chase.x, h.z - chase.z);
-      if (!chase.alive || frame < chase.shieldUntil || h.r < chase.r * 1.16 || d > 24 + h.r * 2.5) {
+      const chaseRange = 24 + h.r * 2.5;
+      const farAxis =
+        Math.abs(h.x - chase.x) > chaseRange + DIST_PREFILTER_MARGIN ||
+        Math.abs(h.z - chase.z) > chaseRange + DIST_PREFILTER_MARGIN;
+      const d = farAxis ? Infinity : Math.hypot(h.x - chase.x, h.z - chase.z);
+      if (!chase.alive || frame < chase.shieldUntil || h.r < chase.r * 1.16 || d > chaseRange) {
         ai.chaseId = null;
         chase = null;
       }
@@ -1780,12 +1910,16 @@ export class Match {
       let food = 0;
       let smallCount = 0;
       let smallScore = 0;
+      const foodReach = 3 * newR + EPS;
       for (const def of this.entityDefs) {
         if (def.kind === 'gold') continue;
         const st = this.entities[def.id];
         if (!st.active) continue;
         if (def.size > newR * EAT_RATIO + EPS) continue;
-        if (Math.hypot(st.x - c.x, st.z - c.z) <= 3 * newR + EPS) {
+        const dx = st.x - c.x;
+        const dz = st.z - c.z;
+        if (Math.abs(dx) > foodReach + DIST_PREFILTER_MARGIN || Math.abs(dz) > foodReach + DIST_PREFILTER_MARGIN) continue;
+        if (Math.hypot(dx, dz) <= foodReach) {
           food += def.score;
           if (isSmallPropDef(def)) {
             smallCount += 1;

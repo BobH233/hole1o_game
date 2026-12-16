@@ -75,6 +75,8 @@ export class FxSystem {
   private readonly alphas: Float32Array;
   private readonly pool: Particle[] = [];
   private cursor = 0;
+  private liveParticles = 0;
+  private emitPending = false;
   private readonly rings: Ring[] = [];
   private ringCursor = 0;
 
@@ -162,7 +164,9 @@ export class FxSystem {
   ): void {
     const p = this.nextParticle();
     const c = color instanceof THREE.Color ? color : new THREE.Color(color);
+    if (!p.active) this.liveParticles += 1;
     p.active = true;
+    this.emitPending = true;
     p.x = x; p.y = y; p.z = z;
     p.vx = vx; p.vy = vy; p.vz = vz;
     p.life = life; p.maxLife = life;
@@ -236,13 +240,17 @@ export class FxSystem {
   }
 
   update(dt: number): void {
-    // particles
-    for (let i = 0; i < MAX_PARTICLES; i++) {
-      const p = this.pool[i];
-      if (p.active) {
+    // particles: only touch the GPU buffers while active particles are running,
+    // or when a frozen frame still has a new emit to show.
+    let upload = false;
+    if (this.liveParticles > 0 && (dt > 0 || this.emitPending)) {
+      for (let i = 0; i < MAX_PARTICLES; i++) {
+        const p = this.pool[i];
+        if (!p.active) continue;
         p.life -= dt;
         if (p.life <= 0) {
           p.active = false;
+          this.liveParticles -= 1;
           this.sizes[i] = 0;
           this.alphas[i] = 0;
           continue;
@@ -268,15 +276,16 @@ export class FxSystem {
         this.colors[i * 3 + 2] = p.b;
         this.sizes[i] = p.size * (0.55 + 0.45 * t);
         this.alphas[i] = Math.min(1, t * 2.2);
-      } else {
-        this.sizes[i] = 0;
-        this.alphas[i] = 0;
       }
+      this.emitPending = false;
+      upload = true;
     }
-    this.geometry.attributes.position.needsUpdate = true;
-    this.geometry.attributes.aColor.needsUpdate = true;
-    this.geometry.attributes.aSize.needsUpdate = true;
-    this.geometry.attributes.aAlpha.needsUpdate = true;
+    if (upload) {
+      this.geometry.attributes.position.needsUpdate = true;
+      this.geometry.attributes.aColor.needsUpdate = true;
+      this.geometry.attributes.aSize.needsUpdate = true;
+      this.geometry.attributes.aAlpha.needsUpdate = true;
+    }
 
     // rings
     for (const r of this.rings) {
@@ -295,7 +304,17 @@ export class FxSystem {
   }
 
   clear(): void {
+    if (this.liveParticles > 0) {
+      this.sizes.fill(0);
+      this.alphas.fill(0);
+      this.geometry.attributes.position.needsUpdate = true;
+      this.geometry.attributes.aColor.needsUpdate = true;
+      this.geometry.attributes.aSize.needsUpdate = true;
+      this.geometry.attributes.aAlpha.needsUpdate = true;
+    }
     for (const p of this.pool) p.active = false;
+    this.liveParticles = 0;
+    this.emitPending = false;
     for (const r of this.rings) {
       r.active = false;
       r.mesh.visible = false;

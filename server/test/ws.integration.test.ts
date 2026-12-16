@@ -13,7 +13,7 @@ import {
   type FullSnapshot,
   type ServerMessage,
 } from '../../shared/protocol';
-import { GameServer, decideBackpressure } from '../src/server';
+import { GameServer, decideBackpressure, type ClientConnection } from '../src/server';
 import { ManualClock } from '../src/clock';
 import { defaultTestConfig } from '../src/config';
 import { mulberry32 } from '../src/layout';
@@ -1523,5 +1523,350 @@ test('工作线程准备池：取消排队/运行中任务与关闭回收，过�
     assert.equal(badPool.activeCount, 0);
   } finally {
     await badPool.close();
+  }
+});
+
+
+interface FrameEncodings {
+  deltaTexts: string[];
+  fullTexts: string[];
+  deltaByteLengths: number;
+  fullByteLengths: number;
+}
+
+/** 仅统计服务端显式编码（忽略 ws 发送帧时内部调用的 Buffer.byteLength），同步推进一帧并即时还原全局钩子。 */
+function captureFrameEncodings(advance: () => void, connections: ClientConnection[] = []): FrameEncodings {
+  const originalStringify = JSON.stringify;
+  const originalByteLength = Buffer.byteLength;
+  const deltaTexts: string[] = [];
+  const fullTexts: string[] = [];
+  const deltaSeen = new Set<string>();
+  let deltaByteLengths = 0;
+  let fullByteLengths = 0;
+  let insideWsSend = 0;
+  const sendRestores: Array<() => void> = [];
+
+  for (const conn of connections) {
+    const hadOwnSend = Object.prototype.hasOwnProperty.call(conn.ws, 'send');
+    const originalSend = conn.ws.send;
+    const wrappedSend = function (this: unknown, ...args: unknown[]): unknown {
+      insideWsSend += 1;
+      try {
+        return (originalSend as unknown as (...a: unknown[]) => unknown).apply(this, args);
+      } finally {
+        insideWsSend -= 1;
+      }
+    };
+    Object.defineProperty(conn.ws, 'send', { configurable: true, writable: true, value: wrappedSend });
+    sendRestores.push(() => {
+      if (hadOwnSend) {
+        Object.defineProperty(conn.ws, 'send', { configurable: true, writable: true, value: originalSend });
+      } else {
+        delete (conn.ws as unknown as { send?: unknown }).send;
+      }
+    });
+  }
+
+  const stringifyOriginal = originalStringify as unknown as (value: unknown, ...args: unknown[]) => string | undefined;
+  const byteLengthOriginal = originalByteLength as unknown as (value: unknown, ...args: unknown[]) => number;
+  JSON.stringify = function (value: unknown, ...args: unknown[]): string | undefined {
+    const text = stringifyOriginal(value, ...args);
+    if (typeof text === 'string' && value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      const type = (value as { type?: unknown }).type;
+      if (type === 'delta') {
+        deltaTexts.push(text);
+        deltaSeen.add(text);
+      } else if (type === 'full') {
+        fullTexts.push(text);
+      }
+    }
+    return text;
+  } as unknown as typeof JSON.stringify;
+  Buffer.byteLength = function (value: unknown, ...args: unknown[]): number {
+    if (insideWsSend === 0 && typeof value === 'string') {
+      if (deltaSeen.has(value)) deltaByteLengths += 1;
+      else if (fullTexts.includes(value)) fullByteLengths += 1;
+    }
+    return byteLengthOriginal(value, ...args);
+  } as unknown as typeof Buffer.byteLength;
+
+  try {
+    advance();
+  } finally {
+    JSON.stringify = originalStringify;
+    Buffer.byteLength = originalByteLength;
+    for (const restore of sendRestores) restore();
+  }
+  return { deltaTexts, fullTexts, deltaByteLengths, fullByteLengths };
+}
+
+test('8 人满房公共 delta 每帧仅序列化并计字节一次、帧内复用，各连接内容与统计独立一致', async () => {
+  const h = await createHarness();
+  try {
+    const clients = await openRoom(h, Array.from({ length: 8 }, (_, i) => ({ name: `满房${i + 1}` })));
+    await readyAll(h, clients);
+    await startToFull(h, clients[0], clients);
+    const room = h.server.getRoom(clients[0].roomId!)!;
+    await advanceDrained(h, 2, 2);
+    const conns = clients.map((c) => [...h.server.connections].find((conn) => conn.playerId === c.playerId)!);
+    assert.equal(conns.length, 8);
+    assert.equal(conns.every((c) => c.ws.readyState === 1 && !c.closed), true);
+
+    for (let frame = 0; frame < 3; frame++) {
+      const before = conns.map((c) => ({ bytes: c.bytesSent, messages: c.messagesSent }));
+      const expectedTick = room.match!.tick + 1;
+      const enc = captureFrameEncodings(() => h.clock.advance(50), conns);
+      await flush();
+      assert.equal(room.match!.tick, expectedTick);
+      assert.equal(enc.deltaTexts.length, 1, `第 ${frame + 1} 帧公共 delta 只 JSON.stringify 一次`);
+      assert.equal(enc.deltaByteLengths, 1, `第 ${frame + 1} 帧公共 delta 只 Buffer.byteLength 一次`);
+      assert.equal(enc.fullTexts.length, 0);
+      const text = enc.deltaTexts[0];
+      const bytes = Buffer.byteLength(text);
+      for (let i = 0; i < clients.length; i++) {
+        const client = clients[i];
+        const conn = conns[i];
+        assert.equal(conn.messagesSent, before[i].messages + 1, `连接 ${i} 消息数加一`);
+        assert.equal(conn.bytesSent, before[i].bytes + bytes, `连接 ${i} 字节数按同一文本累加`);
+        const last = client.deltas[client.deltas.length - 1];
+        assert.equal(last.tick, expectedTick, `连接 ${i} 收到本帧 delta`);
+        assert.equal(JSON.stringify(last), text, `连接 ${i} 收到完全相同的 delta 文本`);
+        assert.equal(client.viewMismatches, 0, `连接 ${i} 视图连续`);
+      }
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('逐连接 delta 路径独立：重连/背压跳过/待全量/发送异常不共用全量，统计准确且仅在确需差量时编码一次', async () => {
+  const h = await createHarness({ config: { backpressureSoftBytes: 1024, backpressureHardBytes: 4096 } });
+  try {
+    const [a, b, c, d] = await openRoom(h, [{ name: 'A' }, { name: 'B' }, { name: 'C' }, { name: 'D' }]);
+    await readyAll(h, [a, b, c, d]);
+    await startToFull(h, a, [a, b, c, d]);
+    const room = h.server.getRoom(a.roomId!)!;
+    const matchId = a.full!.matchId;
+    await advanceDrained(h, 2, 2);
+    const connA = [...h.server.connections].find((x) => x.playerId === a.playerId)!;
+    const connB = [...h.server.connections].find((x) => x.playerId === b.playerId)!;
+    const connC = [...h.server.connections].find((x) => x.playerId === c.playerId)!;
+    const connOldD = [...h.server.connections].find((x) => x.playerId === d.playerId)!;
+
+    let aBuffered = 0;
+    let bBuffered = 0;
+    let cBuffered = 0;
+    let d2Buffered = 0;
+    Object.defineProperty(connA.ws, 'bufferedAmount', { configurable: true, get: () => aBuffered });
+    Object.defineProperty(connB.ws, 'bufferedAmount', { configurable: true, get: () => bBuffered });
+    Object.defineProperty(connC.ws, 'bufferedAmount', { configurable: true, get: () => cBuffered });
+
+    const snapshot = (list: ClientConnection[]) => list.map((conn) => ({ bytes: conn.bytesSent, messages: conn.messagesSent }));
+    const assertStats = (
+      label: string,
+      list: ClientConnection[],
+      before: Array<{ bytes: number; messages: number }>,
+      increments: Array<number | null>,
+    ) => {
+      for (let i = 0; i < list.length; i++) {
+        const inc = increments[i];
+        if (inc === null) {
+          assert.equal(list[i].messagesSent, before[i].messages, `${label} 连接 ${i} 不发送、消息数不变`);
+          assert.equal(list[i].bytesSent, before[i].bytes, `${label} 连接 ${i} 不发送、字节数不变`);
+        } else {
+          assert.equal(list[i].messagesSent, before[i].messages + 1, `${label} 连接 ${i} 消息数加一`);
+          assert.equal(list[i].bytesSent, before[i].bytes + inc, `${label} 连接 ${i} 字节数按实际负载累加`);
+        }
+      }
+    };
+
+    // 帧 R：D 重连接管收到个人 full；B 背压跳过；A/C 收到同一公共 delta
+    const d2 = await h.connect();
+    d2.send({ type: 'reconnect', roomId: room.code, matchId, playerId: d.playerId!, reconnectToken: d.token! });
+    await waitUntil(() => room.frameControls.some((ctrl) => ctrl.kind === 'reconnect'));
+    const connD2 = [...h.server.connections].find(
+      (x) => x !== connA && x !== connB && x !== connC && x !== connOldD,
+    )!;
+    Object.defineProperty(connD2.ws, 'bufferedAmount', { configurable: true, get: () => d2Buffered });
+    bBuffered = 1025;
+    const tickR = room.match!.tick + 1;
+    const listR = [connA, connB, connC, connD2];
+    const beforeR = snapshot(listR);
+    const bDeltasBeforeR = b.deltas.length;
+    const encR = captureFrameEncodings(() => h.clock.advance(50), listR);
+    await flush();
+    assert.equal(room.match!.tick, tickR);
+    assert.equal(room.humans.find((m) => m.playerId === d.playerId)!.conn, connD2, '重连接管新连接');
+    await d.waitClose(2000);
+    assert.equal(encR.deltaTexts.length, 1, '重连帧仅编码一次公共 delta');
+    assert.equal(encR.deltaByteLengths, 1, '重连帧仅计算一次公共 delta 字节数');
+    assert.equal(encR.fullTexts.length, 1, '重连 full 单独编码、不缓存复用');
+    assert.equal(encR.fullByteLengths, 1);
+    const deltaR = encR.deltaTexts[0];
+    const deltaRBytes = Buffer.byteLength(deltaR);
+    assert.equal(d2.full!.tick, tickR);
+    assert.equal(d2.full!.you.playerId, d.playerId);
+    assert.equal(JSON.stringify(d2.full), encR.fullTexts[0], '重连连接收到自己的 full');
+    assert.equal(d2.deltas.length, 0, '重连帧不向被接管连接发公共 delta');
+    assert.equal(a.deltas[a.deltas.length - 1].tick, tickR);
+    assert.equal(c.deltas[c.deltas.length - 1].tick, tickR);
+    assert.equal(JSON.stringify(a.deltas[a.deltas.length - 1]), deltaR);
+    assert.equal(JSON.stringify(c.deltas[c.deltas.length - 1]), deltaR);
+    assert.equal(b.deltas.length, bDeltasBeforeR, '背压连接跳过本帧 delta');
+    assert.equal(connB.needsFull, true, '背压跳过仅标记该连接待全量');
+    assert.equal(connA.needsFull || connC.needsFull || connD2.needsFull, false);
+    assertStats('帧R', listR, beforeR, [deltaRBytes, null, deltaRBytes, Buffer.byteLength(encR.fullTexts[0])]);
+
+    // 帧 S：B 恢复但仍待全量 → 仅 B 收个人 full；其余正常收同一公共 delta
+    bBuffered = 0;
+    const tickS = room.match!.tick + 1;
+    const beforeS = snapshot(listR);
+    const bDeltasBeforeS = b.deltas.length;
+    const d2DeltasBeforeS = d2.deltas.length;
+    const encS = captureFrameEncodings(() => h.clock.advance(50), listR);
+    await flush();
+    assert.equal(room.match!.tick, tickS);
+    assert.equal(encS.deltaTexts.length, 1, '待全量帧其余连接仍只编码一次公共 delta');
+    assert.equal(encS.deltaByteLengths, 1);
+    assert.equal(encS.fullTexts.length, 1, '待全量 full 单独编码');
+    assert.equal(encS.fullByteLengths, 1);
+    const deltaS = encS.deltaTexts[0];
+    const deltaSBytes = Buffer.byteLength(deltaS);
+    assert.equal(b.full!.tick, tickS);
+    assert.equal(b.full!.you.playerId, b.playerId);
+    assert.equal(JSON.stringify(b.full), encS.fullTexts[0], 'B 收到自己的个人 full');
+    assert.equal(b.deltas.length, bDeltasBeforeS, '待全量帧不给 B 发 delta');
+    assert.equal(connB.needsFull, false, '补发 full 后清除待全量');
+    assert.equal(d2.deltas.length, d2DeltasBeforeS + 1);
+    assert.equal(d2.deltas[d2.deltas.length - 1].baseTick, tickR, '重连后首帧 delta 基于其 full tick');
+    assert.equal(d2.deltas[d2.deltas.length - 1].tick, tickS);
+    assert.equal(d2.viewMismatches, 0);
+    assert.equal(JSON.stringify(a.deltas[a.deltas.length - 1]), deltaS);
+    assert.equal(JSON.stringify(c.deltas[c.deltas.length - 1]), deltaS);
+    assert.equal(JSON.stringify(d2.deltas[d2.deltas.length - 1]), deltaS);
+    assertStats('帧S', listR, beforeS, [
+      deltaSBytes,
+      Buffer.byteLength(encS.fullTexts[0]),
+      deltaSBytes,
+      deltaSBytes,
+    ]);
+
+    // 帧 T：全部恢复，全连接收到同一 delta（每帧仍只编码一次）
+    const tickT = room.match!.tick + 1;
+    const beforeT = snapshot(listR);
+    const encT = captureFrameEncodings(() => h.clock.advance(50), listR);
+    await flush();
+    assert.equal(room.match!.tick, tickT);
+    assert.equal(encT.deltaTexts.length, 1);
+    assert.equal(encT.deltaByteLengths, 1);
+    assert.equal(encT.fullTexts.length, 0);
+    const deltaT = encT.deltaTexts[0];
+    const deltaTBytes = Buffer.byteLength(deltaT);
+    assert.equal(b.deltas[b.deltas.length - 1].tick, tickT);
+    assert.equal(b.deltas[b.deltas.length - 1].baseTick, b.full!.tick, 'B 补发 full 后基线衔接');
+    assert.equal(d2.deltas[d2.deltas.length - 1].tick, tickT);
+    for (const client of [a, b, c, d2]) {
+      assert.equal(JSON.stringify(client.deltas[client.deltas.length - 1]), deltaT);
+      assert.equal(client.viewMismatches, 0);
+    }
+    assertStats('帧T', listR, beforeT, [deltaTBytes, deltaTBytes, deltaTBytes, deltaTBytes]);
+
+    // 帧 X：A 的 ws.send 抛异常 → 已缓存文本仍供后续连接复用，A 不计统计，其余正常
+    const originalSendA = connA.ws.send;
+    Object.defineProperty(connA.ws, 'send', {
+      configurable: true,
+      writable: true,
+      value: () => {
+        throw new Error('injected send failure');
+      },
+    });
+    const tickX = room.match!.tick + 1;
+    const beforeX = snapshot(listR);
+    const aDeltasBeforeX = a.deltas.length;
+    let encX: FrameEncodings;
+    try {
+      encX = captureFrameEncodings(() => h.clock.advance(50), listR);
+    } finally {
+      Object.defineProperty(connA.ws, 'send', { configurable: true, writable: true, value: originalSendA });
+    }
+    await flush();
+    assert.equal(room.match!.tick, tickX);
+    assert.equal(encX.deltaTexts.length, 1, '首连接发送抛异常也不重复编码公共 delta');
+    assert.equal(encX.deltaByteLengths, 1);
+    assert.equal(encX.fullTexts.length, 0);
+    const deltaX = encX.deltaTexts[0];
+    const deltaXBytes = Buffer.byteLength(deltaX);
+    assert.equal(a.deltas.length, aDeltasBeforeX, '发送抛异常的连接不收到该帧');
+    for (const client of [b, c, d2]) {
+      assert.equal(client.deltas[client.deltas.length - 1].tick, tickX);
+      assert.equal(JSON.stringify(client.deltas[client.deltas.length - 1]), deltaX);
+    }
+    assertStats('帧X', listR, beforeX, [null, deltaXBytes, deltaXBytes, deltaXBytes]);
+
+    // 帧 U：全部连接背压跳过 → 本帧无任何公共 delta 发送，JSON.stringify/Buffer.byteLength 均不调用
+    aBuffered = 1025;
+    bBuffered = 1025;
+    cBuffered = 1025;
+    d2Buffered = 1025;
+    const tickU = room.match!.tick + 1;
+    const beforeU = snapshot(listR);
+    const deltaCountsBeforeU = [a, b, c, d2].map((client) => client.deltas.length);
+    const encU = captureFrameEncodings(() => h.clock.advance(50), listR);
+    await flush();
+    assert.equal(room.match!.tick, tickU);
+    assert.equal(encU.deltaTexts.length, 0, '无连接确需公共 delta 时不序列化');
+    assert.equal(encU.deltaByteLengths, 0, '无连接确需公共 delta 时不计算字节数');
+    assert.equal(encU.fullTexts.length, 0);
+    assert.equal([a, b, c, d2].every((client, i) => client.deltas.length === deltaCountsBeforeU[i]), true);
+    assert.equal(listR.every((conn) => conn.needsFull), true, '各背压连接独立标记待全量');
+    assertStats('帧U', listR, beforeU, [null, null, null, null]);
+
+    // 帧 V：全部待全量 → 每连接单独发送自己的 full，无公共 delta 编码（full 不缓存）
+    aBuffered = 0;
+    bBuffered = 0;
+    cBuffered = 0;
+    d2Buffered = 0;
+    const tickV = room.match!.tick + 1;
+    const beforeV = snapshot(listR);
+    const encV = captureFrameEncodings(() => h.clock.advance(50), listR);
+    await flush();
+    assert.equal(room.match!.tick, tickV);
+    assert.equal(encV.deltaTexts.length, 0, '全部补发 full 的帧不编码公共 delta');
+    assert.equal(encV.deltaByteLengths, 0);
+    assert.equal(encV.fullTexts.length, 4, '四个连接各自序列化个人 full');
+    assert.equal(encV.fullByteLengths, 4);
+    assert.equal(new Set(encV.fullTexts).size, 4, '个人 full 不可共用文本');
+    assert.equal(listR.every((conn) => !conn.needsFull), true);
+    const fullClients = [a, b, c, d2];
+    const fullIncrements = fullClients.map((client, i) => {
+      const text = JSON.stringify(client.full);
+      assert.equal(client.full!.tick, tickV);
+      assert.equal(client.full!.you.playerId, client.playerId, `连接 ${i} full 绑定自己的身份`);
+      assert.notEqual(encV.fullTexts.indexOf(text), -1, `连接 ${i} 收到本帧自己的 full 文本`);
+      return Buffer.byteLength(text);
+    });
+    assertStats('帧V', listR, beforeV, fullIncrements);
+
+    // 帧 W：全部补齐后恢复公共 delta，每帧一次编码且各连接基线衔接
+    const tickW = room.match!.tick + 1;
+    const beforeW = snapshot(listR);
+    const encW = captureFrameEncodings(() => h.clock.advance(50), listR);
+    await flush();
+    assert.equal(room.match!.tick, tickW);
+    assert.equal(encW.deltaTexts.length, 1);
+    assert.equal(encW.deltaByteLengths, 1);
+    assert.equal(encW.fullTexts.length, 0);
+    const deltaW = encW.deltaTexts[0];
+    const deltaWBytes = Buffer.byteLength(deltaW);
+    for (const client of fullClients) {
+      const last = client.deltas[client.deltas.length - 1];
+      assert.equal(last.tick, tickW);
+      assert.equal(last.baseTick, tickV, '全量补发后首帧 delta 基线为该 full tick');
+      assert.equal(JSON.stringify(last), deltaW);
+      assert.equal(client.viewMismatches, 0);
+    }
+    assertStats('帧W', listR, beforeW, [deltaWBytes, deltaWBytes, deltaWBytes, deltaWBytes]);
+  } finally {
+    await h.close();
   }
 });

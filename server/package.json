@@ -8,7 +8,7 @@
     "start": "node --import tsx src/index.ts",
     "dev": "node --import tsx --watch src/index.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json",
-    "test": "node --import tsx --test --test-timeout=120000 test/rules.test.ts test/acceptance.test.ts test/ws.integration.test.ts test/dynamics.test.ts test/mapgen-validation.test.ts test/renewal.test.ts test/supply.test.ts",
+    "test": "node --import tsx --test --test-timeout=120000 test/rules.test.ts test/acceptance.test.ts test/ws.integration.test.ts test/dynamics.test.ts test/mapgen-validation.test.ts test/renewal.test.ts test/supply.test.ts test/distance-prefilter.test.ts",
     "test:rules": "node --import tsx --test --test-timeout=60000 test/rules.test.ts",
     "test:acceptance": "node --import tsx --test --test-timeout=120000 test/acceptance.test.ts test/rules.test.ts",
     "test:integration": "node --import tsx --test --test-timeout=120000 test/ws.integration.test.ts",

@@ -111,6 +111,11 @@ function rankHoles(holes: HoleState[]): HoleState[] {
   });
 }
 
+/** Only touch the DOM class list when the state actually changes (no redundant attribute mutations). */
+function setClass(el: Element, name: string, on: boolean): void {
+  if (el.classList.contains(name) !== on) el.classList.toggle(name, on);
+}
+
 export class GameUI {
   private readonly app = $('app');
   private readonly hud = $('hud');
@@ -155,6 +160,7 @@ export class GameUI {
   private readonly pauseMuteLabel = $('pause-mute-label');
 
   private readonly cache = new Map<string, string>();
+  private readonly pointerCache = new Map<string, string>();
   private popupCount = 0;
   private toastTimer: number | null = null;
   private respawnInfo: RespawnInfo | null = null;
@@ -228,6 +234,7 @@ export class GameUI {
     this.powerupsEl.innerHTML = '';
     this.pointersEl.innerHTML = '';
     this.pointerSignature = '';
+    this.pointerCache.clear();
   }
 
   /** Enter the live online HUD (lobby overlay hides itself once the server round is running). */
@@ -251,6 +258,7 @@ export class GameUI {
     this.powerupsEl.innerHTML = '';
     this.pointersEl.innerHTML = '';
     this.pointerSignature = '';
+    this.pointerCache.clear();
   }
 
   /** Leave online round visuals and return to the single-player backdrop under the lobby. */
@@ -502,8 +510,9 @@ export class GameUI {
     const timeText = formatTime(state.timeLeft);
     if (this.setCached('timer', timeText)) this.timerEl.textContent = timeText;
     const progress = Math.max(0, Math.min(1, state.timeLeft / state.duration));
-    this.timerRing.style.setProperty('--p', `${(progress * 360).toFixed(1)}deg`);
-    this.timerWrap.classList.toggle('urgent', state.timeLeft <= 10.05 && state.timeLeft > 0);
+    const ringProgress = `${(progress * 360).toFixed(1)}deg`;
+    if (this.setCached('timerRing', ringProgress)) this.timerRing.style.setProperty('--p', ringProgress);
+    setClass(this.timerWrap, 'urgent', state.timeLeft <= 10.05 && state.timeLeft > 0);
 
     // score + best + multiplier tag
     const scoreText = formatScore(player.score);
@@ -536,7 +545,8 @@ export class GameUI {
       pct = Math.max(0, Math.min(100, ((player.r - cur) / (next.min - cur)) * 100));
       nextText = `下一阶 · ${next.name}`;
     }
-    this.growthFill.style.width = `${pct.toFixed(1)}%`;
+    const growthWidth = `${pct.toFixed(1)}%`;
+    if (this.setCached('growth', growthWidth)) this.growthFill.style.width = growthWidth;
     if (this.setCached('radius', String(Math.round(player.r * 10)))) {
       this.radiusEl.textContent = `体型 ${player.r.toFixed(1)}`;
     }
@@ -594,13 +604,13 @@ export class GameUI {
         this.objectiveEl.innerHTML = objHtml;
         this.invalidateNearbyLayout();
       }
-      this.objectiveEl.classList.remove('is-hidden');
+      setClass(this.objectiveEl, 'is-hidden', false);
     } else {
       if (this.setCached('objective', '')) {
         this.objectiveEl.innerHTML = '';
         this.invalidateNearbyLayout();
       }
-      this.objectiveEl.classList.add('is-hidden');
+      setClass(this.objectiveEl, 'is-hidden', true);
     }
 
     // rolling event badges
@@ -646,6 +656,10 @@ export class GameUI {
     if (sig !== this.powerupSignature) {
       this.powerupSignature = sig;
       this.invalidateNearbyLayout();
+      for (const type of PU_ORDER) {
+        this.cache.delete(`puTime:${type}`);
+        this.cache.delete(`puBar:${type}`);
+      }
       this.powerupsEl.innerHTML = active
         .map(
           (t) =>
@@ -663,9 +677,11 @@ export class GameUI {
       const remaining = Math.max(0, player[PU_KEYS[type]] - now);
       const timeEl = chip.querySelector<HTMLElement>('.pu-time');
       const barEl = chip.querySelector<HTMLElement>('.pu-bar span');
-      if (timeEl) timeEl.textContent = `${remaining.toFixed(1)}s`;
+      const timeText = `${remaining.toFixed(1)}s`;
+      if (timeEl && this.setCached(`puTime:${type}`, timeText)) timeEl.textContent = timeText;
       const duration = online ? ONLINE_PU_DURATION[type] : PU_DURATION[type];
-      if (barEl) barEl.style.width = `${Math.min(100, (remaining / duration) * 100).toFixed(1)}%`;
+      const barWidth = `${Math.min(100, (remaining / duration) * 100).toFixed(1)}%`;
+      if (barEl && this.setCached(`puBar:${type}`, barWidth)) barEl.style.width = barWidth;
     }
 
     // respawn banner countdown
@@ -682,7 +698,10 @@ export class GameUI {
           const info = this.respawnInfo;
           if (info) {
             const left = Math.max(0, info.respawnAt - now);
-            if (this.respawnCountEl) this.respawnCountEl.textContent = `${left.toFixed(1)}s`;
+            if (this.respawnCountEl) {
+              const leftText = `${left.toFixed(1)}s`;
+              if (this.setCached('respawnTime', leftText)) this.respawnCountEl.textContent = leftText;
+            }
           }
         } else if (this.respawnInfo) {
           this.hideRespawn();
@@ -693,7 +712,10 @@ export class GameUI {
         this.hideRespawn();
       } else {
         const left = Math.max(0, this.respawnInfo.respawnAt - now);
-        if (this.respawnCountEl) this.respawnCountEl.textContent = `${left.toFixed(1)}s`;
+        if (this.respawnCountEl) {
+          const leftText = `${left.toFixed(1)}s`;
+          if (this.setCached('respawnTime', leftText)) this.respawnCountEl.textContent = leftText;
+        }
       }
     }
   }
@@ -703,6 +725,7 @@ export class GameUI {
     const sig = items.map((i) => i.index).join(',');
     if (sig !== this.pointerSignature) {
       this.pointerSignature = sig;
+      this.pointerCache.clear();
       this.pointersEl.innerHTML = items
         .map(
           (i) =>
@@ -714,28 +737,33 @@ export class GameUI {
         )
         .join('');
     }
+    const narrow = window.innerWidth <= 760;
+    const arrowOff = narrow ? 25 : 29;
+    const distOff = narrow ? 25 : 31;
     for (const item of items) {
       const el = this.pointersEl.querySelector<HTMLElement>(`.lm-pointer[data-lm="${item.index}"]`);
       if (!el) continue;
-      el.style.left = `${item.x.toFixed(1)}px`;
-      el.style.top = `${item.y.toFixed(1)}px`;
+      const left = `${item.x.toFixed(1)}px`;
+      if (this.setPointerCached(`left:${item.index}`, left)) el.style.left = left;
+      const top = `${item.y.toFixed(1)}px`;
+      if (this.setPointerCached(`top:${item.index}`, top)) el.style.top = top;
       const arrow = el.querySelector<HTMLElement>('.lm-arrow');
       const dist = el.querySelector<HTMLElement>('.lm-dist');
-      const narrow = window.innerWidth <= 760;
-      const arrowOff = narrow ? 25 : 29;
-      const distOff = narrow ? 25 : 31;
       const ry = Math.sin(((item.angle - 90) * Math.PI) / 180);
       if (arrow) {
         const rad = ((item.angle - 90) * Math.PI) / 180;
         const ox = Math.cos(rad) * arrowOff;
         const oy = Math.sin(rad) * arrowOff;
-        arrow.style.transform = `translate(-50%, -50%) translate(${ox.toFixed(1)}px, ${oy.toFixed(1)}px) rotate(${item.angle.toFixed(1)}deg)`;
+        const transform = `translate(-50%, -50%) translate(${ox.toFixed(1)}px, ${oy.toFixed(1)}px) rotate(${item.angle.toFixed(1)}deg)`;
+        if (this.setPointerCached(`arrow:${item.index}`, transform)) arrow.style.transform = transform;
       }
       if (dist) {
-        dist.textContent = `${Math.max(1, Math.round(item.distance))}m`;
+        const distText = `${Math.max(1, Math.round(item.distance))}m`;
+        if (this.setPointerCached(`dist:${item.index}`, distText)) dist.textContent = distText;
         // Keep the distance tag on the opposite side of the arrow so the two never overlap.
         const dy = ry > 0.28 ? -distOff : distOff;
-        dist.style.transform = `translate(-50%, -50%) translateY(${dy}px)`;
+        const distTransform = `translate(-50%, -50%) translateY(${dy}px)`;
+        if (this.setPointerCached(`distT:${item.index}`, distTransform)) dist.style.transform = distTransform;
       }
     }
   }
@@ -743,6 +771,7 @@ export class GameUI {
   clearLandmarkPointers(): void {
     if (this.pointerSignature !== '') {
       this.pointerSignature = '';
+      this.pointerCache.clear();
       this.pointersEl.innerHTML = '';
     }
   }
@@ -778,6 +807,12 @@ export class GameUI {
     return true;
   }
 
+  private setPointerCached(key: string, value: string): boolean {
+    if (this.pointerCache.get(key) === value) return false;
+    this.pointerCache.set(key, value);
+    return true;
+  }
+
   // -----------------------------------------------------------------------
   // Respawn banner
   // -----------------------------------------------------------------------
@@ -788,6 +823,7 @@ export class GameUI {
       `被 <b>${escapeHtml(killerName)}</b> 吞掉` +
       (penalty > 0 ? ` <span class="respawn-pen">-${formatScore(penalty)}</span>` : '') +
       ` · <em>0.0s</em> 后重生`;
+    this.cache.delete('respawnTime');
     this.respawnCountEl = this.respawnTextEl.querySelector('em');
     this.respawnEl.classList.remove('is-hidden');
     this.invalidateNearbyLayout();
@@ -797,6 +833,7 @@ export class GameUI {
   private showRespawnNeutral(respawnAt: number): void {
     this.respawnInfo = { killerName: '', penalty: 0, respawnAt };
     this.respawnTextEl.innerHTML = '重生中 · <em>0.0s</em> 后重生';
+    this.cache.delete('respawnTime');
     this.respawnCountEl = this.respawnTextEl.querySelector('em');
     this.respawnEl.classList.remove('is-hidden');
     this.invalidateNearbyLayout();
@@ -804,6 +841,7 @@ export class GameUI {
 
   hideRespawn(): void {
     this.respawnInfo = null;
+    this.cache.delete('respawnTime');
     this.respawnCountEl = null;
     this.respawnEl.classList.add('is-hidden');
     this.invalidateNearbyLayout();
@@ -916,11 +954,11 @@ export class GameUI {
 
   setJoystick(frame: JoystickFrame): void {
     if (!frame.active) {
-      this.joystickEl.classList.add('is-hidden');
+      setClass(this.joystickEl, 'is-hidden', true);
       this.joystickObstacle = null;
       return;
     }
-    this.joystickEl.classList.remove('is-hidden');
+    setClass(this.joystickEl, 'is-hidden', false);
     // #joy-base is 116x116 centered on (startX, startY) via CSS margins; keep arrows clear of it.
     this.joystickObstacle = {
       left: frame.startX - 58,
@@ -928,16 +966,20 @@ export class GameUI {
       right: frame.startX + 58,
       bottom: frame.startY + 58,
     };
-    this.joyBase.style.left = `${frame.startX}px`;
-    this.joyBase.style.top = `${frame.startY}px`;
-    this.joyBase.style.width = '116px';
-    this.joyBase.style.height = '116px';
-    this.joyKnob.style.transform = `translate(${(frame.knobX - frame.startX).toFixed(1)}px, ${(frame.knobY - frame.startY).toFixed(1)}px)`;
-    this.joyBase.style.borderColor = frame.pointerType === 'mouse' ? 'rgba(255,255,255,0.42)' : 'rgba(255,255,255,0.72)';
+    const left = `${frame.startX}px`;
+    if (this.setCached('joyLeft', left)) this.joyBase.style.left = left;
+    const top = `${frame.startY}px`;
+    if (this.setCached('joyTop', top)) this.joyBase.style.top = top;
+    if (this.setCached('joyWidth', '116px')) this.joyBase.style.width = '116px';
+    if (this.setCached('joyHeight', '116px')) this.joyBase.style.height = '116px';
+    const knob = `translate(${(frame.knobX - frame.startX).toFixed(1)}px, ${(frame.knobY - frame.startY).toFixed(1)}px)`;
+    if (this.setCached('joyKnob', knob)) this.joyKnob.style.transform = knob;
+    const borderColor = frame.pointerType === 'mouse' ? 'rgba(255,255,255,0.42)' : 'rgba(255,255,255,0.72)';
+    if (this.setCached('joyBorder', borderColor)) this.joyBase.style.borderColor = borderColor;
   }
 
   hideJoystick(): void {
-    this.joystickEl.classList.add('is-hidden');
+    setClass(this.joystickEl, 'is-hidden', true);
     this.joystickObstacle = null;
   }
 }

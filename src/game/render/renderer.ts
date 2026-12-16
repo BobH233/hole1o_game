@@ -11,7 +11,7 @@ import { surfaceY } from '../sim/layout';
 import { createBaseWorld, type BaseWorldHandle } from './baseWorld';
 import { createEntityView } from './entityViews';
 import { FxSystem } from './fx';
-import { GHOST_MAT, VERTEX_MAT, makeSprite } from './geom';
+import { GHOST_MAT, VERTEX_MAT, beginRoundedBoxCache, endRoundedBoxCache, makeSprite } from './geom';
 import { landmarkLabelTexture } from './textures';
 import { HoleView } from './holeView';
 import { holeEatShakeAmount, isOnlineRound, localHoleIdOf } from './holeEatFeedback';
@@ -362,16 +362,34 @@ export class GameRenderer {
   /** Bind the round's city layout (rebuilds the theme/pad layer of the base world when it changes). */
   setLayout(layout: MapLayout): void {
     if (this.layout === layout) return;
+    // applyLayout disposes the previous layer before rebuilding. A failed build invalidates both layouts.
+    this.layout = null;
+    this.applyLayoutWithCache(layout);
     this.layout = layout;
-    this.baseWorld.applyLayout(layout);
+  }
+
+  /** Synchronous cache scope for one layout rebuild; always releases templates on exit. */
+  private applyLayoutWithCache(layout: MapLayout): void {
+    beginRoundedBoxCache();
+    try {
+      this.baseWorld.applyLayout(layout);
+    } finally {
+      endRoundedBoxCache();
+    }
   }
 
   /** Rebuilds all round-owned views from stable entity IDs of the current layout. */
   loadRound(state: SimState, layout?: MapLayout): void {
-    if (layout) {
-      this.layout = layout;
-      this.baseWorld.applyLayout(layout);
+    beginRoundedBoxCache();
+    try {
+      this.loadRoundInternal(state, layout);
+    } finally {
+      endRoundedBoxCache();
     }
+  }
+
+  private loadRoundInternal(state: SimState, layout?: MapLayout): void {
+    if (layout) this.setLayout(layout);
     const L = this.layout;
     if (!L) return;
     this.disposeRoundObjects();

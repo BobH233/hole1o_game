@@ -34,10 +34,89 @@ const _quat = new THREE.Quaternion();
 const _euler = new THREE.Euler();
 const _scale = new THREE.Vector3();
 
-/** Adds a vertex colour attribute and normalises to non-indexed geometry. */
-export function coloredGeometry(source: THREE.BufferGeometry, color: string | THREE.Color, opts: TransformOpts = {}): THREE.BufferGeometry {
-  const g = source.index ? source.toNonIndexed() : source.clone();
-  if (source !== g) source.dispose();
+/** Round-build-only template cache for untinted, untransformed rounded boxes. */
+export const RBOX_CACHE_MAX_ENTRIES = 64;
+export const RBOX_CACHE_MAX_BYTES = 2 * 1024 * 1024;
+
+interface RBoxTemplate {
+  geometry: THREE.BufferGeometry;
+  bytes: number;
+}
+
+const _rboxTemplates = new Map<string, RBoxTemplate>();
+let _rboxCacheDepth = 0;
+let _rboxCacheBytes = 0;
+let _rboxCacheHits = 0;
+let _rboxCacheMisses = 0;
+let _rboxCacheEvictions = 0;
+let _rboxCachePeakEntries = 0;
+let _rboxCachePeakBytes = 0;
+
+function geometryByteSize(g: THREE.BufferGeometry): number {
+  let bytes = 0;
+  for (const name in g.attributes) {
+    const attr = g.attributes[name] as THREE.BufferAttribute;
+    if (attr.array && typeof attr.array.byteLength === 'number') bytes += attr.array.byteLength;
+  }
+  if (g.index?.array && typeof g.index.array.byteLength === 'number') bytes += g.index.array.byteLength;
+  return bytes;
+}
+
+function disposeRBoxTemplates(): void {
+  for (const entry of _rboxTemplates.values()) entry.geometry.dispose();
+  _rboxTemplates.clear();
+  _rboxCacheBytes = 0;
+}
+
+/** Enables rounded-box template reuse for the current synchronous round-build scope. */
+export function beginRoundedBoxCache(): void {
+  if (_rboxCacheDepth === 0) {
+    if (_rboxTemplates.size > 0) disposeRBoxTemplates();
+    _rboxCacheBytes = 0;
+    _rboxCacheHits = 0;
+    _rboxCacheMisses = 0;
+    _rboxCacheEvictions = 0;
+    _rboxCachePeakEntries = 0;
+    _rboxCachePeakBytes = 0;
+  }
+  _rboxCacheDepth += 1;
+}
+
+/** Ends the round-build scope and releases every cached template. */
+export function endRoundedBoxCache(): void {
+  if (_rboxCacheDepth === 0) return;
+  _rboxCacheDepth -= 1;
+  if (_rboxCacheDepth === 0) disposeRBoxTemplates();
+}
+
+export function getRoundedBoxCacheStats(): {
+  active: boolean;
+  entries: number;
+  bytes: number;
+  hits: number;
+  misses: number;
+  evictions: number;
+  peakEntries: number;
+  peakBytes: number;
+  maxEntries: number;
+  maxBytes: number;
+} {
+  return {
+    active: _rboxCacheDepth > 0,
+    entries: _rboxTemplates.size,
+    bytes: _rboxCacheBytes,
+    hits: _rboxCacheHits,
+    misses: _rboxCacheMisses,
+    evictions: _rboxCacheEvictions,
+    peakEntries: _rboxCachePeakEntries,
+    peakBytes: _rboxCachePeakBytes,
+    maxEntries: RBOX_CACHE_MAX_ENTRIES,
+    maxBytes: RBOX_CACHE_MAX_BYTES,
+  };
+}
+
+/** Adds vertex colour, normal/uv defaults and optional transform in place on an owned geometry. */
+function colorGeometryInPlace(g: THREE.BufferGeometry, color: string | THREE.Color, opts: TransformOpts): THREE.BufferGeometry {
   if (g.getAttribute('normal') === undefined) g.computeVertexNormals();
   if (g.getAttribute('uv') === undefined) {
     const count = g.getAttribute('position').count;
@@ -62,6 +141,13 @@ export function coloredGeometry(source: THREE.BufferGeometry, color: string | TH
   return g;
 }
 
+/** Adds a vertex colour attribute and normalises to non-indexed geometry. */
+export function coloredGeometry(source: THREE.BufferGeometry, color: string | THREE.Color, opts: TransformOpts = {}): THREE.BufferGeometry {
+  const g = source.index ? source.toNonIndexed() : source.clone();
+  if (source !== g) source.dispose();
+  return colorGeometryInPlace(g, color, opts);
+}
+
 /** Accumulates vertex-coloured primitives and merges them into a single mesh. */
 export class GeoBag {
   readonly parts: THREE.BufferGeometry[] = [];
@@ -73,13 +159,59 @@ export class GeoBag {
     return this;
   }
 
+  private addOwned(g: THREE.BufferGeometry, color: string, x: number, y: number, z: number, opts: TransformOpts): this {
+    colorGeometryInPlace(g, color, opts);
+    g.translate(x, y, z);
+    this.parts.push(g);
+    return this;
+  }
+
+  private addRBox(w: number, h: number, d: number, segments: number, radius: number, color: string, x: number, y: number, z: number, opts: TransformOpts): this {
+    return this.add(new RoundedBoxGeometry(w, h, d, segments, radius), color, x, y, z, opts);
+  }
+
   box(w: number, h: number, d: number, color: string, x = 0, y = 0, z = 0, opts: TransformOpts = {}): this {
     return this.add(new THREE.BoxGeometry(w, h, d), color, x, y, z, opts);
   }
 
   rbox(w: number, h: number, d: number, radius: number, color: string, x = 0, y = 0, z = 0, opts: TransformOpts = {}, segments = 2): this {
     const r = Math.min(radius, w / 2 - 0.001, h / 2 - 0.001, d / 2 - 0.001);
-    return this.add(new RoundedBoxGeometry(w, h, d, segments, Math.max(0.001, r)), color, x, y, z, opts);
+    const actualRadius = Math.max(0.001, r);
+    if (_rboxCacheDepth === 0 || segments === 0) return this.addRBox(w, h, d, segments, actualRadius, color, x, y, z, opts);
+    const key = `${w}|${h}|${d}|${segments}|${actualRadius}`;
+    const cached = _rboxTemplates.get(key);
+    if (cached) {
+      _rboxCacheHits += 1;
+      // Map keeps insertion order; reinsert on hit so the oldest entry is always first.
+      _rboxTemplates.delete(key);
+      _rboxTemplates.set(key, cached);
+      const g = new THREE.BufferGeometry().copy(cached.geometry);
+      return this.addOwned(g, color, x, y, z, opts);
+    }
+    _rboxCacheMisses += 1;
+    const template = new RoundedBoxGeometry(w, h, d, segments, actualRadius);
+    const bytes = geometryByteSize(template);
+    if (bytes > RBOX_CACHE_MAX_BYTES) {
+      // Cannot fit in the byte budget: fall back to the original path.
+      return this.add(template, color, x, y, z, opts);
+    }
+    while (_rboxTemplates.size > 0 && (_rboxTemplates.size >= RBOX_CACHE_MAX_ENTRIES || _rboxCacheBytes + bytes > RBOX_CACHE_MAX_BYTES)) {
+      const oldestKey = _rboxTemplates.keys().next().value as string | undefined;
+      if (oldestKey === undefined) break;
+      const evicted = _rboxTemplates.get(oldestKey);
+      _rboxTemplates.delete(oldestKey);
+      if (evicted) {
+        _rboxCacheBytes -= evicted.bytes;
+        _rboxCacheEvictions += 1;
+        evicted.geometry.dispose();
+      }
+    }
+    _rboxTemplates.set(key, { geometry: template, bytes });
+    _rboxCacheBytes += bytes;
+    if (_rboxTemplates.size > _rboxCachePeakEntries) _rboxCachePeakEntries = _rboxTemplates.size;
+    if (_rboxCacheBytes > _rboxCachePeakBytes) _rboxCachePeakBytes = _rboxCacheBytes;
+    const g = new THREE.BufferGeometry().copy(template);
+    return this.addOwned(g, color, x, y, z, opts);
   }
 
   cyl(rTop: number, rBot: number, h: number, color: string, x = 0, y = 0, z = 0, opts: TransformOpts & { seg?: number; open?: boolean } = {}): this {

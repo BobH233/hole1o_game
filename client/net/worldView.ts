@@ -20,6 +20,7 @@ import {
   type NetEntityState,
   type NetEvent,
   type NetHoleState,
+  type NetPickupState,
   type PedMode,
   type RoomMember,
   type RoomState,
@@ -363,6 +364,24 @@ function frameSec(frame: number): number {
   return frame * (TICK_MS / 1000);
 }
 
+/** Freezes derived read-only values that may be shared by multiple display frames. */
+function frozen<T>(value: T): T {
+  Object.freeze(value);
+  return value;
+}
+
+// Derived read-only metadata caches. Keys are authoritative object references that are replaced
+// (never mutated in place) by createViewFromFull / applyDelta, so invalidation is automatic on a
+// new round, reconnect/recovery full snapshot, pickup/entity change, etc.
+const layoutIdentityCache = new WeakMap<RoundLayout, OnlineMapIdentity>();
+const mapInfoCache = new WeakMap<RoundLayout, OnlineMapInfo>();
+const seatInfosCache = new WeakMap<readonly MatchSeatInfo[], { selfId: string; seats: OnlineSeatInfo[] }>();
+const orderedSeatsCache = new WeakMap<readonly MatchSeatInfo[], { selfId: string; seats: readonly MatchSeatInfo[] }>();
+const entityStateCache = new WeakMap<NetEntityState, EntityState>();
+const pickupStateCache = new WeakMap<NetPickupState, PickupState>();
+const entityKeysCache = new WeakMap<Record<string, NetEntityState>, string[]>();
+const pickupKeysCache = new WeakMap<Record<string, NetPickupState>, string[]>();
+
 function exclusiveUntilSec(until: number): number {
   return until * (TICK_MS / 1000);
 }
@@ -415,30 +434,107 @@ export function toHoleState(
   };
 }
 
+const compatibleResultCache = new WeakMap<MatchResult, { selfId: string; tick: number; value: RoundResult }>();
+
 function compatibleResult(view: MatchView): RoundResult | null {
   const r = view.result;
   if (!r) return null;
-  const self = r.ranking.find((e) => e.playerId === view.you.playerId) ?? null;
-  const ranking: RankingEntry[] = r.ranking.map((e) => ({
-    holeId: e.playerId,
-    name: e.name,
-    score: e.score,
-    r: e.r,
-    isHuman: e.playerId === view.you.playerId,
-    colorA: e.colorA,
-    colorB: e.colorB,
-  }));
-  return {
+  const selfId = view.you.playerId;
+  const cached = compatibleResultCache.get(r);
+  if (cached && cached.selfId === selfId && cached.tick === view.tick) return cached.value;
+  const self = r.ranking.find((e) => e.playerId === selfId) ?? null;
+  const ranking: RankingEntry[] = r.ranking.map((e) =>
+    frozen({
+      holeId: e.playerId,
+      name: e.name,
+      score: e.score,
+      r: e.r,
+      isHuman: e.playerId === selfId,
+      colorA: e.colorA,
+      colorB: e.colorB,
+    }),
+  );
+  const value = frozen<RoundResult>({
     mode: 'race',
     outcome: (self?.rank ?? 2) === 1 ? 'win' : 'lose',
     reason: 'timeout',
     playerRank: self?.rank ?? r.ranking.length,
-    ranking,
+    ranking: frozen(ranking),
     playerScore: self?.score ?? 0,
     landmarksEaten: 0,
     elapsed: (view.tick + 1) * (TICK_MS / 1000),
     duration: FRAME_COUNT / TICK_RATE,
+  });
+  compatibleResultCache.set(r, { selfId, tick: view.tick, value });
+  return value;
+}
+
+function orderedSeats(view: MatchView): readonly MatchSeatInfo[] {
+  const selfId = view.you.playerId;
+  const cached = orderedSeatsCache.get(view.seats);
+  if (cached && cached.selfId === selfId) return cached.seats;
+  const seats = [...view.seats].sort((a, b) => a.seat - b.seat);
+  const ordered = frozen(seats.filter((s) => s.playerId === selfId).concat(seats.filter((s) => s.playerId !== selfId)));
+  orderedSeatsCache.set(view.seats, { selfId, seats: ordered });
+  return ordered;
+}
+
+function entityStateFor(id: string, e: NetEntityState, pose: VisualEntityPose | undefined): EntityState {
+  if (!pose) {
+    const cached = entityStateCache.get(e);
+    if (cached && cached.id === id) return cached;
+  }
+  const active = pose ? pose.active : e.active;
+  const state: EntityState = {
+    id,
+    active,
+    x: pose ? pose.x : e.x,
+    z: pose ? pose.z : e.z,
+    rotY: pose ? pose.rotY : e.rotY,
+    respawnAt: frameSec(e.respawnAt),
+    grabbed: false,
+    bumpAt: 0,
+    dist: pose && pose.dist !== undefined ? pose.dist : e.dist,
   };
+  // Pedestrian animation data (mode, velocity, alert target, flee steering, …) drives props.ts.
+  // Only active entities expose it: inactive/respawning entities never inherit a previous life's
+  // merged fields. Tracked entities use the state sample aligned with the interpolated pose;
+  // untracked entities (e.g. straight from a full snapshot) use their authoritative fields.
+  const pedSource = pose && pose.ped !== undefined ? pose.ped : pedVisualFromNetEntity(e);
+  if (active && pedSource) {
+    state.pedMode = pedSource.pedMode;
+    if (pedSource.vx !== undefined) state.vx = pedSource.vx;
+    if (pedSource.vz !== undefined) state.vz = pedSource.vz;
+    if (pedSource.alertX !== undefined) state.alertX = pedSource.alertX;
+    if (pedSource.alertZ !== undefined) state.alertZ = pedSource.alertZ;
+    if (pedSource.threatHoleId !== undefined) state.threatHoleId = pedSource.threatHoleId;
+    if (pedSource.reactUntil !== undefined) state.reactUntil = pedSource.reactUntil;
+    if (pedSource.fleeDirX !== undefined) state.fleeDirX = pedSource.fleeDirX;
+    if (pedSource.fleeDirZ !== undefined) state.fleeDirZ = pedSource.fleeDirZ;
+    if (pedSource.avoidSide !== undefined) state.avoidSide = pedSource.avoidSide;
+  }
+  if (!pose) {
+    frozen(state);
+    entityStateCache.set(e, state);
+  }
+  return state;
+}
+
+function pickupStateFor(id: string, p: NetPickupState): PickupState {
+  const cached = pickupStateCache.get(p);
+  if (cached && cached.id === id) return cached;
+  const state = frozen<PickupState>({ id, active: p.active, respawnAt: frameSec(p.respawnAt) });
+  pickupStateCache.set(p, state);
+  return state;
+}
+
+function recordKeys<T>(cache: WeakMap<Record<string, T>, string[]>, record: Record<string, T>): string[] {
+  let keys = cache.get(record);
+  if (!keys) {
+    keys = Object.keys(record);
+    cache.set(record, keys);
+  }
+  return keys;
 }
 
 /**
@@ -450,11 +546,9 @@ function compatibleResult(view: MatchView): RoundResult | null {
  * focus logic keeps working; use frame.seats for true human/AI metadata.
  */
 export function buildSimState(view: MatchView, overrides: VisualOverrides = {}): SimState {
-  const seats = [...view.seats].sort((a, b) => a.seat - b.seat);
   const localId = view.you.playerId;
-  const orderedSeats = seats.filter((s) => s.playerId === localId).concat(seats.filter((s) => s.playerId !== localId));
   const holes: HoleState[] = [];
-  for (const seat of orderedSeats) {
+  for (const seat of orderedSeats(view)) {
     const h = view.holes[seat.playerId];
     if (!h) continue;
     const isLocal = seat.playerId === localId;
@@ -469,45 +563,15 @@ export function buildSimState(view: MatchView, overrides: VisualOverrides = {}):
   }
 
   const entities: Record<string, EntityState> = {};
-  for (const id of Object.keys(view.entities)) {
+  const entityOverrides = overrides.entities;
+  for (const id of recordKeys(entityKeysCache, view.entities)) {
     const e: NetEntityState = view.entities[id];
-    const pose = overrides.entities?.get(id);
-    const active = pose ? pose.active : e.active;
-    const state: EntityState = {
-      id,
-      active,
-      x: pose ? pose.x : e.x,
-      z: pose ? pose.z : e.z,
-      rotY: pose ? pose.rotY : e.rotY,
-      respawnAt: frameSec(e.respawnAt),
-      grabbed: false,
-      bumpAt: 0,
-      dist: pose && pose.dist !== undefined ? pose.dist : e.dist,
-    };
-    // Pedestrian animation data (mode, velocity, alert target, flee steering, …) drives props.ts.
-    // Only active entities expose it: inactive/respawning entities never inherit a previous life's
-    // merged fields. Tracked entities use the state sample aligned with the interpolated pose;
-    // untracked entities (e.g. straight from a full snapshot) use their authoritative fields.
-    const pedSource: VisualPedState | null = pose && pose.ped !== undefined ? pose.ped : pedVisualFromNetEntity(e);
-    if (active && pedSource) {
-      state.pedMode = pedSource.pedMode;
-      if (pedSource.vx !== undefined) state.vx = pedSource.vx;
-      if (pedSource.vz !== undefined) state.vz = pedSource.vz;
-      if (pedSource.alertX !== undefined) state.alertX = pedSource.alertX;
-      if (pedSource.alertZ !== undefined) state.alertZ = pedSource.alertZ;
-      if (pedSource.threatHoleId !== undefined) state.threatHoleId = pedSource.threatHoleId;
-      if (pedSource.reactUntil !== undefined) state.reactUntil = pedSource.reactUntil;
-      if (pedSource.fleeDirX !== undefined) state.fleeDirX = pedSource.fleeDirX;
-      if (pedSource.fleeDirZ !== undefined) state.fleeDirZ = pedSource.fleeDirZ;
-      if (pedSource.avoidSide !== undefined) state.avoidSide = pedSource.avoidSide;
-    }
-    entities[id] = state;
+    entities[id] = entityStateFor(id, e, entityOverrides?.get(id));
   }
 
   const pickups: Record<string, PickupState> = {};
-  for (const id of Object.keys(view.pickups)) {
-    const p = view.pickups[id];
-    pickups[id] = { id, active: p.active, respawnAt: frameSec(p.respawnAt) };
+  for (const id of recordKeys(pickupKeysCache, view.pickups)) {
+    pickups[id] = pickupStateFor(id, view.pickups[id]);
   }
 
   const now = (view.tick + 1) * (TICK_MS / 1000);
@@ -573,6 +637,8 @@ export interface OnlineMapIdentity {
  * compiling while the server switches generators.
  */
 export function layoutIdentity(layout: RoundLayout): OnlineMapIdentity {
+  const cached = layoutIdentityCache.get(layout);
+  if (cached) return cached;
   const raw = layout as unknown as LayoutIdentitySource;
   const seedCandidate = typeof raw.mapSeed === 'number' && Number.isFinite(raw.mapSeed) ? raw.mapSeed : raw.seed;
   const mapSeed = typeof seedCandidate === 'number' && Number.isFinite(seedCandidate) ? seedCandidate >>> 0 : 0;
@@ -592,7 +658,9 @@ export function layoutIdentity(layout: RoundLayout): OnlineMapIdentity {
     mapVersion = match ? Number(match[1]) >>> 0 : 0;
   }
   const versionLabel = labelCandidate ?? String(numericVersion ?? mapVersion);
-  return { mapSeed, mapVersion, versionLabel };
+  const identity = frozen<OnlineMapIdentity>({ mapSeed, mapVersion, versionLabel });
+  layoutIdentityCache.set(layout, identity);
+  return identity;
 }
 
 /**
@@ -631,21 +699,30 @@ export interface OnlineSeatInfo {
 }
 
 export function seatInfos(view: MatchView): OnlineSeatInfo[] {
-  return [...view.seats]
-    .sort((a, b) => a.seat - b.seat)
-    .map((s) => ({
-      playerId: s.playerId,
-      seat: s.seat,
-      name: s.name,
-      isHuman: s.isHuman,
-      isAiFill: s.isAI,
-      aiControlled: s.aiControlled,
-      isSelf: s.playerId === view.you.playerId,
-      color: s.color,
-      colorA: s.colorA,
-      colorB: s.colorB,
-      colorC: s.colorC,
-    }));
+  const selfId = view.you.playerId;
+  const cached = seatInfosCache.get(view.seats);
+  if (cached && cached.selfId === selfId) return cached.seats;
+  const seats = frozen(
+    [...view.seats]
+      .sort((a, b) => a.seat - b.seat)
+      .map((s) =>
+        frozen<OnlineSeatInfo>({
+          playerId: s.playerId,
+          seat: s.seat,
+          name: s.name,
+          isHuman: s.isHuman,
+          isAiFill: s.isAI,
+          aiControlled: s.aiControlled,
+          isSelf: s.playerId === selfId,
+          color: s.color,
+          colorA: s.colorA,
+          colorB: s.colorB,
+          colorC: s.colorC,
+        }),
+      ),
+  );
+  seatInfosCache.set(view.seats, { selfId, seats });
+  return seats;
 }
 
 /** Server-provided map initialisation data for the current match. */
@@ -676,6 +753,8 @@ export interface OnlineMapInfo {
 }
 
 export function mapInfoFromLayout(layout: RoundLayout): OnlineMapInfo {
+  const cached = mapInfoCache.get(layout);
+  if (cached) return cached;
   const identity = layoutIdentity(layout);
   const rawThemes = (layout as unknown as { blockThemes?: unknown }).blockThemes;
   const blockThemes: Record<string, string> = {};
@@ -684,16 +763,16 @@ export function mapInfoFromLayout(layout: RoundLayout): OnlineMapInfo {
       if (typeof theme === 'string') blockThemes[blockId] = theme;
     }
   }
-  return {
+  const info = frozen<OnlineMapInfo>({
     version: identity.versionLabel,
     seed: identity.mapSeed,
     mapSeed: identity.mapSeed,
     mapVersion: identity.mapVersion,
-    bounds: { ...layout.bounds },
-    initialSpawns: layout.initialSpawns.map((p) => ({ ...p })),
-    respawnPoints: layout.respawnPoints.map((p) => ({ ...p })),
-    goldSpawns: (Array.isArray(layout.goldSpawns) ? layout.goldSpawns : []).map((g) => ({ ...g })),
-    blockThemes,
+    bounds: frozen({ ...layout.bounds }),
+    initialSpawns: frozen(layout.initialSpawns.map((p) => frozen({ ...p }))),
+    respawnPoints: frozen(layout.respawnPoints.map((p) => frozen({ ...p }))),
+    goldSpawns: frozen((Array.isArray(layout.goldSpawns) ? layout.goldSpawns : []).map((g) => frozen({ ...g }))),
+    blockThemes: frozen(blockThemes),
     goldPreviewFrame: GOLD_PREVIEW_FRAME,
     goldSpawnFrame: GOLD_SPAWN_FRAME,
     lateWarnAt: ONLINE_GOLD_WARN_AT,
@@ -701,7 +780,9 @@ export function mapInfoFromLayout(layout: RoundLayout): OnlineMapInfo {
     entityDefs: layout.entities.length,
     pickupCount: layout.pickups.length,
     routeCount: layout.routes.length,
-  };
+  });
+  mapInfoCache.set(layout, info);
+  return info;
 }
 
 export function snapshotYou(full: FullSnapshot): { selfId: string; reconnectToken: string; hostId: string | null; spectator: boolean } {

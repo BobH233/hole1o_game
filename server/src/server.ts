@@ -80,6 +80,11 @@ export interface ClientConnection {
   messagesSent: number;
 }
 
+interface EncodedDelta {
+  payload: string;
+  bytes: number;
+}
+
 export type FrameControl =
   | { kind: 'reconnect'; conn: ClientConnection; msg: ReconnectMessage }
   | {
@@ -542,6 +547,27 @@ export class GameServer {
     try {
       conn.ws.send(payload);
       conn.bytesSent += Buffer.byteLength(payload);
+      conn.messagesSent += 1;
+    } catch {
+      /* close 事件会处理断线 */
+    }
+  }
+
+  /** 帧内公共差量按需编码一次并缓存文本/字节数；各连接仍独立处理关闭、发送异常与统计。 */
+  private sendDeltaToConn(
+    conn: ClientConnection,
+    delta: DeltaMessage,
+    cache: { value: EncodedDelta | null },
+  ): void {
+    if (conn.closed || conn.ws.readyState !== WebSocket.OPEN) return;
+    if (cache.value === null) {
+      const payload = JSON.stringify(delta);
+      cache.value = { payload, bytes: Buffer.byteLength(payload) };
+    }
+    const encoded = cache.value;
+    try {
+      conn.ws.send(encoded.payload);
+      conn.bytesSent += encoded.bytes;
       conn.messagesSent += 1;
     } catch {
       /* close 事件会处理断线 */
@@ -1408,6 +1434,7 @@ export class GameServer {
     // 洞状态每帧下发（20Hz）；行人/车辆位置按偶数帧下发（10Hz）以控制出站量
     const includeDynamic = f % 2 === 0 || !!step.goldPreview || !!step.goldActiveChanged || step.ended;
     const delta: DeltaMessage = match.buildDelta(step, room.lastBroadcastTick, room.acks, includeDynamic);
+    const deltaCache: { value: EncodedDelta | null } = { value: null };
     const conns = this.onlineConns(room);
     for (const conn of conns) {
       if (reconnectedConns.has(conn)) {
@@ -1437,7 +1464,7 @@ export class GameServer {
         conn.needsFull = false;
         continue;
       }
-      this.sendToConn(conn, delta);
+      this.sendDeltaToConn(conn, delta, deltaCache);
     }
     room.lastBroadcastTick = f;
 
