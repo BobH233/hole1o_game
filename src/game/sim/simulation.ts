@@ -46,6 +46,7 @@ import {
   surfaceY,
 } from './layout';
 import { generateMap } from './mapgen';
+import { RebuildingSystem, isRebuildDef, withRebuildDefs, type RebuildStats } from './rebuilding';
 import { RenewalSystem } from './renewal';
 import type {
   AIState,
@@ -217,6 +218,8 @@ export class Simulation {
   private pedGridDirty = true;
   /** Single-player-only renewal of swallowed low-value street props. */
   private renewal!: RenewalSystem;
+  /** Mid/late-game rebuild of swallowed ordinary building lots (inactive static defs → active). */
+  private rebuilding!: RebuildingSystem;
 
   constructor(mode: GameMode = 'race', phase: SimPhase = 'playing', opts?: RoundOptions) {
     this.state = this.makeRound(mode, phase, opts);
@@ -287,7 +290,7 @@ export class Simulation {
     this.roundCounter += 1;
     const mapSeed = opts?.mapSeed !== undefined ? opts.mapSeed >>> 0 : this.nextMapSeed();
     this.lastMapSeed = mapSeed;
-    this.layout = generateMap(mapSeed);
+    this.layout = withRebuildDefs(generateMap(mapSeed), mapSeed);
     this.prepareLayout();
     const L = this.layout;
     const seed = opts?.rngSeed !== undefined
@@ -298,7 +301,7 @@ export class Simulation {
       const pose = routeEntityPose(def);
       const st: EntityState = {
         id: def.id,
-        active: def.kind !== 'gold' && def.kind !== 'cargo' && def.kind !== 'drop',
+        active: def.kind !== 'gold' && def.kind !== 'cargo' && def.kind !== 'drop' && !isRebuildDef(def),
         x: pose.x,
         z: pose.z,
         rotY: pose.rotY,
@@ -342,6 +345,7 @@ export class Simulation {
       L,
       (mapSeed ^ (mode === 'race' ? 0x51ed270b : 0x2f9c4d13)) >>> 0,
     );
+    this.rebuilding = new RebuildingSystem(L, mapSeed);
     return {
       roundId: `local-${this.roundCounter}`,
       mode,
@@ -550,6 +554,25 @@ export class Simulation {
     this.collectPickups(now, events);
     // --- single-player resource renewal (throttled, deterministic) ---------
     this.renewal.step(now, s);
+    // --- single-player block-lot rebuilding (independent seeded RNG) --------
+    const rebuilt = this.rebuilding.step({
+      now,
+      duration: s.duration,
+      holes: s.holes,
+      entities: s.entities,
+      pickups: s.pickups,
+    });
+    for (const a of rebuilt) {
+      const st = s.entities[a.id];
+      if (!st) continue;
+      st.active = true;
+      st.x = a.x;
+      st.z = a.z;
+      st.rotY = a.rotY;
+      st.respawnAt = 0;
+      st.grabbed = false;
+      st.bumpAt = 0;
+    }
 
     // --- clock & finish ----------------------------------------------------
     const sec = Math.ceil(s.timeLeft);
@@ -1117,7 +1140,7 @@ export class Simulation {
     const s = this.state;
     const L = this.layout;
     const base = this.holeDefMap.get(h.id)?.speed ?? 6.1;
-    let speed = base + Math.min(h.r, MAX_RADIUS) * 0.28;
+    let speed = base + ((MIN_RADIUS + MAX_RADIUS) / 2) * 0.28; // 保持原中等体型速度，不再随半径增大加速。
 
     // Threat scan with hysteresis (flee things that can currently eat you).
     let threat: HoleState | null = ai.threatId ? this.hole(ai.threatId) ?? null : null;
@@ -1601,6 +1624,8 @@ export class Simulation {
       st.respawnAt = Infinity;
       if (def.kind === 'prop') this.renewal.onPropEaten(def, now);
     }
+    // Original ordinary buildings start their own rebuild cooldown (rebuild defs are ignored).
+    this.rebuilding.onBuildingEaten(def.id, now);
 
     const basePoints = def.score;
     // Shared scoring: every hole builds the same combo and uses the same capped multiplier.
@@ -1906,6 +1931,15 @@ export class Simulation {
   isPowerupActive(type: PickupType, now = this.state.now): boolean {
     const p = this.hole('player');
     return Boolean(p && p[PICKUP_UNTIL[type]] > now);
+  }
+
+  /** Read-only rebuild statistics for regression / diagnostics. */
+  getRebuildStats(): RebuildStats {
+    return this.rebuilding.stats({
+      now: this.state.now,
+      duration: this.state.duration,
+      entities: this.state.entities,
+    });
   }
 
   /** Serialisable state snapshot: a server could broadcast exactly this shape. */

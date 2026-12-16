@@ -14,6 +14,7 @@
   text-align: center;
   pointer-events: none;
 }
+#app:has(.fun-poll:not([hidden])) .toast { top: calc(264px + var(--safe-t)); }
 .fun-poll[hidden], .fun-poll.is-news :is(.fun-options, .fun-skip, .fun-time),
 .fun-poll:not(.is-news) .fun-broadcast { display: none; }
 .fun-poll strong { display: block; font: 700 16px/1.35 var(--font-body); padding: 0 32px; }
@@ -39,6 +40,7 @@
 .fun-broadcast b { color: #ffe279; }
 @media (max-height: 490px) {
   .fun-poll { top: calc(60px + env(safe-area-inset-top, 0px)); width: min(344px, 54vw); padding: 8px; }
+  #app:has(.fun-poll:not([hidden])) .toast { top: calc(176px + var(--safe-t)); }
   .fun-poll strong { font-size: 14px; }
   .fun-options { margin-top: 6px; }
 }

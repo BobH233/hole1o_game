@@ -1,6 +1,6 @@
 // End-to-end browser verification against the real authoritative server:
 // real LobbyUI + real OnlineSession + real /ws WebSocket through the Vite dev proxy.
-// Covers guest invite links (fresh incognito), same-name players, expired invite with
+// Covers guest invite links (fresh incognito), distinct-name players with a colour conflict, expired invite with
 // in-place code replacement, host AI fill/ready/start, 3 s countdown, live play frames,
 // page-refresh reconnect (sessionStorage credential), and leaving to the entry form.
 // Usage: node tests/online-client.live-ui.mjs
@@ -67,7 +67,7 @@ let browser = null;
 try {
   spawnProc(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
     cwd: path.join(ROOT, 'server'),
-    env: { ...process.env, PORT: String(SERVER_PORT), HOST: '127.0.0.1', HEARTBEAT_INTERVAL_MS: '0' },
+    env: { ...process.env, PORT: String(SERVER_PORT), HOST: '127.0.0.1', HEARTBEAT_INTERVAL_MS: '0', BALANCE_RECORD_DIR: 'off' },
   });
   await waitFor(async () => (await fetch(HEALTH)).ok, 'server healthz', 20000, 100);
 
@@ -493,7 +493,7 @@ try {
   }
 
   // =======================================================================
-  console.log('\n[U1] fresh incognito host + invite link guest (mobile) + same nicknames over real /ws');
+  console.log('\n[U1] fresh incognito host + invite link guest (mobile) + distinct nicknames over real /ws');
   const { context: ctxA, page: pageA } = await newPage({ width: 1280, height: 800 });
   await openLive(pageA);
   await pageA.waitForTimeout(150);
@@ -520,7 +520,7 @@ try {
   ok(inviteBoot.title === '加入好友的房间' && inviteBoot.code === code && inviteBoot.name === '' && inviteBoot.focused === 'name', 'fresh incognito invite link lands on the nickname form with the room code prefilled', inviteBoot);
   ok(inviteBoot.color === 'pink' && inviteBoot.storage === null, 'default colour preselected and no round credential exists before playing');
   await pageB.screenshot({ path: path.join(OUT, 'live-invite-mobile.png') });
-  await pageB.fill('[data-field="name"]', '星河旅人');
+  await pageB.fill('[data-field="name"]', '月光旅人');
   await pageB.press('[data-field="name"]', 'Enter');
   await waitPhase(pageB, 'lobby');
   await pageA.waitForFunction(() => window.__live.session.getViewState().room?.members.length === 2);
@@ -530,7 +530,7 @@ try {
   ok(roomA.code === code && roomB.code === code && roomA.members.length === 2 && roomB.members.length === 2, 'both browsers are in the same real room');
   const aSelf = roomA.members.find((m) => m.isSelf);
   const bSelf = roomB.members.find((m) => m.isSelf);
-  ok(aSelf.playerId !== bSelf.playerId && aSelf.name === '星河旅人' && bSelf.name === '星河旅人', 'same Chinese nickname allowed for two distinct players', { a: aSelf.playerId, b: bSelf.playerId });
+  ok(aSelf.playerId !== bSelf.playerId && aSelf.name === '星河旅人' && bSelf.name === '月光旅人' && aSelf.name !== bSelf.name, 'distinct Chinese nicknames are preserved for two distinct players', { a: { id: aSelf.playerId, name: aSelf.name }, b: { id: bSelf.playerId, name: bSelf.name } });
   ok(aSelf.isHost && !bSelf.isHost && aSelf.colorId !== bSelf.colorId, 'host is creator; guest gets a free colour automatically');
   await pageA.screenshot({ path: path.join(OUT, 'live-lobby-host.png') });
   await pageB.screenshot({ path: path.join(OUT, 'live-lobby-guest-mobile.png') });

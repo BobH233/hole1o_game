@@ -49,8 +49,10 @@ try {
   const interpMod = await vite.ssrLoadModule('/client/sync/interpolate.ts');
   const predictMod = await vite.ssrLoadModule('/client/sync/predict.ts');
   const inputMod = await vite.ssrLoadModule('/client/net/input.ts');
+  const transportMod = await vite.ssrLoadModule('/client/net/transport.ts');
 
   const { RttClock } = clockMod;
+  const { WsTransport } = transportMod;
   const { PoseTrack } = interpMod;
   const { LocalPredictor, stepMotion, normalizeMove, DEFAULT_PHYSICS } = predictMod;
   const { InputScheduler } = inputMod;
@@ -545,7 +547,7 @@ try {
       maxDiff = Math.max(maxDiff, Math.abs(sharedOut.x - localOut.x), Math.abs(sharedOut.z - localOut.z), Math.abs(sharedOut.vx - localOut.vx), Math.abs(sharedOut.vz - localOut.vz));
     }
     ok(maxDiff < 1e-9, 'client prediction step matches shared stepMovement across 500 random states/inputs', maxDiff);
-    ok(Math.abs(DEFAULT_PHYSICS.baseSpeed - protocol.MOVE_MODEL.baseSpeed) < 1e-12 && DEFAULT_PHYSICS.baseSpeed === 8.8 && DEFAULT_PHYSICS.accel === 62, 'default physics derives from shared MOVE_MODEL');
+    ok(Math.abs(DEFAULT_PHYSICS.baseSpeed - protocol.MOVE_MODEL.baseSpeed) < 1e-12 && DEFAULT_PHYSICS.baseSpeed === 11.2 && DEFAULT_PHYSICS.accel === 62, 'default physics derives from shared MOVE_MODEL');
     ok(lobbyModel.HOLE_COLORS.length === 8 && lobbyModel.HOLE_COLORS.every((c, i) => c.id === protocol.PLAYER_COLORS[i].id && c.colorA === protocol.PLAYER_COLORS[i].colorA && c.colorB === protocol.PLAYER_COLORS[i].colorB), 'lobby colour palette matches shared PLAYER_COLORS (ids + hex)');
   }
 
@@ -578,6 +580,183 @@ try {
     pC.setCurrentInput(0, 1);
     for (let i = 1; i <= 20; i++) pC.pushSample({ seq: i, moveX: 0, moveZ: 1 }, i * 50);
     near(pC.getDiagnostics().predicted.z, smaller.maxZ, 1e-9, 'smaller old-layout bounds still clamp prediction normally');
+  }
+
+  // =========================================================================
+  console.log('\n[10] transport resumeHeartbeat: openedAt fallback at t=0, no-pong vs pong, short/long background, fresh socket');
+  {
+    class FakeTransportSocket {
+      constructor(url) {
+        this.url = url;
+        this.readyState = 0;
+        this.bufferedAmount = 0;
+        this.sent = [];
+        this.closeCalls = 0;
+        this.onopen = null;
+        this.onmessage = null;
+        this.onerror = null;
+        this.onclose = null;
+      }
+      send(data) {
+        if (this.readyState !== 1) throw new Error('socket not open');
+        this.sent.push(JSON.parse(data));
+      }
+      close() {
+        this.closeCalls += 1;
+        this.readyState = 3;
+      }
+      open() {
+        if (this.readyState !== 0) return;
+        this.readyState = 1;
+        if (this.onopen) this.onopen({});
+      }
+      receive(msg) {
+        if (this.onmessage) this.onmessage({ data: JSON.stringify(msg) });
+      }
+      sentOf(type) {
+        return this.sent.filter((m) => m.type === type);
+      }
+    }
+
+    const makeTransport = (startAt = 0) => {
+      const clock = { now: startAt };
+      const sockets = [];
+      const closes = [];
+      const events = [];
+      const transport = new WsTransport(
+        {
+          onOpen: (gen, nowMs) => events.push({ type: 'open', gen, nowMs }),
+          onMessage: (msg, gen, nowMs) => events.push({ type: 'message', msg, gen, nowMs }),
+          onClose: (info, nowMs) => closes.push({ info, nowMs }),
+          onRtt: (sample, gen) => events.push({ type: 'rtt', sample, gen }),
+        },
+        {
+          url: 'ws://test/ws',
+          now: () => clock.now,
+          factory: (url) => {
+            const socket = new FakeTransportSocket(url);
+            sockets.push(socket);
+            return socket;
+          },
+          heartbeatIntervalMs: 2000,
+          heartbeatTimeoutMs: 6000,
+          connectTimeoutMs: 8000,
+        },
+      );
+      return { clock, sockets, closes, events, transport };
+    };
+
+    // (a) openedAt is exactly 0, no pong ever arrived, background longer than 6 s:
+    // resumeHeartbeat must use openedAt instead of re-baselining to now and adding another 6 s.
+    {
+      const h = makeTransport(0);
+      h.transport.connect();
+      const sock = h.sockets[0];
+      sock.open();
+      ok(h.transport.isOpen && h.events[0].nowMs === 0, 'precondition: first connection opens at local time 0 (openedAt=0)');
+      ok(sock.sentOf('ping').length === 0, 'precondition: no ping is sent before the first heartbeat interval elapses');
+      h.clock.now = 7000;
+      h.transport.resumeHeartbeat(7000);
+      h.transport.tick(7000, true);
+      ok(!h.transport.isOpen && sock.readyState === 3, 'openedAt=0 with no pong and a long background aborts on the first foreground tick');
+      ok(h.closes.length === 1 && h.closes[0].info.code === 4001 && h.closes[0].info.reason === 'heartbeat-timeout' && h.closes[0].nowMs === 7000, 'the stale no-pong socket times out immediately at resume time instead of waiting an extra 6 s', h.closes);
+      ok(h.transport.generation === 2 && sock.onmessage === null && sock.onclose === null, 'timeout invalidates the old socket generation and detaches its handlers');
+    }
+
+    // (b) No pong yet, short background (< timeout): stay connected, send the first ping immediately.
+    {
+      const h = makeTransport(0);
+      h.transport.connect();
+      const sock = h.sockets[0];
+      sock.open();
+      h.clock.now = 3000;
+      h.transport.resumeHeartbeat(3000);
+      h.transport.tick(3000, true);
+      ok(h.transport.isOpen && h.closes.length === 0, 'no-pong connection keeps working after a short background');
+      const firstPing = sock.sentOf('ping');
+      ok(firstPing.length === 1 && firstPing[0].t === 1, 'first foreground tick after resume sends the first ping immediately', firstPing);
+      h.clock.now = 9000;
+      h.transport.tick(9000, true);
+      ok(h.transport.isOpen, 'no-pong short-background connection still alive at exactly 6 s after resume');
+      h.clock.now = 9001;
+      h.transport.tick(9001, true);
+      ok(!h.transport.isOpen && h.closes.length === 1 && h.closes[0].info.reason === 'heartbeat-timeout', 'unanswered resumed connection times out 6 s after the foreground baseline');
+    }
+
+    // (c) At least one pong before background, long background (> timeout since pong): immediate abort.
+    {
+      const h = makeTransport(0);
+      h.transport.connect();
+      const sock = h.sockets[0];
+      sock.open();
+      h.clock.now = 2000;
+      h.transport.tick(2000, true);
+      ok(sock.sentOf('ping').length === 1 && sock.sentOf('ping')[0].t === 1, 'first ping is sent 2 s after open');
+      h.clock.now = 2030;
+      sock.receive({ type: 'pong', t: 1 });
+      ok(h.transport.clockRef.lastPongAtMs === 2030, 'pong updates lastPongAtMs');
+      h.clock.now = 10000;
+      h.transport.resumeHeartbeat(10000);
+      h.transport.tick(10000, true);
+      ok(!h.transport.isOpen && h.closes.length === 1 && h.closes[0].info.reason === 'heartbeat-timeout' && h.closes[0].nowMs === 10000, 'long background after a pong aborts immediately using the pong baseline');
+    }
+
+    // (d) At least one pong before background, short background (<= timeout since pong): stay connected.
+    {
+      const h = makeTransport(0);
+      h.transport.connect();
+      const sock = h.sockets[0];
+      sock.open();
+      h.clock.now = 2000;
+      h.transport.tick(2000, true);
+      h.clock.now = 2030;
+      sock.receive({ type: 'pong', t: 1 });
+      h.clock.now = 3000;
+      h.transport.resumeHeartbeat(3000);
+      h.transport.tick(3000, true);
+      ok(h.transport.isOpen && h.closes.length === 0, 'ponged connection survives a short background');
+      const pings = sock.sentOf('ping');
+      ok(pings.length === 2 && pings[1].t === 2, 'resume re-enables an immediate fresh ping on the existing connection', pings);
+      h.clock.now = 9000;
+      h.transport.tick(9000, true);
+      ok(h.transport.isOpen, 'ponged short-background connection still alive at exactly 6 s after resume');
+      h.clock.now = 9001;
+      h.transport.tick(9001, true);
+      ok(!h.transport.isOpen && h.closes.length === 1, 'ponged short-background connection times out 6 s after the foreground baseline');
+    }
+
+    // (e) A replacement connection starts its own openedAt/pong baseline; the old socket is unusable.
+    {
+      const h = makeTransport(0);
+      h.transport.connect();
+      const oldSock = h.sockets[0];
+      oldSock.open();
+      const staleOnMessage = oldSock.onmessage;
+      const staleOnClose = oldSock.onclose;
+      h.clock.now = 7000;
+      h.transport.resumeHeartbeat(7000);
+      h.transport.tick(7000, true);
+      ok(h.closes.length === 1, 'precondition: old connection times out');
+      const eventsBeforeReconnect = h.events.length;
+      const gen2 = h.transport.connect();
+      const newSock = h.sockets[1];
+      h.clock.now = 7000;
+      newSock.open();
+      ok(newSock.sentOf('ping').length === 0 && h.transport.isOpen, 'new connection opens its own socket and has not pinged yet');
+      // Late callbacks captured from the old socket must be ignored even if invoked after reconnect.
+      staleOnMessage?.({ data: JSON.stringify({ type: 'pong', t: 1 }) });
+      staleOnClose?.({ code: 4001, reason: 'heartbeat-timeout' });
+      ok(h.events.length === eventsBeforeReconnect + 1 && h.closes.length === 1, 'stale old-socket message/close callbacks are ignored after replacement');
+      // Short background relative to the new openedAt=7000 must not inherit the old openedAt=0 timeout.
+      h.clock.now = 12000;
+      h.transport.resumeHeartbeat(12000);
+      h.transport.tick(12000, true);
+      ok(h.transport.isOpen && h.closes.length === 1 && newSock.readyState === 1, 'new connection uses its own openedAt baseline after a short background');
+      ok(newSock.sentOf('ping').length === 1 && newSock.sentOf('ping')[0].t === 2, 'new connection keeps monotonic ping ids and its own RTT clock', newSock.sentOf('ping'));
+      h.clock.now = 18001;
+      h.transport.tick(18001, true);
+      ok(!h.transport.isOpen && h.closes.length === 2 && h.closes[1].info.gen === gen2 && h.closes[1].info.reason === 'heartbeat-timeout', 'new connection times out on its own resumed baseline');
+    }
   }
 
   console.log(`\nOFFLINE SYNC PASS — ${passed} checks`);

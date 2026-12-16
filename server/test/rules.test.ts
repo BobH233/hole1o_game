@@ -1001,23 +1001,39 @@ test('联机城市倍率使用单机 scoreMultiplier(combo, double, false) 并�
 // 联机平衡成长曲线（server/src/balance.ts）：小件低半径加成/上限、吃楼抑制、席位一致、半径封顶
 // ---------------------------------------------------------------------------
 
-test('成长曲线：小件低半径加成（峰值/线性回落/结束帧后恢复）、吃楼抑制（所有建筑类一致）、加成有上限', async () => {
+test('成长曲线：小件低半径加成（峰值/线性回落/结束后 1x）与高半径平滑衰减、普通建筑高半径衰减、真正高塔不衰减、加成有上限', async () => {
   const { balancedGrowthArea, MP_BALANCE } = await import('../src/balance');
   const { growthArea, MAX_RADIUS } = await import('../../src/game/sim/constants');
   const { NET_START_RADIUS } = await import('../../shared/protocol');
-  // 参数约束（板块上限）：加成峰值有限且 >1，回落终点高于初始半径，吃楼系数在 (0,1)。
+  // 独立计算高半径衰减（不复用被测 highRadiusGrowthScale）：
+  // r<=4.35 为 1；4.35..5.45 smoothstep 平滑降到 minFactor；超出区间按端点 clamp。
+  const decayStart = MP_BALANCE.highRadiusDecayStart;
+  const decayEnd = MP_BALANCE.highRadiusDecayEnd;
+  const decayMin = MP_BALANCE.ordinaryHighRadiusMinFactor;
+  const independentDecay = (r: number): number => {
+    if (r <= decayStart) return 1;
+    const clamped = Math.min(1, Math.max(0, (r - decayStart) / (decayEnd - decayStart)));
+    const step = clamped * clamped * (3 - 2 * clamped);
+    return 1 - (1 - decayMin) * step;
+  };
+  // 参数约束（板块上限）：加成峰值有限且 >1，回落终点高于初始半径，吃楼系数在 (0,1)，高半径衰减参数合法。
   assert.ok(MP_BALANCE.smallGrowthBoostMax > 1 && MP_BALANCE.smallGrowthBoostMax <= 2.5);
   assert.ok(MP_BALANCE.smallGrowthBoostEndRadius > NET_START_RADIUS);
   assert.ok(MP_BALANCE.buildingGrowthFactor > 0 && MP_BALANCE.buildingGrowthFactor < 1);
+  assert.equal(decayEnd, MAX_RADIUS, '高半径衰减终点为半径上限');
+  assert.ok(decayStart > 0 && decayStart < decayEnd, '高半径衰减区间有效');
+  assert.ok(decayMin > 0 && decayMin < 1, '普通目标高半径保留系数在 (0,1)');
+  assert.ok(MP_BALANCE.towerGrowthMinSize > 0 && MP_BALANCE.towerGrowthMinSize < MAX_RADIUS, '真正高塔尺寸下限合法');
   assert.ok(MP_BALANCE.aiSpeedBonus >= 0 && MP_BALANCE.aiChaseWeight > 0 && MP_BALANCE.aiChaseWeight <= 1);
   assert.equal(MP_BALANCE.aiThinkBase + MP_BALANCE.aiThinkSpan <= 10, true);
-  // 小件（ped/prop/tree/car）：初始半径处恰好为峰值倍率；到结束半径及更大半径恢复单机成长；中间线性回落。
+  // 小件（ped/prop/tree/car）：初始半径处恰好为峰值倍率；到结束半径恢复 1x；中间线性回落；
+  // r>4.35 叠加高半径平滑衰减，超过上限后保持 decayMin。
   for (const kind of ['ped', 'prop', 'tree', 'car'] as const) {
     for (const size of [0.3, 0.8, 1.2]) {
       const base = growthArea(size);
       assert.ok(Math.abs(balancedGrowthArea(size, kind, NET_START_RADIUS) - base * MP_BALANCE.smallGrowthBoostMax) < 1e-9, `${kind} 初始峰值`);
       assert.ok(Math.abs(balancedGrowthArea(size, kind, MP_BALANCE.smallGrowthBoostEndRadius) - base) < 1e-9, `${kind} 结束半径恢复 1x`);
-      assert.ok(Math.abs(balancedGrowthArea(size, kind, MP_BALANCE.smallGrowthBoostEndRadius + 3) - base) < 1e-9, `${kind} 超出后保持 1x`);
+      assert.ok(Math.abs(balancedGrowthArea(size, kind, MP_BALANCE.smallGrowthBoostEndRadius + 3) - base * decayMin) < 1e-9, `${kind} 超过衰减上限后保持下限倍率`);
       let prev = Infinity;
       for (let r = NET_START_RADIUS; r <= MP_BALANCE.smallGrowthBoostEndRadius + 0.5; r += 0.1) {
         const cur = balancedGrowthArea(size, kind, r);
@@ -1026,20 +1042,50 @@ test('成长曲线：小件低半径加成（峰值/线性回落/结束帧后恢
         assert.ok(cur >= base - 1e-9, '小件成长不低于单机基础');
         prev = cur;
       }
+      for (let r = decayStart; r <= MAX_RADIUS + 0.5; r += 0.1) {
+        const cur = balancedGrowthArea(size, kind, r);
+        assert.ok(Math.abs(cur - base * independentDecay(r)) < 1e-9, `${kind} 小件高半径衰减与独立计算一致`);
+        assert.ok(cur <= prev + 1e-9, `${kind} 高半径段随半径单调不增`);
+        assert.ok(cur >= base * decayMin - 1e-9, '小件高半径衰减不低于下限');
+        prev = cur;
+      }
+      for (const r of [4.6, 5.0, 5.1, MAX_RADIUS]) {
+        const cur = balancedGrowthArea(size, kind, r);
+        assert.ok(Math.abs(cur - base * independentDecay(r)) < 1e-9, `${kind} r=${r} 高半径衰减独立计算`);
+        assert.ok(cur < base, `${kind} r=${r} 高半径成长低于单机基础`);
+      }
       const mid = (NET_START_RADIUS + MP_BALANCE.smallGrowthBoostEndRadius) / 2;
       const tMid = (MP_BALANCE.smallGrowthBoostEndRadius - mid) / (MP_BALANCE.smallGrowthBoostEndRadius - NET_START_RADIUS);
       assert.ok(Math.abs(balancedGrowthArea(size, kind, mid) - base * (1 + (MP_BALANCE.smallGrowthBoostMax - 1) * tMid)) < 1e-9, '线性回落');
     }
   }
-  // 建筑类（house/building/tall/landmark）：任意半径均为单机成长 × buildingGrowthFactor，不随半径变化。
-  for (const kind of ['house', 'building', 'tall', 'landmark'] as const) {
-    for (const size of [2.35, 2.88, 3.3, 3.75, 4.1]) {
-      for (const r of [NET_START_RADIUS, 2.35, 3.3, 5.0]) {
-        const got = balancedGrowthArea(size, kind, r);
-        assert.ok(Math.abs(got - growthArea(size) * MP_BALANCE.buildingGrowthFactor) < 1e-9, `${kind} 吃楼抑制一致`);
-        assert.ok(got < growthArea(size), '吃楼成长低于单机基础（抑制滚大）');
-      }
+  // 普通建筑（house/building/landmark 全部尺寸，以及 size<4.35 的普通 tall 楼）：
+  // 任意半径均为单机成长 × buildingGrowthFactor × 高半径衰减；r<=4.35 衰减为 1，超过后平滑减弱。
+  const ordinaryBuildings: Array<{ kind: 'house' | 'building' | 'tall' | 'landmark'; size: number }> = [];
+  for (const kind of ['house', 'building', 'landmark'] as const) {
+    for (const size of [2.35, 2.88, 3.3, 3.75, 4.1]) ordinaryBuildings.push({ kind, size });
+  }
+  for (const size of [2.35, 2.88, 3.3, 3.75, 4.1]) ordinaryBuildings.push({ kind: 'tall', size });
+  for (const { kind, size } of ordinaryBuildings) {
+    for (const r of [NET_START_RADIUS, 2.35, 3.3, decayStart, 5.0, MAX_RADIUS]) {
+      const got = balancedGrowthArea(size, kind, r);
+      const expected = growthArea(size) * MP_BALANCE.buildingGrowthFactor * independentDecay(r);
+      assert.ok(Math.abs(got - expected) < 1e-9, `${kind} size=${size} r=${r} 普通吃楼抑制与高半径衰减一致`);
+      assert.ok(got < growthArea(size), '吃楼成长低于单机基础（抑制滚大）');
     }
+  }
+  // 真正高塔（kind='tall' 且 size>=4.35）：保持单机成长 × buildingGrowthFactor，不乘高半径衰减。
+  for (const size of [MP_BALANCE.towerGrowthMinSize, 4.7, 5.1]) {
+    const expected = growthArea(size) * MP_BALANCE.buildingGrowthFactor;
+    for (const r of [NET_START_RADIUS, 2.35, 3.3, decayStart, 5.0, MAX_RADIUS]) {
+      const got = balancedGrowthArea(size, 'tall', r);
+      assert.ok(Math.abs(got - expected) < 1e-9, `真正高塔 size=${size} r=${r} 不受高半径衰减`);
+      assert.ok(got < growthArea(size), '高塔成长低于单机基础（抑制滚大）');
+    }
+    assert.ok(
+      balancedGrowthArea(size, 'tall', MAX_RADIUS) > growthArea(size) * MP_BALANCE.buildingGrowthFactor * independentDecay(MAX_RADIUS) + 1e-9,
+      '真正高塔在高半径处明显高于普通衰减目标',
+    );
   }
   // 小件与建筑使用同一纯函数，无席位/角色分支：任意席位同半径吃同类目标成长完全相同。
   assert.equal(balancedGrowthArea(0.8, 'prop', 1.4), balancedGrowthArea(0.8, 'prop', 1.4));

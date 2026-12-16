@@ -50,8 +50,8 @@ export const AI_DEATH_SCORE_PENALTY = 0.12;
 export const PLAYER_SHIELD_TIME = 5.0;
 export const AI_SHIELD_TIME = 4.5;
 
-export const PLAYER_BASE_SPEED = 8.8;
-export const PLAYER_RADIUS_SPEED = 0.42;
+export const PLAYER_BASE_SPEED = 11.2;
+export const PLAYER_RADIUS_SPEED = -0.38;
 export const PLAYER_ACCEL = 62;
 export const PLAYER_DECEL = 50;
 export const BOOST_FACTOR = 1.62;

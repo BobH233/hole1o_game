@@ -830,7 +830,7 @@ test('E3 重连帧旧输入无效、下一帧新连接移动；M2 局 ID/种子�
     assert.equal(full2.lastEventId, 0, '事件清空/编号重置');
     assert.ok(full2.holes.every((x) => x.score === 0 && x.alive && x.respawnAt === 0 && x.shieldUntil === 0), '积分/状态清空');
     assert.ok(full2.holes.every((x) => x.magnetUntil === 0 && x.boostUntil === 0 && x.doubleUntil === 0 && x.combo === 0));
-    assert.ok(full2.entities.every((e) => e.id.startsWith('gold_') ? !e.active : e.active), '实体恢复初始');
+    assert.ok(full2.entities.every((e) => e.id.startsWith('gold_') || e.id.startsWith('rebuild_') ? !e.active : e.active), '实体恢复初始（金箱与地块重建定义初始 inactive）');
     assert.ok(full2.pickups.every((p) => p.active));
     assert.notEqual(JSON.stringify(full2.layout.entities), JSON.stringify(a.full!.layout.entities), '下一局地图几何随种子变化');
     assert.notEqual(full2.layout.mapSeed, a.full!.layout.mapSeed, 'mapSeed 更新');

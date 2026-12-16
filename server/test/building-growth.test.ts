@@ -1,6 +1,8 @@
 // 建筑/高塔成长曲线专属回归：
 // - 单机 growthArea：小件（<=1.9）保持原始 1.68 幂曲线；size>1.9 单调递增，不再随尺寸递减；
-// - 好友房 balancedGrowthArea：吃楼系数从 0.16 提高，建筑类（含重建中档楼 building 与高塔 tall）一致；
+// - 好友房 balancedGrowthArea：吃楼系数高于旧 0.16；普通建筑/小件在 r>4.35 随半径平滑衰减，
+//   真正高塔（tall，size>=4.35）保持丰厚成长且不衰减；
+// - pond 等 >1.9 大 prop 不得误用小件追赶加成，修复 2.15 池塘高于 2.35 楼的倒挂；
 // - 新中档楼 renewal_terrace（building，2.35~3.35）与高塔 renewal_tower（tall，4.35~5.1）门槛/成长；
 // - 单机与好友房真实引擎按公式成长并受 MAX_RADIUS 封顶。
 import test from 'node:test';
@@ -17,7 +19,7 @@ import {
 import { Simulation } from '../../src/game/sim/simulation';
 import { NET_START_RADIUS } from '../../shared/protocol';
 import type { EntityKind } from '../../shared/protocol';
-import { balancedGrowthArea, MP_BALANCE } from '../src/balance';
+import { balancedGrowthArea, highRadiusGrowthScale, MP_BALANCE } from '../src/balance';
 import { eventsOfType, makeEntity, place, testLayout, testMatch } from './helpers';
 
 const EPS = 1e-9;
@@ -25,7 +27,6 @@ const EPS = 1e-9;
 // 新重建建筑的尺寸范围（与 src/game/sim/rebuilding.ts 的对外约定一致；这里按显式规格测试）。
 const TERRACE_SIZES = [2.35, 2.85, 3.35];
 const TOWER_SIZES = [4.35, 4.7, 5.1];
-const BUILDING_KINDS: EntityKind[] = ['house', 'building', 'tall', 'landmark'];
 
 test('单机 growthArea：小件尺寸保持原始开局曲线（<=1.9 精确不变且连续）', () => {
   // 街头小件（0.3 锥桶/0.8 摊位伞/1.2 车/1.45 长花箱/1.55 餐车/1.9 阈值）沿用原始幂曲线。
@@ -83,45 +84,89 @@ test('单机 growthArea：size>1.9 全程严格递增，大楼/高塔不再低�
   assert.ok(growthArea(5.1) < MAX_RADIUS * MAX_RADIUS, '单次高塔成长不应超过整段半径上限所需面积');
 });
 
-test('好友房 balancedGrowthArea：吃楼系数明显高于旧 0.16，建筑四类（含新 terrace/tower）统一且仍受抑制', () => {
+test('好友房 balancedGrowthArea：吃楼系数高于旧 0.16；高距普通建筑/小物平滑衰减，真正高塔保持丰厚', () => {
   const factor = MP_BALANCE.buildingGrowthFactor;
   assert.ok(factor > 0.16, `吃楼系数应高于旧值 0.16，实际 ${factor}`);
   assert.ok(factor <= 0.75 && factor < 1, '吃楼成长仍应低于单机基础，避免无限滚大');
+  assert.ok(MP_BALANCE.ordinaryHighRadiusMinFactor > 0 && MP_BALANCE.ordinaryHighRadiusMinFactor < 1);
+  assert.equal(MP_BALANCE.towerGrowthMinSize, 4.35);
 
-  // 中档重建楼 renewal_terrace：kind=building，size 2.35~3.35。
-  // 高塔 renewal_tower：kind=tall，size 4.35~5.1（上限 < MAX_RADIUS，保证达到门槛后可吞）。
-  for (const size of TERRACE_SIZES) {
-    for (const kind of ['building', 'house', 'tall', 'landmark'] as const) {
-      for (const r of [NET_START_RADIUS, 2.35, 2.85, 3.35, 4.5, 5.45]) {
-        const expected = growthArea(size) * factor;
-        assert.ok(Math.abs(balancedGrowthArea(size, kind, r) - expected) <= 1e-12, `${kind}/${size}@${r} 应统一乘吃楼系数`);
-        assert.ok(balancedGrowthArea(size, kind, r) < growthArea(size), '吃楼成长仍低于单机基础');
-      }
-    }
+  // 高半径衰减曲线：<=4.35 恒为 1；之后严格平滑递减到 minFactor，无硬切跳变。
+  const minFactor = MP_BALANCE.ordinaryHighRadiusMinFactor;
+  assert.equal(highRadiusGrowthScale(MP_BALANCE.highRadiusDecayStart, minFactor), 1);
+  assert.ok(Math.abs(highRadiusGrowthScale(MP_BALANCE.highRadiusDecayEnd, minFactor) - minFactor) < 1e-12);
+  assert.ok(Math.abs(highRadiusGrowthScale(MAX_RADIUS, minFactor) - minFactor) < 1e-12);
+  const nearStart = highRadiusGrowthScale(MP_BALANCE.highRadiusDecayStart + 1e-4, minFactor);
+  assert.ok(Math.abs(nearStart - 1) < 1e-6, '4.35 边界应连续，不出现硬切');
+  let prevScale = 1;
+  for (let r = 4.35; r <= MAX_RADIUS + 1e-9; r += 0.05) {
+    const scale = highRadiusGrowthScale(r, minFactor);
+    assert.ok(scale <= prevScale + 1e-12 && scale >= minFactor - 1e-12, `r=${r.toFixed(2)} 衰减应单调且不低于下限`);
+    prevScale = scale;
   }
+
+  // 真正高塔（tall，size>=4.35）保持丰厚成长：任意半径均 × factor，不随半径衰减。
   for (const size of TOWER_SIZES) {
-    for (const kind of ['tall', 'building', 'landmark'] as const) {
+    for (const kind of ['tall'] as const) {
       for (const r of [NET_START_RADIUS, 4.1, 4.35, 5.1, 5.45]) {
         const expected = growthArea(size) * factor;
-        assert.ok(Math.abs(balancedGrowthArea(size, kind, r) - expected) <= 1e-12, `${kind} 高塔 ${size}@${r} 应统一乘吃楼系数`);
+        assert.ok(Math.abs(balancedGrowthArea(size, kind, r) - expected) <= 1e-12, `高塔 ${size}@${r} 应保持不衰减`);
         assert.ok(balancedGrowthArea(size, kind, r) < growthArea(size));
       }
     }
   }
-  // 高塔成长严格高于中档楼/地标；旧曲线 + 0.16 时塔的成长会低于小屋。
-  assert.ok(balancedGrowthArea(5.1, 'tall', 5.1) > balancedGrowthArea(4.35, 'tall', 5.1));
-  assert.ok(balancedGrowthArea(4.35, 'tall', 4.35) > balancedGrowthArea(3.35, 'building', 3.35));
-  assert.ok(balancedGrowthArea(5.1, 'tall', 5.1) > growthArea(2.35) * 0.16 * 4, '吞塔相对旧版吃楼成长应有明显体感提升');
 
-  // 小件低半径加成保持不变：初始峰值 2.05 倍，r>=2.85 恢复单机，且小件与建筑分支互不串用。
+  // 普通建筑/地标（含重建中档楼 building 2.35~3.35、旧 tall<4.35 尺寸）：r<=4.35 为 ×factor，高半径再乘衰减。
+  for (const size of [...TERRACE_SIZES, 3.75, 4.1]) {
+    for (const kind of ['house', 'building', 'landmark', ...(size < 4.35 ? ['tall'] as const : [])] as EntityKind[]) {
+      for (const r of [NET_START_RADIUS, 2.35, 2.85, 3.35, 4.35, 5.1, 5.45]) {
+        const expected = growthArea(size) * factor * highRadiusGrowthScale(r, minFactor);
+        assert.ok(Math.abs(balancedGrowthArea(size, kind, r) - expected) <= 1e-12, `${kind}/${size}@${r} 应走普通建筑曲线`);
+        assert.ok(balancedGrowthArea(size, kind, r) < growthArea(size));
+      }
+      assert.ok(
+        balancedGrowthArea(size, kind, 5.45) < balancedGrowthArea(size, kind, 4.35) * 0.2,
+        `${kind}/${size} 在 r>4.35 后应明显减弱`,
+      );
+    }
+  }
+  // 高塔成长严格高于同条件普通建筑/中档楼，且高半径下优势扩大。
+  assert.ok(balancedGrowthArea(5.1, 'tall', 5.1) > balancedGrowthArea(4.35, 'tall', 5.1));
+  assert.ok(balancedGrowthArea(4.35, 'tall', 4.35) > balancedGrowthArea(3.35, 'building', 4.35));
+  assert.ok(
+    balancedGrowthArea(5.1, 'tall', 5.45) > balancedGrowthArea(3.3, 'building', 5.45) * 5,
+    '高半径时真正高塔应远高于普通建筑收益',
+  );
+  assert.ok(
+    balancedGrowthArea(5.1, 'tall', 5.1) > growthArea(2.35) * 0.16 * 4,
+    '吞塔相对旧版吃楼成长应有明显体感提升',
+  );
+
+  // 普通小物：低半径追赶保持不变；r>4.35 后同样平滑衰减。
   for (const kind of ['ped', 'prop', 'tree', 'car'] as const) {
     const base = growthArea(0.8);
     assert.ok(Math.abs(balancedGrowthArea(0.8, kind, NET_START_RADIUS) - base * MP_BALANCE.smallGrowthBoostMax) < 1e-9);
     assert.ok(Math.abs(balancedGrowthArea(0.8, kind, MP_BALANCE.smallGrowthBoostEndRadius) - base) < 1e-9);
+    const hi = balancedGrowthArea(0.8, kind, 5.45);
+    assert.ok(hi > 0 && hi < base * minFactor + 1e-9, '高半径小物成长应平滑减弱');
+  }
+
+  // >1.9 大 prop（pond 2.15）不得误用小件追赶；同等可吞条件下 2.35 楼收益高于 2.15 池塘，消除倒挂。
+  for (const r of [2.15, 2.35, 2.85, 3.5, 4.35, 5.1, 5.45]) {
+    const pond = balancedGrowthArea(2.15, 'prop', r);
+    const house = balancedGrowthArea(2.35, 'house', r);
+    const expectedPond = growthArea(2.15) * factor * highRadiusGrowthScale(r, minFactor);
+    assert.ok(Math.abs(pond - expectedPond) <= 1e-12, `pond@${r} 应按大件曲线而非小件追赶`);
+    assert.ok(house > pond, `同等条件 house(2.35)@${r} 应高于 pond(2.15)`);
+  }
+  // 其他 >1.9 的非建筑大件也统一按大件曲线处理。
+  for (const kind of ['prop', 'car', 'tree', 'ped'] as const) {
+    const expected = growthArea(2.15) * factor * highRadiusGrowthScale(5.1, minFactor);
+    assert.ok(Math.abs(balancedGrowthArea(2.15, kind, 5.1) - expected) <= 1e-12);
   }
 });
 
-test('单机真实 Simulation：建筑按新 growthArea 成长，高塔级面积有效，半径封顶 5.45', () => {
+test('单机真实 Simulation：建筑按 growthArea 成长，高塔级面积有效，半径封顶 5.45', () => {
   const seed = 0x51a7c0de;
   const sim = new Simulation('race', 'playing', { mapSeed: seed, rngSeed: 0x2468ace });
   const player = sim.state.holes.find((h) => h.isHuman)!;
@@ -141,7 +186,7 @@ test('单机真实 Simulation：建筑按新 growthArea 成长，高塔级面积
     comboUntil: 0,
     score: 0,
   });
-  // 选一栋真实普通建筑（非重建定义）验证引擎确实调用新 growthArea。
+  // 选一栋真实普通建筑（非重建定义）验证引擎确实调用 growthArea。
   const def = sim.layout.entities.find(
     (d) => !d.id.startsWith('rebuild_') && (d.kind === 'house' || d.kind === 'building' || d.kind === 'tall') && d.size > GROWTH_DIMINISH_START,
   );
@@ -170,10 +215,11 @@ test('单机真实 Simulation：建筑按新 growthArea 成长，高塔级面积
   assert.equal(player.r, MAX_RADIUS, '单机半径必须封顶 MAX_RADIUS');
 });
 
-test('好友房真实 Match：新中档楼 renewal_terrace 与高塔 renewal_tower 按公式成长、受封顶，小件节奏一致', () => {
+test('好友房真实 Match：中档楼/高塔按公式成长、高距普通楼衰减、高塔不衰减、受封顶，小件节奏一致', () => {
   const factor = MP_BALANCE.buildingGrowthFactor;
+  const minFactor = MP_BALANCE.ordinaryHighRadiusMinFactor;
 
-  // 1) 中档楼（building / renewal_terrace 尺寸 3.35）。
+  // 1) 中档楼（building / renewal_terrace 尺寸 3.35，r=3.4<=4.35 不衰减）。
   {
     const layout = testLayout({
       entities: [makeEntity({ id: 'renewal_terrace_a', kind: 'building', variant: 'renewal_terrace', x: 0, z: 0, size: 3.35, score: 420 })],
@@ -190,7 +236,7 @@ test('好友房真实 Match：新中档楼 renewal_terrace 与高塔 renewal_tow
     assert.ok(m.seats[0].r < Math.sqrt(3.4 * 3.4 + growthArea(3.35)), '联机吃楼仍低于单机基础');
   }
 
-  // 2) 高塔（tall / renewal_tower 尺寸 5.1，高塔上限）：达到门槛后可吞、成长显著高于旧版，且不直接封顶。
+  // 2) 高塔（tall / renewal_tower 尺寸 5.1，r=5.1 高半径仍不衰减）：达到门槛后可吞、成长显著高于旧版且不直接封顶。
   {
     const layout = testLayout({
       entities: [makeEntity({ id: 'renewal_tower_a', kind: 'tall', variant: 'renewal_tower', x: 0, z: 0, size: 5.1, score: 880 })],
@@ -207,7 +253,40 @@ test('好友房真实 Match：新中档楼 renewal_terrace 与高塔 renewal_tow
     assert.ok(area > growthArea(2.35) * 0.16 * 4, '高塔成长相对旧版吃楼系数应有明显提升');
   }
 
-  // 3) 半径封顶：接近上限时吞高塔钳制到 MAX_RADIUS。
+  // 3) 高半径普通建筑（house 3.3 @ r=5.1）按衰减后公式成长，明显低于同条件高塔。
+  {
+    const layout = testLayout({
+      entities: [makeEntity({ id: 'house_high', kind: 'house', x: 0, z: 0, size: 3.3, score: 260 })],
+    });
+    const m = testMatch({ ids: ['A', 'B'], layout });
+    place(m, 0, 0, 0, { r: 5.1, shieldUntil: 1e9 });
+    place(m, 1, 50, -40, { r: 0.92, shieldUntil: 1e9 });
+    const out = m.stepFrame(0);
+    assert.equal(eventsOfType(out.events, 'eat').length, 1);
+    const area = growthArea(3.3) * factor * highRadiusGrowthScale(5.1, minFactor);
+    const expected = Math.sqrt(5.1 * 5.1 + area);
+    assert.ok(Math.abs(m.seats[0].r - expected) < 1e-9, `高半径普通建筑成长 ${m.seats[0].r} 应≈${expected}`);
+    assert.ok(area < growthArea(5.1) * factor * 0.3, '高半径普通建筑收益应明显低于高塔');
+  }
+
+  // 4) pond（prop 2.15）不得吃小件低半径追赶：r=2.15 时成长=growthArea(2.15)*factor，低于 house 2.35。
+  {
+    const layout = testLayout({
+      entities: [makeEntity({ id: 'pond_high', kind: 'prop', variant: 'pond', x: 0, z: 0, size: 2.15, score: 180 })],
+    });
+    const m = testMatch({ ids: ['A', 'B'], layout });
+    place(m, 0, 0, 0, { r: 2.15, shieldUntil: 1e9 });
+    place(m, 1, 50, -40, { r: 0.92, shieldUntil: 1e9 });
+    const out = m.stepFrame(0);
+    assert.equal(eventsOfType(out.events, 'eat').length, 1);
+    const pondArea = growthArea(2.15) * factor;
+    const houseArea = balancedGrowthArea(2.35, 'house', 2.15);
+    assert.ok(pondArea < houseArea, '2.15 池塘成长应低于 2.35 楼');
+    const expected = Math.sqrt(2.15 * 2.15 + pondArea);
+    assert.ok(Math.abs(m.seats[0].r - expected) < 1e-9, '联机池塘不误吃小件追赶');
+  }
+
+  // 5) 半径封顶：接近上限时吞高塔钳制到 MAX_RADIUS。
   {
     const layout = testLayout({
       entities: [makeEntity({ id: 'renewal_tower_cap', kind: 'tall', variant: 'renewal_tower', x: 0, z: 0, size: 4.35, score: 800 })],
@@ -220,7 +299,7 @@ test('好友房真实 Match：新中档楼 renewal_terrace 与高塔 renewal_tow
     assert.equal(m.seats[0].r, MAX_RADIUS, '联机半径必须封顶 5.45');
   }
 
-  // 4) 小件开局节奏保留：初始半径吃 size=0.8 小件仍乘峰值 2.05，r>=2.85 恢复单机基础。
+  // 6) 小件开局节奏保留：初始半径吃 size=0.8 小件仍乘峰值 2.05，r>=2.85 恢复单机基础。
   {
     const layout = testLayout({
       entities: [makeEntity({ id: 'small_open', kind: 'prop', x: 0, z: 0, size: 0.8, score: 20 })],

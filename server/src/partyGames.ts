@@ -2,7 +2,7 @@
 // 纯服务端权威实现：题目与隐藏信息只在截止结算后通过 view() 揭晓。
 
 import type { GameId, PartyChoice, PartyGame, PartyPlayer, PartyQuestion, PartyResult } from '../../shared/party';
-import { EAT_RATIO } from '../../src/game/sim/constants';
+import { EAT_RATIO, MAX_RADIUS } from '../../src/game/sim/constants';
 import { VOCABULARY } from './partyWords';
 
 const MIN_PLAYERS: Record<GameId, number> = {
@@ -170,7 +170,7 @@ export function partyRadius(game: GameId, r: number, delta: number): number {
   const tier = LIGHT_GAMES.has(game) ? LIGHT_TIER : STANDARD_TIER;
   if (delta > 0) {
     const growth = 0.03 * Math.min(1, delta / tier.winnerCap);
-    return Math.min(5.45, r * (1 + growth));
+    return Math.min(MAX_RADIUS, r * (1 + growth));
   }
   const shrink = 0.02 * Math.min(1, -delta / tier.loserCap);
   return Math.max(0.92, r * (1 - shrink));

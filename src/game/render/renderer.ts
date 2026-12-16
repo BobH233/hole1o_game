@@ -8,6 +8,7 @@ import type {
   SimState,
 } from '../sim/types';
 import { surfaceY } from '../sim/layout';
+import { isRebuildDef } from '../sim/rebuilding';
 import { createBaseWorld, type BaseWorldHandle } from './baseWorld';
 import { createEntityView } from './entityViews';
 import { FxSystem } from './fx';
@@ -58,8 +59,10 @@ interface EntityRuntime {
 
 interface BoundEntity {
   def: EntityDef;
-  view: EntityView;
+  /** Null only for an inactive rebuilt-building definition whose view is created on first activation. */
+  view: EntityView | null;
   rt: EntityRuntime;
+  occluderBoxes: OccluderBox[];
 }
 
 interface BoundPickup {
@@ -81,7 +84,7 @@ interface HoleAbsorb {
 
 interface OccluderBox {
   id: string;
-  view: EntityView;
+  view: EntityView | null;
   rt: EntityRuntime;
   cx: number;
   cz: number;
@@ -414,14 +417,8 @@ export class GameRenderer {
     this.occlCheckAt = 0;
 
     for (const def of L.entities) {
-      const view = createEntityView(def);
-      this.views.set(def.id, view);
-      this.objectsLayer.add(view.group);
       const st = state.entities[def.id];
       const y = surfaceY(st.x, st.z);
-      view.group.position.set(st.x, y, st.z);
-      view.group.rotation.y = st.rotY;
-      view.group.visible = st.active;
       const rt: EntityRuntime = {
         simActive: st.active,
         pop: 0,
@@ -438,19 +435,27 @@ export class GameRenderer {
         tiltActive: false,
         scaleSettled: true,
       };
+      const entry: BoundEntity = { def, view: null, rt, occluderBoxes: [] };
+      // Inactive rebuilt-building definitions stay unmodelled until their first activation.
+      if (!(isRebuildDef(def) && !st.active)) {
+        const view = this.createViewForEntry(entry);
+        view.group.position.set(st.x, y, st.z);
+        view.group.rotation.y = st.rotY;
+        view.group.visible = st.active;
+      }
       this.entityRuntime.set(def.id, rt);
-      const entry: BoundEntity = { def, view, rt };
       this.entityEntries.push(entry);
       if (def.kind === 'gold') this.goldEntries.push(entry);
-      if (view.target) view.setTargetVisible?.(false);
-      if (def.kind === 'landmark') this.landmarkViews.push(view);
+      const view = entry.view;
+      if (view?.target) view.setTargetVisible?.(false);
+      if (view && def.kind === 'landmark') this.landmarkViews.push(view);
       if (def.kind === 'house' || def.kind === 'building' || def.kind === 'tall') {
         const w = def.w ?? 4;
         const d = def.d ?? 4;
         const h = def.h ?? 6;
         const topExtra = def.kind === 'tall' ? 1.3 : def.kind === 'building' ? (def.variant === 'large' ? 2.3 : 1.0) : 0.35;
         const rot = def.rotY ?? 0;
-        this.occluderBoxes.push({
+        this.addOccluderBox(entry, {
           id: def.id,
           view,
           rt,
@@ -470,7 +475,7 @@ export class GameRenderer {
           // Thin oriented wheel/A-frame volume + the low round plaza pad whose top
           // sits above the flat hole disk while the hole is directly on the pad.
           const rot = def.rotY ?? 0;
-          this.occluderBoxes.push({
+          this.addOccluderBox(entry, {
             id: def.id,
             view,
             rt,
@@ -483,7 +488,7 @@ export class GameRenderer {
             minY: 0.2,
             maxY: baseY + height + 0.4,
           });
-          this.occluderBoxes.push({
+          this.addOccluderBox(entry, {
             id: def.id,
             view,
             rt,
@@ -499,7 +504,7 @@ export class GameRenderer {
           });
         } else {
           const visualRadius = def.variant === 'landmark_cupcake' ? 3.35 : 3.3;
-          this.occluderBoxes.push({
+          this.addOccluderBox(entry, {
             id: def.id,
             view,
             rt,
@@ -515,8 +520,10 @@ export class GameRenderer {
           });
         }
       }
-      view.resetVisual?.();
-      view.update?.(0, 0, st, state);
+      if (view) {
+        view.resetVisual?.();
+        view.update?.(0, 0, st, state);
+      }
     }
 
     for (const pdef of L.pickups) {
@@ -586,6 +593,26 @@ export class GameRenderer {
     if (this.onlineGoldGroup) this.onlineGoldGroup.visible = false;
     this.onlineGoldKey = '';
     this.snapCamera(state);
+  }
+
+  /** Creates and binds a view for an entry, reusing the active rounded-box cache scope. */
+  private createViewForEntry(entry: BoundEntity): EntityView {
+    beginRoundedBoxCache();
+    try {
+      const view = createEntityView(entry.def);
+      entry.view = view;
+      this.views.set(entry.def.id, view);
+      this.objectsLayer.add(view.group);
+      for (const box of entry.occluderBoxes) box.view = view;
+      return view;
+    } finally {
+      endRoundedBoxCache();
+    }
+  }
+
+  private addOccluderBox(entry: BoundEntity, box: OccluderBox): void {
+    this.occluderBoxes.push(box);
+    entry.occluderBoxes.push(box);
   }
 
   private disposeHoleViews(): void {
@@ -901,6 +928,25 @@ export class GameRenderer {
     // Local player's hole id: 'player' offline, the server-assigned playerId online (never hard-code 'player').
     const localHoleId = localHoleIdOf(state);
 
+    // Inactive rebuilt buildings are unmodelled; create views for any that became active
+    // this frame (single activation or a simultaneous batch) under one shared template cache.
+    const entities = state.entities;
+    let openedBuildCache = false;
+    try {
+      for (let ei = 0; ei < this.entityEntries.length; ei++) {
+        const entry = this.entityEntries[ei];
+        const st = entities[entry.def.id];
+        if (!st || !st.active || entry.view) continue;
+        if (!openedBuildCache) {
+          beginRoundedBoxCache();
+          openedBuildCache = true;
+        }
+        this.createViewForEntry(entry);
+      }
+    } finally {
+      if (openedBuildCache) endRoundedBoxCache();
+    }
+
     // ---- events -> animations & particles ---------------------------------
     for (const ev of events) {
       if (ev.type === 'eat') {
@@ -1005,7 +1051,6 @@ export class GameRenderer {
     }
 
     // ---- entities ---------------------------------------------------------
-    const entities = state.entities;
     for (let ei = 0; ei < this.entityEntries.length; ei++) {
       const entry = this.entityEntries[ei];
       const def = entry.def;
@@ -1013,6 +1058,11 @@ export class GameRenderer {
       const rt = entry.rt;
       const st = entities[def.id];
       if (!st) continue;
+      if (!view) {
+        // Still-inactive rebuilt building: no scene graph/model until activation.
+        rt.simActive = false;
+        continue;
+      }
 
       if (rt.sink) {
         rt.sink.t += worldDt;
@@ -1045,6 +1095,8 @@ export class GameRenderer {
         if (!rt.simActive) {
           rt.simActive = true;
           rt.pop = 0.34;
+          if (view.occluded) view.setOccluded(false);
+          this.occludedUntil.delete(def.id);
           group.visible = true;
           group.scale.setScalar(0.05);
           rt.scaleSettled = false;
@@ -1306,7 +1358,7 @@ export class GameRenderer {
   private releaseOccluders(): void {
     this.occludedUntil.clear();
     for (const b of this.occluderBoxes) {
-      if (b.view.occluded) b.view.setOccluded(false);
+      if (b.view?.occluded) b.view.setOccluded(false);
     }
   }
 
@@ -1339,7 +1391,7 @@ export class GameRenderer {
       const reach = Math.max(1, player.r);
       for (const b of this.occluderBoxes) {
         const rt = b.rt;
-        if (!rt.simActive || rt.sink) continue;
+        if (!rt.simActive || rt.sink || !b.view) continue;
         // The hole itself under/inside the footprint must fade even when the camera
         // ray enters a near wall inside the old 1.2-unit target dead zone.
         let blocks = inOccluderFootprint(player.x, player.z, b);
@@ -1372,6 +1424,11 @@ export class GameRenderer {
     }
     for (const b of this.occluderBoxes) {
       const rt = b.rt;
+      const view = b.view;
+      if (!view) {
+        this.occludedUntil.delete(b.id);
+        continue;
+      }
       const active = rt.simActive && !rt.sink;
       const until = this.occludedUntil.get(b.id);
       const should = active && until !== undefined && until > this.ambientTime;
@@ -1380,7 +1437,7 @@ export class GameRenderer {
       } else if (until !== undefined && until <= this.ambientTime) {
         this.occludedUntil.delete(b.id);
       }
-      if (b.view.occluded !== should) b.view.setOccluded(should);
+      if (view.occluded !== should) view.setOccluded(should);
     }
   }
 

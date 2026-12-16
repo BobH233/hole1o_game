@@ -38,10 +38,13 @@ import {
   type ServerMessage,
   type SetAiFillMessage,
   type StartMessage,
+  type TransferHostMessage,
   type WelcomeMessage,
 } from '../../shared/protocol';
 import { systemClock, type Clock } from './clock';
 import { loadConfigFromEnv, type ServerConfig } from './config';
+import { BalanceStore } from './balanceStore';
+import { BalanceRecorder } from './balanceRecord';
 import { mulberry32 } from './layout';
 import { Match, type MatchSeatConfig, type StepOutput } from './match';
 import { serveStatic } from './static';
@@ -83,6 +86,10 @@ export interface ClientConnection {
   sentFullTick: number | null;
   bytesSent: number;
   messagesSent: number;
+  /** 刚发送的大 full 造成的超软积压允许排空到的缓冲上限；0 表示无宽限（硬阈值仍最优先）。 */
+  fullDrainCeiling: number;
+  /** 大 full 排空宽限截止的单调时钟毫秒；到期后软阈值重新严格生效。 */
+  fullDrainUntilMs: number;
 }
 
 interface EncodedDelta {
@@ -144,6 +151,8 @@ export interface Room {
   endedAtMs: number | null;
   endedOfflineSinceMs: number | null;
   deleted: boolean;
+  /** 当前进行中多人局的平衡采集器；lobby/ending/已记录或关闭记录时为 null。 */
+  balance: BalanceRecorder | null;
 }
 
 export interface GameServerOptions {
@@ -173,14 +182,38 @@ export function decideBackpressure(
   return 'send';
 }
 
+/** 刚发送的大 full 越过软阈值后的有界排空宽限：额外余量上限与最长有效时间。 */
+const FULL_DRAIN_HEADROOM_BYTES = 64 * 1024;
+const FULL_DRAIN_GRACE_MS = 3000;
+
 function sanitizeName(raw: unknown, maxLength: number): string | null {
   if (typeof raw !== 'string') return null;
-  // 去首尾空白并移除控制字符；支持中文等 Unicode 昵称。
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, '').trim();
+  // 移除无显示字符（保留 emoji 所需的 ZWJ U+200D），逐字保留可见 emoji 序列。
+  let cleaned = raw
+    .replace(/[\u00ad\u180e\u200b\u200c\u2060-\u2064\ufeff]/g, '')
+    .replace(/[\u0000-\u0008\u000e-\u001f\u007f-\u009f]/g, '');
+  // 空白（含换行/制表/全角空格）统一折叠为单个空格并去首尾，与客户端清洗一致。
+  cleaned = cleaned.replace(/\s+/g, ' ').trim();
   if (cleaned.length === 0) return null;
   const chars = Array.from(cleaned);
-  return chars.length > maxLength ? chars.slice(0, maxLength).join('') : cleaned;
+  const display = chars.length > maxLength ? chars.slice(0, maxLength).join('') : cleaned;
+  if (nicknameKey(display).length === 0) return null;
+  return display;
 }
+
+/** 房间内昵称查重键：以实际展示名为准，忽略首尾空白、大小写与全半角兼容差异，
+ * 并移除 Unicode 默认可忽略字符（ZWJ/ZWNJ、变体选择符、方向控制等不可见字符），
+ * 防止夹入不可见字符绕过重名检查；展示名本身仍保留正常 emoji ZWJ 组合。 */
+export function nicknameKey(name: string): string {
+  return name
+    .normalize('NFKC')
+    .replace(/\p{Default_Ignorable_Code_Point}/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+export const NAME_TAKEN_MESSAGE = '昵称已被占用，请换一个';
 
 function normalizeCode(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
@@ -204,6 +237,7 @@ export class GameServer {
   readonly httpServer: http.Server;
   readonly wss: WebSocketServer;
 
+  private readonly balanceStore: BalanceStore;
   private readonly randomFn: () => number;
   private readonly randomBytesFn: (n: number) => Buffer;
   /** 注入的同步测试布局工厂；为 null 时使用工作线程隔离准备（生产默认）。 */
@@ -216,9 +250,11 @@ export class GameServer {
   private sweepTimer: unknown = null;
   private heartbeatTimer: unknown = null;
   private closing = false;
+  private balanceWarnCount = 0;
 
   constructor(options: GameServerOptions = {}) {
     this.config = options.config ?? loadConfigFromEnv();
+    this.balanceStore = new BalanceStore(this.config.balanceRecordDir);
     this.clock = options.clock ?? systemClock;
     this.randomFn =
       options.random ??
@@ -326,6 +362,7 @@ export class GameServer {
     this.sweepTimer = null;
     this.heartbeatTimer = null;
     for (const room of this.rooms.values()) {
+      this.finishBalance(room, 'shutdown');
       room.deleted = true;
       this.cancelLayoutJob(room);
       this.clearRoomTimer(room);
@@ -352,6 +389,11 @@ export class GameServer {
       }
     });
     await this.layoutPool.close();
+    try {
+      await this.balanceStore.close();
+    } catch {
+      this.warnBalance('store-close');
+    }
   }
 
   getRoom(code: string): Room | undefined {
@@ -433,8 +475,40 @@ export class GameServer {
     }
   }
 
+  /** 采集旁路告警：按服务进程限次、仅固定阶段名，不输出异常内容或任何对局/玩家信息。 */
+  private warnBalance(stage: string): void {
+    if (this.balanceWarnCount >= 3) return;
+    this.balanceWarnCount += 1;
+    console.error(`[black-hole-multiplayer] balance record failed stage=${stage}`);
+  }
+
+  private safeBalance(room: Room, fn: (rec: BalanceRecorder) => void): void {
+    const rec = room.balance;
+    if (!rec) return;
+    try {
+      fn(rec);
+    } catch {
+      /* 平衡采集仅旁路观察；异常不得影响对局主流程 */
+      this.warnBalance('hook');
+    }
+  }
+
+  private finishBalance(room: Room, reason: 'finished' | 'abandoned' | 'shutdown'): void {
+    const rec = room.balance;
+    if (!rec) return;
+    room.balance = null;
+    try {
+      const record = rec.finalize(reason);
+      if (record) this.balanceStore.save(record);
+    } catch {
+      /* 采集失败不影响对局/停服/时钟/RNG */
+      this.warnBalance('finalize');
+    }
+  }
+
   private deleteRoom(room: Room): void {
     if (room.deleted) return;
+    this.finishBalance(room, 'abandoned');
     room.deleted = true;
     this.cancelLayoutJob(room);
     this.clearRoomTimer(room);
@@ -472,6 +546,8 @@ export class GameServer {
       sentFullTick: null,
       bytesSent: 0,
       messagesSent: 0,
+      fullDrainCeiling: 0,
+      fullDrainUntilMs: 0,
     };
   }
 
@@ -521,7 +597,34 @@ export class GameServer {
             msg.roomId !== room.code || msg.matchId !== room.match.matchId || msg.protocolVersion !== PROTOCOL_VERSION ||
             !isPlainObject(parsed.action) || this.findMember(room, conn.playerId)?.conn !== conn) return;
         const now = this.clock.now();
+        let penaltyOwnerSeat = -1;
+        let penaltyTargetSeat = -1;
+        let penaltyKind: string | null = null;
+        if (room.balance && msg.action.type === 'target' && msg.action.target !== null) {
+          const targetPlayerId = msg.action.target;
+          try {
+            const offer = room.party.view(conn.playerId, now).offer;
+            if (offer) {
+              const ownerSeat = room.match.seats.findIndex((s) => s.playerId === conn.playerId);
+              const targetSeat = room.match.seats.findIndex((s) => s.playerId === targetPlayerId);
+              if (ownerSeat >= 0 && targetSeat >= 0) {
+                penaltyOwnerSeat = ownerSeat;
+                penaltyTargetSeat = targetSeat;
+                penaltyKind = offer.kind;
+              }
+            }
+          } catch {
+            penaltyKind = null;
+            this.warnBalance('penalty-hook');
+          }
+        }
         if (room.party.act(conn.playerId, msg.action, now)) {
+          if (penaltyKind !== null) {
+            const kind = penaltyKind;
+            this.safeBalance(room, (rec) => {
+              rec.recordPenalty(room.match?.tick ?? 0, penaltyOwnerSeat, penaltyTargetSeat, kind);
+            });
+          }
           if (msg.action.type === 'answer') this.sendParty(room, conn, now);
           else this.broadcastParty(room, now);
         }
@@ -541,6 +644,9 @@ export class GameServer {
         return;
       case 'setAiFill':
         this.handleSetAiFill(conn, msg as SetAiFillMessage);
+        return;
+      case 'transferHost':
+        this.handleTransferHost(conn, msg as TransferHostMessage);
         return;
       case 'start':
         this.handleStart(conn, msg as StartMessage);
@@ -565,15 +671,91 @@ export class GameServer {
     }
   }
 
-  private sendToConn(conn: ClientConnection, msg: ServerMessage): void {
-    if (conn.closed || conn.ws.readyState !== WebSocket.OPEN) return;
+  private clearFullDrainGrace(conn: ClientConnection): void {
+    conn.fullDrainCeiling = 0;
+    conn.fullDrainUntilMs = 0;
+  }
+
+  /** 跳过恢复等待的低水位：排空到软阈值一半后再补最新 full，避免把 full 叠在残余积压上。 */
+  private fullRecoveryLowWatermark(): number {
+    return Math.max(0, Math.floor(this.config.backpressureSoftBytes / 2));
+  }
+
+  /** 大 full 排空宽限的清除线：低于软阈值一段余量后才清除，避免帧差量抖动在阈值边界反复跳帧。 */
+  private fullDrainClearMark(): number {
+    const soft = this.config.backpressureSoftBytes;
+    return Math.max(0, soft - Math.floor(soft / 8));
+  }
+
+  /** 记录刚发送的大 full：仅当发送后缓冲仍高于软阈值时开启有界排空宽限；硬阈值永不放宽。 */
+  private noteFullSent(conn: ClientConnection): void {
+    const soft = this.config.backpressureSoftBytes;
+    const buffered = conn.ws.bufferedAmount;
+    if (buffered <= soft) {
+      this.clearFullDrainGrace(conn);
+      return;
+    }
+    const hard = this.config.backpressureHardBytes;
+    const headroom = Math.min(FULL_DRAIN_HEADROOM_BYTES, Math.max(0, Math.floor(soft / 4)));
+    const ceiling = Math.min(hard, buffered + headroom);
+    conn.fullDrainCeiling = ceiling;
+    conn.fullDrainUntilMs = this.clock.now() + FULL_DRAIN_GRACE_MS;
+  }
+
+  /**
+   * 逐连接背压决策：基础规则保持 decideBackpressure 的软/硬阈值；
+   * 仅对刚发送的大 full 在缓冲未超过有界上限且未超时期间允许继续发送差量排空，避免
+   * 「full 本身超过软阈值 → 下一帧跳过 → 排空后再补 full」的循环。跳过或到达硬阈值立即清宽限。
+   */
+  private connectionBackpressure(conn: ClientConnection): 'send' | 'skip' | 'terminate' {
+    const buffered = conn.ws.bufferedAmount;
+    const base = decideBackpressure(
+      buffered,
+      this.config.backpressureSoftBytes,
+      this.config.backpressureHardBytes,
+    );
+    if (base === 'terminate') {
+      this.clearFullDrainGrace(conn);
+      return 'terminate';
+    }
+    if (base === 'send') {
+      if (conn.fullDrainUntilMs !== 0 && buffered <= this.fullDrainClearMark()) {
+        this.clearFullDrainGrace(conn);
+      }
+      return 'send';
+    }
+    if (
+      !conn.needsFull &&
+      conn.fullDrainUntilMs > 0 &&
+      this.clock.now() <= conn.fullDrainUntilMs &&
+      buffered <= conn.fullDrainCeiling
+    ) {
+      return 'send';
+    }
+    return 'skip';
+  }
+
+  private terminateConnection(conn: ClientConnection): void {
+    this.clearFullDrainGrace(conn);
+    try {
+      conn.ws.terminate();
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private sendToConn(conn: ClientConnection, msg: ServerMessage): number | null {
+    if (conn.closed || conn.ws.readyState !== WebSocket.OPEN) return null;
     const payload = JSON.stringify(msg);
     try {
       conn.ws.send(payload);
-      conn.bytesSent += Buffer.byteLength(payload);
+      const bytes = Buffer.byteLength(payload);
+      conn.bytesSent += bytes;
       conn.messagesSent += 1;
+      return bytes;
     } catch {
       /* close 事件会处理断线 */
+      return null;
     }
   }
 
@@ -627,6 +809,7 @@ export class GameServer {
     conn.needsFull = false;
     conn.needsParty = false;
     conn.sentFullTick = null;
+    this.clearFullDrainGrace(conn);
   }
 
   private bindConnection(conn: ClientConnection, room: Room, playerId: string): void {
@@ -638,6 +821,7 @@ export class GameServer {
     conn.needsFull = false;
     conn.needsParty = false;
     conn.sentFullTick = null;
+    this.clearFullDrainGrace(conn);
   }
 
   private onSocketClosed(conn: ClientConnection): void {
@@ -718,6 +902,11 @@ export class GameServer {
   private findMember(room: Room | null, playerId: string | null): HumanMember | null {
     if (!room || !playerId) return null;
     return room.humans.find((h) => h.playerId === playerId) ?? null;
+  }
+
+  private isNicknameTaken(room: Room, name: string): boolean {
+    const key = nicknameKey(name);
+    return room.humans.some((h) => nicknameKey(h.name) === key);
   }
 
   private resolveColor(requested: unknown, used: Set<string>): ColorTheme {
@@ -885,6 +1074,7 @@ export class GameServer {
       endedAtMs: null,
       endedOfflineSinceMs: null,
       deleted: false,
+      balance: null,
     };
     this.rooms.set(code, room);
     const member = this.addHuman(room, name, msg.color, requestsLobbyReconnect(msg.capabilities));
@@ -917,6 +1107,14 @@ export class GameServer {
       this.sendError(conn, 'ROOM_NOT_FOUND', '房间码无效或房间不存在', { requestType: 'joinRoom', requestId });
       return;
     }
+    // 不等待下一次定时 sweep：加入前先按当前时间释放已到期的掉线保留席（可能顺带删房）。
+    if (room.phase === 'lobby' || room.phase === 'countdown') {
+      this.expireLobbyOfflineMembers(room, this.clock.now());
+      if (room.deleted) {
+        this.sendError(conn, 'ROOM_NOT_FOUND', '房间码无效或房间不存在', { requestType: 'joinRoom', requestId });
+        return;
+      }
+    }
     if (room.phase !== 'lobby') {
       const codeStr = room.phase === 'countdown' ? 'ROOM_STARTED' : 'ROOM_STARTED';
       this.sendError(conn, codeStr, '房间已开始对局，无法加入', { roomId: room.code, requestType: 'joinRoom', requestId });
@@ -929,6 +1127,10 @@ export class GameServer {
     const name = sanitizeName(msg.name, this.config.maxNameLength);
     if (name === null) {
       this.sendError(conn, 'INVALID_NAME', '请输入昵称', { roomId: room.code, requestType: 'joinRoom', requestId });
+      return;
+    }
+    if (this.isNicknameTaken(room, name)) {
+      this.sendError(conn, 'NAME_TAKEN', NAME_TAKEN_MESSAGE, { roomId: room.code, requestType: 'joinRoom', requestId });
       return;
     }
     const member = this.addHuman(room, name, msg.color, requestsLobbyReconnect(msg.capabilities));
@@ -1001,6 +1203,50 @@ export class GameServer {
       room.aiFill = msg.enabled;
       for (const h of room.humans) h.ready = false; // 更改补位重置所有准备状态
     }
+    this.touch(room);
+    this.broadcastRoomState(room);
+  }
+
+  private handleTransferHost(conn: ClientConnection, msg: TransferHostMessage): void {
+    const room = conn.room;
+    const member = this.findMember(room, conn.playerId);
+    if (!room || !member) {
+      this.sendError(conn, 'NOT_IN_ROOM', '尚未加入房间', { requestType: 'transferHost' });
+      return;
+    }
+    if (conn.closed || member.conn !== conn) {
+      this.sendError(conn, 'NOT_IN_ROOM', '当前连接未绑定该席位', { roomId: room.code, requestType: 'transferHost' });
+      return;
+    }
+    if (msg.roomId !== room.code) {
+      this.sendError(conn, 'ROOM_MISMATCH', '房间不匹配', { roomId: room.code, requestType: 'transferHost' });
+      return;
+    }
+    if (room.phase !== 'lobby') {
+      this.sendError(conn, 'BAD_PHASE', '只有大厅阶段可以转让房主', { roomId: room.code, requestType: 'transferHost' });
+      return;
+    }
+    if (room.hostId !== member.playerId) {
+      this.sendError(conn, 'NOT_HOST', '只有房主可以转让房主', { roomId: room.code, requestType: 'transferHost' });
+      return;
+    }
+    if (typeof msg.targetPlayerId !== 'string' || msg.targetPlayerId.length === 0) {
+      this.sendError(conn, 'BAD_MESSAGE', '目标玩家无效', { roomId: room.code, requestType: 'transferHost' });
+      return;
+    }
+    const target = room.humans.find((h) => h.playerId === msg.targetPlayerId);
+    if (
+      !target ||
+      target.playerId === member.playerId ||
+      target.conn === null ||
+      target.conn.closed ||
+      target.conn.room !== room ||
+      target.conn.playerId !== target.playerId
+    ) {
+      this.sendError(conn, 'BAD_MESSAGE', '只能转让给同房间在线的其他真人玩家', { roomId: room.code, requestType: 'transferHost' });
+      return;
+    }
+    room.hostId = target.playerId;
     this.touch(room);
     this.broadcastRoomState(room);
   }
@@ -1211,7 +1457,7 @@ export class GameServer {
     if (wasCountdown) this.cancelCountdownToLobby(room, true);
     room.humans = room.humans.filter((h) => h !== member);
     if (wasCountdown) for (const h of room.humans) h.ready = false;
-    this.ensureHost(room);
+    this.ensureHostAfterLobbyRemoval(room, member.playerId);
     this.touch(room);
     if (room.humans.length === 0) {
       this.deleteRoom(room);
@@ -1234,15 +1480,37 @@ export class GameServer {
       colorC: h.colorC,
     }));
     if (room.aiFill) {
+      const usedNames = new Set(participants.map((p) => nicknameKey(p.name)));
       let aiIndex = 0;
       while (participants.length < MAX_MATCH_SEATS) {
+        // 难度/属性始终按原 aiIndex 顺序配置，昵称避让只影响展示名，不改变 AI 强度。
         const roster = AI_ROSTER[aiIndex % AI_ROSTER.length];
+        let name = roster.name;
+        if (usedNames.has(nicknameKey(name))) {
+          let chosen: string | null = null;
+          for (let attempt = 1; attempt < AI_ROSTER.length; attempt++) {
+            const candidate = AI_ROSTER[(aiIndex + attempt) % AI_ROSTER.length].name;
+            if (!usedNames.has(nicknameKey(candidate))) {
+              chosen = candidate;
+              break;
+            }
+          }
+          if (chosen !== null) {
+            name = chosen;
+          } else {
+            const base = roster.name;
+            let suffix = 2;
+            while (usedNames.has(nicknameKey(`${base}${suffix}`))) suffix += 1;
+            name = `${base}${suffix}`;
+          }
+        }
+        usedNames.add(nicknameKey(name));
         const free = PLAYER_COLORS.find((c) => !usedColors.has(c.id)) ?? PLAYER_COLORS[aiIndex % PLAYER_COLORS.length];
         usedColors.add(free.id);
         aiIndex += 1;
         participants.push({
           playerId: `ai_${room.roundCounter}_${aiIndex}`,
-          name: roster.name,
+          name,
           isHuman: false,
           colorId: free.id,
           colorA: free.colorA,
@@ -1281,6 +1549,16 @@ export class GameServer {
       conn.needsFull = false;
       conn.pendingInputs = [];
       conn.sentFullTick = null;
+      this.clearFullDrainGrace(conn);
+    }
+    room.balance = null;
+    if (this.balanceStore.enabled) {
+      try {
+        room.balance = new BalanceRecorder(match, Date.now());
+      } catch {
+        room.balance = null;
+        this.warnBalance('init');
+      }
     }
     return match;
   }
@@ -1313,7 +1591,13 @@ export class GameServer {
       return;
     }
     this.broadcastRoomState(room);
-    for (const conn of this.onlineConns(room)) this.sendFull(room, conn);
+    for (const conn of this.onlineConns(room)) {
+      if (conn.ws.bufferedAmount > this.config.backpressureHardBytes) {
+        this.terminateConnection(conn);
+        continue;
+      }
+      this.sendFull(room, conn);
+    }
     this.scheduleMatch(room);
   }
 
@@ -1433,20 +1717,20 @@ export class GameServer {
         const msg = ctrl.msg;
         if (conn.closed) continue;
         if (conn.room && conn.room !== room) {
-          this.sendError(conn, 'ALREADY_IN_ROOM', '该连接已绑定其他房间');
+          this.sendError(conn, 'ALREADY_IN_ROOM', '该连接已绑定其他房间', { requestType: 'reconnect' });
           continue;
         }
         if (conn.room === room && conn.playerId && conn.playerId !== msg.playerId) {
-          this.sendError(conn, 'ALREADY_IN_ROOM', '该连接已绑定其他席位');
+          this.sendError(conn, 'ALREADY_IN_ROOM', '该连接已绑定其他席位', { requestType: 'reconnect' });
           continue;
         }
         if (msg.roomId !== room.code || msg.matchId !== match.matchId) {
-          this.sendError(conn, 'STALE_MATCH', '对局已更新，请返回大厅', { roomId: room.code, matchId: match.matchId });
+          this.sendError(conn, 'STALE_MATCH', '对局已更新，请返回大厅', { roomId: room.code, matchId: match.matchId, requestType: 'reconnect' });
           continue;
         }
         const member = room.humans.find((h) => h.playerId === msg.playerId) ?? null;
         if (!member || member.reconnectToken !== msg.reconnectToken || member.seatIndex === null) {
-          this.sendError(conn, 'INVALID_TOKEN', '重连凭据无效');
+          this.sendError(conn, 'INVALID_TOKEN', '重连凭据无效', { requestType: 'reconnect' });
           continue;
         }
         const oldConn = member.conn;
@@ -1456,7 +1740,9 @@ export class GameServer {
         }
         const outcome = match.applyReconnect(member.seatIndex, f);
         member.conn = conn;
-        member.connEpoch += 1;
+        // 同连接已由帧前凭据 leave 预绑定（handleCredentialLeave）时不再递增代次，
+        // 否则会误使该连接自己的 leave 失效；新连接接管（oldConn !== conn）仍递增，旧连接迟到 leave 继续被拒绝。
+        if (oldConn !== conn) member.connEpoch += 1;
         member.offlineSinceMs = null;
         conn.room = room;
         conn.playerId = member.playerId;
@@ -1464,6 +1750,7 @@ export class GameServer {
         conn.lastSeq = 0;
         conn.needsFull = false;
         conn.sentFullTick = null;
+        this.clearFullDrainGrace(conn);
         if (oldConn === conn || outcome.spectator) conn.pendingInputs = [];
         room.acks[member.playerId] = 0;
         reconnectedConns.add(conn);
@@ -1491,6 +1778,7 @@ export class GameServer {
       }
     }
     if (room.deleted) return;
+    this.safeBalance(room, (rec) => rec.syncSeatState(match.tick));
     if (!this.roomHasHumanInterest(room, f)) {
       this.deleteRoom(room);
       return;
@@ -1499,6 +1787,7 @@ export class GameServer {
     // Keep connection changes and heartbeat live without advancing gameplay or deadlines.
     if (room.party?.paused) {
       const now = this.clock.now();
+      this.safeBalance(room, (rec) => rec.beforePause(room.party!, now));
       try {
         room.party.advancePause(now);
       } catch (err) {
@@ -1507,12 +1796,19 @@ export class GameServer {
       }
       const resumed = !room.party.paused;
       if (resumed) room.matchStartAt = now - (match.tick + 1) * TICK_MS;
+      this.safeBalance(room, (rec) => rec.afterPause(room.party!, now));
       const broadcast = room.party.shouldBroadcast(now);
       for (const conn of this.onlineConns(room)) {
         conn.pendingInputs = [];
         const full = resumed || reconnectedConns.has(conn) || conn.needsFull;
+        const recoveryFull = conn.needsFull && !resumed && !reconnectedConns.has(conn);
         if (!this.canSendParty(conn, full || broadcast)) continue;
         if (full) {
+          // 普通跳过后的恢复 full 先排空到低水位；恢复/重连仍即时发，避免拖延小游戏清理。
+          if (recoveryFull && conn.ws.bufferedAmount > this.fullRecoveryLowWatermark()) {
+            conn.needsParty = true;
+            continue;
+          }
           // Send the matching unfreeze alongside the full, checking the buffer only once.
           conn.needsParty = true;
           this.sendFull(room, conn);
@@ -1546,7 +1842,9 @@ export class GameServer {
     }
 
     // 5. 权威推进一帧
+    this.safeBalance(room, (rec) => rec.beforeStep());
     const step = match.stepFrame(f, collected);
+    this.safeBalance(room, (rec) => rec.afterStep(step));
 
     // 6. 分发：重连/新接入发全量；其余发差量（慢客户端跳帧待全量）；终局附带冻结结算
     // 洞状态每帧下发（20Hz）；行人/车辆位置按偶数帧下发（10Hz）以控制出站量
@@ -1556,28 +1854,26 @@ export class GameServer {
     const conns = this.onlineConns(room);
     for (const conn of conns) {
       if (reconnectedConns.has(conn)) {
+        if (conn.ws.bufferedAmount > this.config.backpressureHardBytes) {
+          this.terminateConnection(conn);
+          continue;
+        }
         this.sendFull(room, conn);
         continue;
       }
-      const buffered = conn.ws.bufferedAmount;
-      const decision = decideBackpressure(
-        buffered,
-        this.config.backpressureSoftBytes,
-        this.config.backpressureHardBytes,
-      );
+      const decision = this.connectionBackpressure(conn);
       if (decision === 'terminate') {
-        try {
-          conn.ws.terminate();
-        } catch {
-          /* ignore */
-        }
+        this.terminateConnection(conn);
         continue;
       }
       if (decision === 'skip') {
         conn.needsFull = true;
+        this.clearFullDrainGrace(conn);
         continue;
       }
       if (conn.needsFull) {
+        // 跳帧后先排空到低水位，再补一次最新 full，避免在残余积压上反复叠加大 full。
+        if (conn.ws.bufferedAmount > this.fullRecoveryLowWatermark()) continue;
         this.sendFull(room, conn);
         conn.needsFull = false;
         continue;
@@ -1621,6 +1917,7 @@ export class GameServer {
         result,
       };
       for (const conn of this.onlineConns(room)) this.sendToConn(conn, envelope);
+      this.finishBalance(room, 'finished');
     }
   }
 
@@ -1672,24 +1969,35 @@ export class GameServer {
       msg.reconnectToken.length === 0 ||
       (msg.matchId !== undefined && typeof msg.matchId !== 'string')
     ) {
-      this.sendError(conn, 'BAD_MESSAGE', '重连消息参数不完整');
+      this.sendError(conn, 'BAD_MESSAGE', '重连消息参数不完整', { requestType: 'reconnect' });
       return;
     }
     const room = this.rooms.get(msg.roomId);
     if (!room || room.deleted) {
-      this.sendError(conn, 'ROOM_NOT_FOUND', '房间已结束或不存在', { roomId: msg.roomId });
+      this.sendError(conn, 'ROOM_NOT_FOUND', '房间已结束或不存在', { roomId: msg.roomId, requestType: 'reconnect' });
       return;
     }
     if (conn.room && conn.room !== room) {
-      this.sendError(conn, 'ALREADY_IN_ROOM', '该连接已绑定其他房间');
+      this.sendError(conn, 'ALREADY_IN_ROOM', '该连接已绑定其他房间', { requestType: 'reconnect' });
       return;
     }
     if (room.phase === 'lobby' || room.phase === 'countdown') {
+      // 重连前也按当前实际时间清理到期掉线席，避免过期凭据或已删空房继续恢复。
+      this.expireLobbyOfflineMembers(room, this.clock.now());
+      if (room.deleted) {
+        this.sendError(conn, 'ROOM_NOT_FOUND', '房间已结束或不存在', { roomId: msg.roomId, requestType: 'reconnect' });
+        return;
+      }
       this.handleLobbyReconnect(conn, room, msg);
       return;
     }
     if (typeof msg.matchId !== 'string' || msg.matchId.length === 0) {
-      this.sendError(conn, 'BAD_MESSAGE', '重连消息参数不完整');
+      // 对局中/结算阶段缺失 matchId 只可能来自已释放的大厅凭据；明确终态让客户端清凭据并停止重试。
+      const message =
+        room.phase === 'ended'
+          ? '对局已结束，原大厅席位已释放，请重新加入'
+          : '对局已开始，原大厅席位已释放，请重新加入';
+      this.sendError(conn, 'NOT_RECONNECTABLE', message, { roomId: room.code, requestType: 'reconnect' });
       return;
     }
     if (room.phase === 'ended') {
@@ -1699,12 +2007,12 @@ export class GameServer {
     // 对局中：先校验局 ID/凭据（失败立即报错），有效请求加入帧初队列，
     // 在下一帧开始时按“到期 -> 重连 -> 输入”处理（确保 D+300 同帧重连不夺回控制权）。
     if (!room.match || msg.matchId !== room.match.matchId) {
-      this.sendError(conn, 'STALE_MATCH', '对局已更新', { roomId: room.code, matchId: room.match?.matchId ?? undefined });
+      this.sendError(conn, 'STALE_MATCH', '对局已更新', { roomId: room.code, matchId: room.match?.matchId ?? undefined, requestType: 'reconnect' });
       return;
     }
     const member = room.humans.find((h) => h.playerId === msg.playerId) ?? null;
     if (!member || member.reconnectToken !== msg.reconnectToken || member.seatIndex === null) {
-      this.sendError(conn, 'INVALID_TOKEN', '重连凭据无效', { roomId: room.code });
+      this.sendError(conn, 'INVALID_TOKEN', '重连凭据无效', { roomId: room.code, requestType: 'reconnect' });
       return;
     }
     if (room.frameControls.length >= 256) {
@@ -1718,15 +2026,15 @@ export class GameServer {
   private handleLobbyReconnect(conn: ClientConnection, room: Room, msg: ReconnectMessage): void {
     const member = room.humans.find((h) => h.playerId === msg.playerId) ?? null;
     if (!member || !member.lobbyResume) {
-      this.sendError(conn, 'NOT_RECONNECTABLE', '房间尚未开局，掉线席位已释放，请重新加入', { roomId: room.code });
+      this.sendError(conn, 'NOT_RECONNECTABLE', '房间尚未开局，掉线席位已释放，请重新加入', { roomId: room.code, requestType: 'reconnect' });
       return;
     }
     if (member.reconnectToken !== msg.reconnectToken) {
-      this.sendError(conn, 'INVALID_TOKEN', '重连凭据无效', { roomId: room.code });
+      this.sendError(conn, 'INVALID_TOKEN', '重连凭据无效', { roomId: room.code, requestType: 'reconnect' });
       return;
     }
     if (conn.room === room && conn.playerId && conn.playerId !== member.playerId) {
-      this.sendError(conn, 'ALREADY_IN_ROOM', '该连接已绑定其他席位');
+      this.sendError(conn, 'ALREADY_IN_ROOM', '该连接已绑定其他席位', { requestType: 'reconnect' });
       return;
     }
     const oldConn = member.conn;
@@ -1743,6 +2051,7 @@ export class GameServer {
       conn.needsFull = false;
       conn.needsParty = false;
       conn.sentFullTick = null;
+      this.clearFullDrainGrace(conn);
     }
     member.conn = conn;
     member.connEpoch += 1;
@@ -1765,22 +2074,26 @@ export class GameServer {
   private handleEndedReconnect(conn: ClientConnection, room: Room, msg: ReconnectMessage): void {
     const match = room.match;
     if (!match || msg.matchId !== match.matchId) {
-      this.sendError(conn, 'STALE_MATCH', '对局已更新，无法恢复旧局', { roomId: room.code, matchId: match?.matchId ?? undefined });
+      this.sendError(conn, 'STALE_MATCH', '对局已更新，无法恢复旧局', { roomId: room.code, matchId: match?.matchId ?? undefined, requestType: 'reconnect' });
       return;
     }
     const member = room.humans.find((h) => h.playerId === msg.playerId) ?? null;
     if (!member || member.reconnectToken !== msg.reconnectToken || member.seatIndex === null) {
-      this.sendError(conn, 'INVALID_TOKEN', '重连凭据无效', { roomId: room.code });
+      this.sendError(conn, 'INVALID_TOKEN', '重连凭据无效', { roomId: room.code, requestType: 'reconnect' });
       return;
     }
     if (conn.room === room && conn.playerId && conn.playerId !== member.playerId) {
-      this.sendError(conn, 'ALREADY_IN_ROOM', '该连接已绑定其他席位');
+      this.sendError(conn, 'ALREADY_IN_ROOM', '该连接已绑定其他席位', { requestType: 'reconnect' });
       return;
     }
     const oldConn = member.conn;
     if (oldConn && oldConn !== conn) {
       this.detachConnection(oldConn);
       this.closeSocket(oldConn, 4001, 'replaced');
+    }
+    if (conn.ws.bufferedAmount > this.config.backpressureHardBytes) {
+      this.terminateConnection(conn);
+      return;
     }
     const seat = match.seats[member.seatIndex];
     member.conn = conn;
@@ -1790,6 +2103,10 @@ export class GameServer {
     conn.playerId = member.playerId;
     conn.spectator = seat ? seat.aiControlled : false;
     conn.pendingInputs = [];
+    conn.needsFull = false;
+    conn.needsParty = false;
+    conn.sentFullTick = null;
+    this.clearFullDrainGrace(conn);
     this.syncEndedOfflineTimer(room);
     if (room.hostId === null) room.hostId = member.playerId;
     this.sendFull(room, conn);
@@ -1844,6 +2161,7 @@ export class GameServer {
       conn.needsFull = false;
       conn.needsParty = false;
       conn.sentFullTick = null;
+      this.clearFullDrainGrace(conn);
       member.conn = conn;
       member.connEpoch += 1;
       member.offlineSinceMs = null;
@@ -1995,6 +2313,7 @@ export class GameServer {
         h.conn.pendingInputs = [];
         h.conn.needsFull = false;
         h.conn.lastSeq = 0;
+        this.clearFullDrainGrace(h.conn);
       }
     }
     room.match = null;
@@ -2031,6 +2350,34 @@ export class GameServer {
     }
     if (msg.matchId !== room.match.matchId) {
       this.sendError(conn, 'STALE_MATCH', '对局已更新', { roomId: room.code, matchId: room.match.matchId });
+      return;
+    }
+    this.handleFullRecoveryRequest(room, conn);
+  }
+
+  /**
+   * requestFull 背压约束：播放中避免在已有积压/已有待补全时叠发 full，等排出余量后在帧循环补最新 full；
+   * 结算阶段没有后续 tick 兜底，必须立即下发终局 full（仍遵守硬阈值断开）。
+   */
+  private handleFullRecoveryRequest(room: Room, conn: ClientConnection): void {
+    const match = room.match;
+    if (!match) return;
+    if (room.phase === 'ended') {
+      if (conn.ws.bufferedAmount > this.config.backpressureHardBytes) {
+        this.terminateConnection(conn);
+        return;
+      }
+      this.sendFull(room, conn);
+      return;
+    }
+    if (conn.needsFull) return;
+    if (conn.ws.bufferedAmount > this.config.backpressureHardBytes) {
+      this.terminateConnection(conn);
+      return;
+    }
+    if (conn.ws.bufferedAmount > this.fullRecoveryLowWatermark()) {
+      conn.needsFull = true;
+      this.clearFullDrainGrace(conn);
       return;
     }
     this.sendFull(room, conn);
@@ -2088,10 +2435,14 @@ export class GameServer {
   }
 
   private canSendParty(conn: ClientConnection, pending: boolean): boolean {
-    const decision = decideBackpressure(conn.ws.bufferedAmount, this.config.backpressureSoftBytes, this.config.backpressureHardBytes);
+    const decision = this.connectionBackpressure(conn);
     if (decision === 'send') return true;
-    if (decision === 'terminate') conn.ws.terminate();
-    else if (pending) conn.needsFull = conn.needsParty = true;
+    if (decision === 'terminate') {
+      this.terminateConnection(conn);
+    } else if (pending) {
+      conn.needsFull = conn.needsParty = true;
+      this.clearFullDrainGrace(conn);
+    }
     return false;
   }
 
@@ -2118,9 +2469,11 @@ export class GameServer {
       },
       room.acks,
     );
-    this.sendToConn(conn, full);
+    const sentBytes = this.sendToConn(conn, full);
     conn.sentFullTick = match.tick;
     if (room.party?.active || conn.needsParty) this.sendParty(room, conn, this.clock.now());
+    if (sentBytes !== null) this.noteFullSent(conn);
+    else this.clearFullDrainGrace(conn);
   }
 
   private generateRoomCode(): string | null {

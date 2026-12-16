@@ -58,6 +58,8 @@ const REPORT_PATH = path.join(ROOT, 'tests', 'online-client-weak-report.json');
 // server). A gesture aimed into the boundary has no movement space, so before pressing we keep the
 // requested direction whenever it has enough runway and otherwise pick another direction from the
 // same candidate set using the settled authoritative/display position and the round bounds.
+const GOLD_PREVIEW_TICK = 1700, GOLD_SPAWN_TICK = 1800, GOLD_CRATE_SCORE = 520; // shared/protocol.ts GOLD_CRATE_SCORE
+const GOLD_POS_EPS = 1e-4, GOLD_IDS = ['gold_01', 'gold_02', 'gold_03'];
 const MIN_GESTURE_RUNWAY = 0.5; // world units; well above the 0.05 display-move threshold, not a replacement for it
 const CARDINAL_DIRS = [
   { x: 1, z: 0 }, { x: -1, z: 0 }, { x: 0, z: 1 }, { x: 0, z: -1 },
@@ -186,6 +188,7 @@ class LinkShaper {
     this.sockets = new Set();
     this.upLog = [];
     this.downLog = [];
+    this.onServerDelivered = null;
     this.stats = { upDelivered: 0, downDelivered: 0, maxUpQueue: 0, maxDownQueue: 0, maxUpBufferMs: 0, maxDownBufferMs: 0 };
   }
   setDelay(upBaseMs, downBaseMs, upJitterMs = 0, downJitterMs = 0) {
@@ -325,14 +328,18 @@ class DelayedSocket {
     while (this.downQ.length > 0 && this.downQ[0].due <= now + 0.7 && guard < 400) {
       guard += 1;
       const item = this.downQ.shift();
+      let parsed = null;
       try {
-        const m = JSON.parse(item.data);
-        this.shaper.downLog.push({ at: performance.now(), type: m.type, tick: m.tick, baseTick: m.baseTick, matchId: m.matchId, protocolVersion: m.protocolVersion, roomId: m.roomId });
+        parsed = JSON.parse(item.data);
+        this.shaper.downLog.push({ at: performance.now(), type: parsed.type, tick: parsed.tick, baseTick: parsed.baseTick, matchId: parsed.matchId, protocolVersion: parsed.protocolVersion, roomId: parsed.roomId });
       } catch {
         /* ignore */
       }
       this.shaper.stats.downDelivered += 1;
       if (this.onmessage) this.onmessage({ data: item.data });
+      // Synchronous after the session applied this wire message: samples gold frames 1700/1800
+      // even when several deltas flush in one batch.
+      if (parsed && typeof this.shaper.onServerDelivered === 'function') this.shaper.onServerDelivered(parsed);
     }
     if (this.downQ.length > 0) this.armDown();
   }
@@ -428,12 +435,164 @@ function fmtStat(name, s) {
 }
 
 // ---------------------------------------------------------------------------
+// Authoritative gold-spawn-frame criterion: frame 1800 emits goldSpawn before
+// city-item claims, so a crate may spawn and be eaten in the same frame. Validate
+// delivered delta 1800 and the view applied right after it (fail-fast asserts).
+// ---------------------------------------------------------------------------
+const isGoldEatEvent = (ev) => Boolean(ev) && ev.type === 'eat' && (ev.kind === 'gold' || (typeof ev.entityId === 'string' && ev.entityId.startsWith('gold_')));
+const isGoldLifecycleEvent = (ev) => Boolean(ev) && (ev.type === 'goldPreview' || ev.type === 'goldSpawn' || isGoldEatEvent(ev));
+const nearGold = (a, b) => typeof a === 'number' && Number.isFinite(a) && Math.abs(a - b) <= GOLD_POS_EPS;
+
+function assertGoldSpawnFrame({ matchId, goldSpawns, clients, spawnTick = GOLD_SPAWN_TICK, previewTick = GOLD_PREVIEW_TICK, goldScore = GOLD_CRATE_SCORE }) {
+  const ids = goldSpawns.map((g) => g?.id);
+  assert.equal(ids.length, 3, 'goldSpawns: three crates'); assert.equal(new Set(ids).size, 3, 'goldSpawns: unique ids'); assert.ok(ids.every((id) => typeof id === 'string' && id.length > 0), 'goldSpawns: non-empty ids');
+  const byId = new Map(goldSpawns.map((g) => [g.id, g])), idSet = new Set(ids);
+  const sameIds = (list) => Array.isArray(list) && list.length === ids.length && new Set(list).size === ids.length && list.every((id) => idSet.has(id));
+  const eatOf = (events) => (Array.isArray(events) ? events : []).filter(isGoldEatEvent);
+  const per = {};
+  for (const label of ['A', 'B']) {
+    const ev = clients[label];
+    assert.ok(ev, `${label}: client gold evidence`);
+    const { delta, view, prevView, goldEvents } = ev;
+    assert.ok(delta, `${label}: delta at frame ${spawnTick} captured`);
+    assert.deepEqual([delta.type, delta.protocolVersion, delta.matchId, delta.baseTick, delta.tick, delta.phase, delta.goldActive], ['delta', 1, matchId, spawnTick - 1, spawnTick, 'playing', true], `${label}: delta ${spawnTick} envelope/base state`);
+    assert.ok(Array.isArray(delta.events) && Array.isArray(delta.entities), `${label}: delta ${spawnTick} events/entities arrays`);
+    assert.ok(view?.entities && typeof view.entities === 'object' && view?.holes && typeof view.holes === 'object', `${label}: applied view ${spawnTick} captured with entities/holes`);
+    assert.deepEqual([view.matchId, view.tick, view.goldActive], [matchId, spawnTick, true], `${label}: applied view ${spawnTick} identity/goldActive`);
+    assert.ok(prevView, `${label}: applied view ${spawnTick - 1} captured`);
+    assert.deepEqual([prevView.matchId, prevView.tick, prevView.goldActive], [matchId, spawnTick - 1, false], `${label}: view ${spawnTick - 1} identity/goldActive`);
+    for (const g of goldSpawns) assert.equal(prevView.entities?.[g.id]?.active, false, `${label}: crate ${g.id} inactive at ${spawnTick - 1}`);
+    const spawnEvs = delta.events.filter((e) => e?.type === 'goldSpawn'), spawnEv = spawnEvs[0];
+    assert.equal(spawnEvs.length, 1, `${label}: exactly one delta goldSpawn at ${spawnTick}`); assert.equal(spawnEv?.tick, spawnTick, `${label}: delta goldSpawn tick`); assert.ok(sameIds((spawnEv?.crates ?? []).map((c) => c?.id)), `${label}: delta goldSpawn crate ids`);
+    for (const g of goldSpawns) { const got = (spawnEv?.crates ?? []).find((c) => c?.id === g.id); assert.ok(got && nearGold(got.x, g.x) && nearGold(got.z, g.z), `${label}: delta goldSpawn ${g.id} position`); }
+    const goldEats = eatOf(delta.events);
+    for (const e of goldEats) {
+      assert.ok(idSet.has(e.entityId), `${label}: delta gold eat id ${e.entityId}`); assert.equal(e.kind, 'gold', `${label}: delta gold eat kind ${e.entityId}`); assert.equal(e.tick, spawnTick, `${label}: delta gold eat tick for ${e.entityId}`);
+      assert.deepEqual([e.points, e.basePoints, e.multiplier, e.combo], [goldScore, goldScore, 1, 0], `${label}: delta gold eat score for ${e.entityId}`);
+      const g = byId.get(e.entityId); assert.ok(g && nearGold(e.x, g.x) && nearGold(e.z, g.z), `${label}: delta gold eat position for ${e.entityId}`);
+    }
+    const crates = {};
+    for (const g of goldSpawns) {
+      const entries = delta.entities.filter((e) => e?.id === g.id), de = entries[0], ve = view.entities?.[g.id];
+      assert.equal(entries.length, 1, `${label}: one delta entity for ${g.id}`); assert.equal(typeof de?.active, 'boolean', `${label}: delta ${g.id} active boolean`); assert.ok(nearGold(de?.x, g.x) && nearGold(de?.z, g.z), `${label}: delta ${g.id} position`);
+      assert.ok(ve, `${label}: view entity ${g.id} present`); assert.equal(typeof ve?.active, 'boolean', `${label}: view ${g.id} active boolean`); assert.ok(nearGold(ve?.x, g.x) && nearGold(ve?.z, g.z), `${label}: view ${g.id} position`); assert.equal(ve.respawnAt, 0, `${label}: view ${g.id} respawnAt 0`);
+      assert.equal(de.active, ve.active, `${label}: delta/view active agree for ${g.id}`);
+      const eats = goldEats.filter((e) => e.entityId === g.id);
+      if (de.active) assert.equal(eats.length, 0, `${label}: active ${g.id} has no eat event`);
+      else {
+        assert.ok(eats.length > 0, `${label}: inactive ${g.id} missing same-frame eat`); assert.equal(eats.length, 1, `${label}: duplicate same-frame eat for ${g.id}`);
+        assert.ok(typeof eats[0].holeId === 'string' && eats[0].holeId.length > 0, `${label}: ${g.id} eat missing eater`); assert.ok(view.holes[eats[0].holeId], `${label}: ${g.id} eater ${eats[0].holeId} not in view`);
+      }
+      crates[g.id] = { active: de.active, deltaActive: de.active, viewActive: ve.active, eaterId: eats.length === 1 ? eats[0].holeId : null, eatEventId: eats.length === 1 ? eats[0].id : null };
+    }
+    const eatCounts = new Map();
+    for (const e of goldEats) eatCounts.set(e.holeId, (eatCounts.get(e.holeId) ?? 0) + 1);
+    for (const [eaterId, n] of eatCounts) {
+      const prevH = prevView.holes?.[eaterId], curH = view.holes?.[eaterId];
+      assert.ok(prevH && curH, `${label}: eater ${eaterId} present in views`); assert.equal(curH.goldCrates, (prevH.goldCrates ?? 0) + n, `${label}: eater ${eaterId} goldCrates count`); assert.ok(curH.score >= prevH.score + n * goldScore - 1e-6, `${label}: eater ${eaterId} score +${n * goldScore}`);
+    }
+    const scoped = (Array.isArray(goldEvents) ? goldEvents : []).filter((x) => x?.matchId === matchId);
+    const previews = scoped.filter((x) => x.event?.type === 'goldPreview');
+    assert.equal(previews.length, 1, `${label}: one lifecycle goldPreview`); assert.deepEqual([previews[0]?.frameTick, previews[0]?.event.tick], [previewTick, previewTick], `${label}: lifecycle goldPreview frame/tick`); assert.ok(sameIds((previews[0]?.event.crates ?? []).map((c) => c?.id)), `${label}: lifecycle goldPreview crate ids`);
+    const lifeSpawns = scoped.filter((x) => x.event?.type === 'goldSpawn');
+    assert.equal(lifeSpawns.length, 1, `${label}: one lifecycle goldSpawn`); assert.deepEqual([lifeSpawns[0]?.frameTick, lifeSpawns[0]?.event.tick], [spawnTick, spawnTick], `${label}: lifecycle goldSpawn frame/tick`); assert.ok(sameIds((lifeSpawns[0]?.event.crates ?? []).map((c) => c?.id)), `${label}: lifecycle goldSpawn crate ids`);
+    for (const g of goldSpawns) { const got = (lifeSpawns[0]?.event.crates ?? []).find((c) => c?.id === g.id); assert.ok(got && nearGold(got.x, g.x) && nearGold(got.z, g.z), `${label}: lifecycle goldSpawn ${g.id} position`); }
+    const lifeEats = scoped.filter((x) => isGoldEatEvent(x.event));
+    for (const x of lifeEats) {
+      assert.ok(idSet.has(x.event.entityId), `${label}: lifecycle gold eat id ${x.event.entityId}`); assert.equal(x.event.kind, 'gold', `${label}: lifecycle gold eat kind ${x.event.entityId}`);
+      assert.equal(x.event.tick, x.frameTick, `${label}: lifecycle gold eat event/frame tick for ${x.event.entityId}`); assert.ok(typeof x.event.tick === 'number' && x.event.tick >= spawnTick, `${label}: early gold eat ${x.event.entityId} at tick ${x.event.tick}`);
+    }
+    for (const g of goldSpawns) {
+      const ticks = lifeEats.filter((x) => x.event.entityId === g.id).map((x) => x.event.tick);
+      if (crates[g.id].active) {
+        assert.ok(!ticks.includes(spawnTick), `${label}: active ${g.id} eaten at spawn tick`); assert.ok(ticks.length <= 1, `${label}: duplicate lifecycle eat for active ${g.id}`);
+      } else {
+        assert.ok(ticks.some((t) => t === spawnTick), `${label}: inactive ${g.id} missing same-frame lifecycle eat`); assert.equal(ticks.filter((t) => t === spawnTick).length, 1, `${label}: duplicate same-frame lifecycle eat for ${g.id}`);
+        assert.ok(ticks.every((t) => t === spawnTick), `${label}: late lifecycle eat for inactive ${g.id}`);
+      }
+    }
+    per[label] = { crates, spawnEvent: spawnEv, goldEvents: scoped };
+  }
+  const [ca, cb] = [clients.A, clients.B], eatsA = eatOf(ca.delta.events), eatsB = eatOf(cb.delta.events), summary = {};
+  for (const g of goldSpawns) {
+    const a = per.A.crates[g.id], b = per.B.crates[g.id];
+    const da = ca.delta.entities.find((e) => e?.id === g.id), db = cb.delta.entities.find((e) => e?.id === g.id);
+    assert.equal(a.active, b.active, `A/B active agree for ${g.id}`); assert.equal(a.viewActive, b.viewActive, `A/B viewActive agree for ${g.id}`); assert.ok(nearGold(da?.x, db?.x) && nearGold(da?.z, db?.z), `A/B crate position agree for ${g.id}`);
+    const ea = eatsA.filter((e) => e.entityId === g.id), eb = eatsB.filter((e) => e.entityId === g.id);
+    assert.equal(ea.length, eb.length, `A/B eat count agree for ${g.id}`); if (ea.length === 1) assert.deepEqual(ea[0], eb[0], `A/B eat event identical for ${g.id}`); assert.equal(a.eaterId, b.eaterId, `A/B eater agree for ${g.id}`);
+    if (!a.active && a.eaterId) { const ha = ca.view.holes[a.eaterId], hb = cb.view.holes[b.eaterId]; assert.deepEqual([ha?.goldCrates, ha?.score], [hb?.goldCrates, hb?.score], `A/B eater state agree for ${g.id}`); }
+    summary[g.id] = { id: g.id, activeA: a.active, activeB: b.active, deltaActiveA: a.deltaActive, deltaActiveB: b.deltaActive, viewActiveA: a.viewActive, viewActiveB: b.viewActive, eaterIdA: a.eaterId, eaterIdB: b.eaterId, eatEventIdA: a.eatEventId, eatEventIdB: b.eatEventId, xA: da.x, xB: db.x, zA: da.z, zB: db.z, spawnTick, eatenSameFrame: a.active === false && b.active === false };
+  }
+  assert.deepEqual(per.A.spawnEvent, per.B.spawnEvent, 'A/B goldSpawn event identical');
+  assert.deepEqual(per.A.goldEvents.map((x) => ({ frameTick: x.frameTick, event: x.event })), per.B.goldEvents.map((x) => ({ frameTick: x.frameTick, event: x.event })), 'A/B gold lifecycle identical');
+  assert.equal(ca.view.goldActive, cb.view.goldActive, 'A/B goldActive equal');
+  return { ok: true, crates: summary, spawnEventIds: { A: per.A.spawnEvent?.id ?? null, B: per.B.spawnEvent?.id ?? null } };
+}
+
+function makeGoldFixture() {
+  const matchId = 'm_gold_selftest';
+  const goldSpawns = [{ id: 'gold_01', x: 10, z: 2, rotY: 0 }, { id: 'gold_02', x: 20, z: -3, rotY: 0.7 }, { id: 'gold_03', x: 30, z: 4, rotY: 1.4 }];
+  const crates = goldSpawns.map(({ id, x, z }) => ({ id, x, z }));
+  const preview = { id: 101, tick: GOLD_PREVIEW_TICK, type: 'goldPreview', crates };
+  const spawn = { id: 102, tick: GOLD_SPAWN_TICK, type: 'goldSpawn', crates };
+  const eat = { id: 103, tick: GOLD_SPAWN_TICK, type: 'eat', holeId: 'seat_eater', entityId: 'gold_02', kind: 'gold', x: 20, z: -3, basePoints: GOLD_CRATE_SCORE, points: GOLD_CRATE_SCORE, multiplier: 1, combo: 0 };
+  const entity = (g, active) => ({ id: g.id, active, x: g.x, z: g.z, rotY: g.rotY, respawnAt: 0 }), hole = (id, goldCrates, score) => ({ id, goldCrates, score });
+  const entities = (activeOf) => Object.fromEntries(goldSpawns.map((g) => [g.id, entity(g, activeOf(g.id))]));
+  const makeClient = () => ({
+    delta: { type: 'delta', protocolVersion: 1, matchId, baseTick: GOLD_SPAWN_TICK - 1, tick: GOLD_SPAWN_TICK, phase: 'playing', goldActive: true, entities: goldSpawns.map((g) => entity(g, g.id !== 'gold_02')), events: [structuredClone(spawn), structuredClone(eat)] },
+    view: { matchId, tick: GOLD_SPAWN_TICK, goldActive: true, entities: entities((id) => id !== 'gold_02'), holes: { seat_eater: hole('seat_eater', 2, 1420), seat_other: hole('seat_other', 0, 300) } },
+    prevView: { matchId, tick: GOLD_SPAWN_TICK - 1, goldActive: false, entities: entities(() => false), holes: { seat_eater: hole('seat_eater', 1, 900), seat_other: hole('seat_other', 0, 300) } },
+    goldEvents: [{ matchId, frameTick: GOLD_PREVIEW_TICK, event: structuredClone(preview) }, { matchId, frameTick: GOLD_SPAWN_TICK, event: structuredClone(spawn) }, { matchId, frameTick: GOLD_SPAWN_TICK, event: structuredClone(eat) }],
+  });
+  return { matchId, goldSpawns, clients: { A: makeClient(), B: makeClient() } };
+}
+
+function runGoldSpawnCriterionSelfTests() {
+  const positive = assertGoldSpawnFrame(makeGoldFixture());
+  assert.equal(positive.crates.gold_02.eatenSameFrame, true, 'positive fixture must model a same-frame eat');
+  const both = (f, fn) => { fn(f.clients.A); fn(f.clients.B); }, deltaEat = (c) => c.delta.events.find((e) => e.type === 'eat'), lifeEat = (c) => c.goldEvents.find((x) => x.event.type === 'eat');
+  const spawnEvents = (c) => [c.delta.events.find((e) => e.type === 'goldSpawn'), c.goldEvents.find((x) => x.event.type === 'goldSpawn').event];
+  const cases = [
+    ['missing goldSpawn event', (f) => both(f, (c) => { c.delta.events = c.delta.events.filter((e) => e.type !== 'goldSpawn'); c.goldEvents = c.goldEvents.filter((x) => x.event.type !== 'goldSpawn'); }), /exactly one delta goldSpawn/],
+    ['missing crate in goldSpawn event', (f) => both(f, (c) => spawnEvents(c).forEach((e) => { e.crates = e.crates.filter((g) => g.id !== 'gold_03'); })), /delta goldSpawn crate ids/],
+    ['missing delta entity for crate', (f) => both(f, (c) => { c.delta.entities = c.delta.entities.filter((e) => e.id !== 'gold_03'); }), /one delta entity for gold_03/],
+    ['missing view entity for crate', (f) => both(f, (c) => { delete c.view.entities.gold_03; }), /view entity gold_03 present/],
+    ['wrong gold ID in spawn event', (f) => both(f, (c) => spawnEvents(c).forEach((e) => { e.crates.find((g) => g.id === 'gold_03').id = 'gold_04'; })), /delta goldSpawn crate ids/],
+    ['wrong gold ID in eat event', (f) => both(f, (c) => { deltaEat(c).entityId = 'gold_04'; lifeEat(c).event.entityId = 'gold_04'; }), /delta gold eat id gold_04/],
+    ['eat event tick early (1799) in frame 1800 delta', (f) => both(f, (c) => { deltaEat(c).tick = GOLD_SPAWN_TICK - 1; const x = lifeEat(c); x.frameTick = GOLD_SPAWN_TICK - 1; x.event.tick = GOLD_SPAWN_TICK - 1; }), /delta gold eat tick for gold_02/],
+    ['eat event tick late (1801) in frame 1800 delta', (f) => both(f, (c) => { deltaEat(c).tick = GOLD_SPAWN_TICK + 1; }), /delta gold eat tick for gold_02/],
+    ['late eat at 1801 in lifecycle evidence for crate inactive at 1800', (f) => both(f, (c) => { const x = lifeEat(c); x.frameTick = GOLD_SPAWN_TICK + 1; x.event.tick = GOLD_SPAWN_TICK + 1; }), /inactive gold_02 missing same-frame lifecycle eat/],
+    ['late extra lifecycle eat after same-frame eat', (f) => both(f, (c) => { const x = lifeEat(c); c.goldEvents.push({ matchId: f.matchId, frameTick: GOLD_SPAWN_TICK + 1, event: { ...structuredClone(x.event), id: x.event.id + 100, tick: GOLD_SPAWN_TICK + 1 } }); }), /late lifecycle eat for inactive gold_02/],
+    ['missing eat event for inactive crate', (f) => both(f, (c) => { c.delta.events = c.delta.events.filter((e) => e.type !== 'eat'); c.goldEvents = c.goldEvents.filter((x) => x.event.type !== 'eat'); }), /inactive gold_02 missing same-frame eat/],
+    ['duplicate eat event for same crate', (f) => both(f, (c) => { const ev = deltaEat(c); c.delta.events.push({ ...structuredClone(ev), id: ev.id + 100 }); }), /duplicate same-frame eat for gold_02/],
+    ['active crate also has eat event', (f) => both(f, (c) => { const ev = deltaEat(c); c.delta.events.push({ ...structuredClone(ev), id: ev.id + 100, entityId: 'gold_01', x: 10, z: 2 }); }), /active gold_01 has no eat event/],
+    ['inactive crate without eat event', (f) => both(f, (c) => { c.delta.entities.find((e) => e.id === 'gold_03').active = false; c.view.entities.gold_03.active = false; }), /inactive gold_03 missing same-frame eat/],
+    ['wrong reward points on eat event', (f) => both(f, (c) => { deltaEat(c).points = 300; }), /delta gold eat score for gold_02/],
+    ['wrong crate position in delta/view', (f) => both(f, (c) => { c.delta.entities.find((e) => e.id === 'gold_01').x += 1; c.view.entities.gold_01.x += 1; }), /delta gold_01 position/],
+    ['delta and applied view disagree on active flag', (f) => both(f, (c) => { c.view.entities.gold_03.active = false; }), /delta\/view active agree for gold_03/],
+    ['crate already active before spawn frame', (f) => both(f, (c) => { c.prevView.entities.gold_02.active = true; }), /crate gold_02 inactive at 1799/],
+    ['delta 1800 missing on a client', (f) => { f.clients.A.delta = null; }, /delta at frame 1800 captured/],
+    ['goldActive false in delta 1800', (f) => both(f, (c) => { c.delta.goldActive = false; }), /delta 1800 envelope\/base state/],
+    ['eater goldCrates not incremented on client B', (f) => { f.clients.B.view.holes.seat_eater.goldCrates = 1; }, /eater seat_eater goldCrates count/],
+    ['client B reports different eater for same crate', (f) => { const b = f.clients.B; deltaEat(b).holeId = 'seat_other'; lifeEat(b).event.holeId = 'seat_other'; b.view.holes.seat_eater = { id: 'seat_eater', goldCrates: 1, score: 900 }; b.view.holes.seat_other = { id: 'seat_other', goldCrates: 1, score: 820 }; }, /A\/B eat event identical/],
+    ['client B active flag disagrees with client A', (f) => { const b = f.clients.B; b.delta.entities.find((e) => e.id === 'gold_01').active = false; b.view.entities.gold_01.active = false; const ev = { ...structuredClone(deltaEat(b)), id: deltaEat(b).id + 100, entityId: 'gold_01', x: 10, z: 2 }; b.delta.events.push(ev); b.view.holes.seat_eater.goldCrates = 3; b.view.holes.seat_eater.score = 1940; b.goldEvents.push({ matchId: f.matchId, frameTick: GOLD_SPAWN_TICK, event: structuredClone(ev) }); }, /A\/B active agree for gold_01/],
+  ];
+  const names = [];
+  for (const [name, mutate, expected] of cases) { const f = makeGoldFixture(); mutate(f); assert.throws(() => assertGoldSpawnFrame(f), expected, `negative case "${name}"`); names.push(name); }
+  return { positive: true, negativeCount: cases.length, negativeCases: names };
+}
+
+// ---------------------------------------------------------------------------
 // Main
 // ---------------------------------------------------------------------------
 if (!fs.existsSync(SERVER_ENTRY)) {
   console.log('SKIP: server/src/index.ts is not present in this checkout');
   process.exit(0);
 }
+
+console.log('\n[W0] deterministic gold-spawn frame criterion self-test');
+const goldCriterionSelfTest = runGoldSpawnCriterionSelfTests();
+console.log(`  ✓ same-frame-eat positive fixture accepted; ${goldCriterionSelfTest.negativeCount} negative cases rejected: ${goldCriterionSelfTest.negativeCases.join('; ')}`);
 
 let serverProc = null;
 let serverLog = '';
@@ -443,7 +602,7 @@ let exitCode = 0;
 try {
   serverProc = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
     cwd: path.join(ROOT, 'server'),
-    env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', HEARTBEAT_INTERVAL_MS: '0' },
+    env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', HEARTBEAT_INTERVAL_MS: '0', BALANCE_RECORD_DIR: 'off' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   serverProc.stdout.on('data', (d) => (serverLog += String(d)));
@@ -498,13 +657,23 @@ try {
       },
       onRoundEnd: (res) => events.roundEnds.push(res),
     });
+    const gold = { prevView: null, delta: null, view: null, events: [] };
     session.updateProfile({ name, colorId });
     const c = {
       label, name, shaper, sockets, events, startSnapshots, session,
       selfId: null, currentProfile: 'lobby(0ms)',
       lastDisplay: null, lastFrameAt: 0, frames: 0, driver: null,
       lastSim: null, firstWarnTick: null, firstSpawnTick: null, allGoldActiveAt: null,
+      gold, displayGoldAtPreview: null, displayGoldAtSpawn: null,
       gesture: null, lastGestureDiag: null, eventsLog: [], connectionAnomalies: [],
+    };
+    shaper.onServerDelivered = (message) => {
+      const { type, tick, matchId } = message;
+      if (type === 'delta' && Array.isArray(message.events)) for (const event of message.events) if (isGoldLifecycleEvent(event)) gold.events.push({ matchId, frameTick: tick, event });
+      if (type !== 'delta' && type !== 'full') return;
+      if (tick === GOLD_SPAWN_TICK - 1) gold.prevView = session.getAuthoritativeView();
+      else if (tick === GOLD_SPAWN_TICK) { gold.delta = message; gold.view = session.getAuthoritativeView(); }
+      if (tick === GOLD_PREVIEW_TICK || tick === GOLD_SPAWN_TICK) driverTick(c);
     };
     c.press = (dx, dz) => session.setMoveInput(dx, dz);
     c.release = () => session.setMoveInput(0, 0);
@@ -536,6 +705,11 @@ try {
     if (frame.sim.lateSpawned && c.firstSpawnTick === null) c.firstSpawnTick = frame.tick;
     if (c.allGoldActiveAt === null && frame.sim.entities.gold_01 && frame.sim.entities.gold_02 && frame.sim.entities.gold_03 && frame.sim.entities.gold_01.active && frame.sim.entities.gold_02.active && frame.sim.entities.gold_03.active) {
       c.allGoldActiveAt = frame.tick;
+    }
+    if (frame.tick === GOLD_PREVIEW_TICK || frame.tick === GOLD_SPAWN_TICK) {
+      const entities = Object.fromEntries(GOLD_IDS.map((id) => [id, typeof frame.sim.entities[id]?.active === 'boolean' ? { active: frame.sim.entities[id].active } : null]));
+      const snap = { tick: frame.tick, lateWarned: frame.sim.lateWarned, lateSpawned: frame.sim.lateSpawned, goldActive: frame.goldActive, entities };
+      c[frame.tick === GOLD_PREVIEW_TICK ? 'displayGoldAtPreview' : 'displayGoldAtSpawn'] = snap;
     }
     if (frame.events.length > 0 || frame.netEvents.length > 0) {
       const src = frame.netEvents.length > 0 ? frame.netEvents : frame.events;
@@ -1219,7 +1393,22 @@ try {
   ok(A.session.getViewState().result.rematchPending === false && B.session.getViewState().result.rematchPending === false, 'no rematch requested yet');
   ok(A.session.getViewState().error === null && B.session.getViewState().error === null, 'neither client recorded a server error during the whole round', { a: A.session.getViewState().error, b: B.session.getViewState().error });
   ok(A.firstWarnTick === 1700 && B.firstWarnTick === 1700 && A.firstSpawnTick === 1800 && B.firstSpawnTick === 1800, 'SimState lateWarned/lateSpawned flip exactly on authoritative frames 1700 (telegraph) and 1800 (spawn) on both clients', { a: [A.firstWarnTick, A.firstSpawnTick], b: [B.firstWarnTick, B.firstSpawnTick] });
-  ok(A.allGoldActiveAt === 1800 && B.allGoldActiveAt === 1800, 'all three gold crate entities become active on frame 1800 on both clients', { a: A.allGoldActiveAt, b: B.allGoldActiveAt });
+  // Frame 1800: goldSpawn is emitted before city-item claims, so a crate may spawn and be eaten
+  // within frame 1800. Validate delivered delta 1800 + the view applied right after it.
+  const goldSpawnsR1 = A.events.roundStarts[0].map.goldSpawns;
+  ok(Array.isArray(goldSpawnsR1) && goldSpawnsR1.map((g) => g.id).join(',') === GOLD_IDS.join(',') && isDeepStrictEqual(goldSpawnsR1, B.events.roundStarts[0].map.goldSpawns), 'round 1 declares exactly gold_01..gold_03 with identical spawn positions on both clients', goldSpawnsR1);
+  const goldEvidence = (c) => ({ ...c.gold, goldEvents: c.gold.events });
+  const goldFrame = assertGoldSpawnFrame({ matchId: r1.matchId, goldSpawns: goldSpawnsR1, clients: { A: goldEvidence(A), B: goldEvidence(B) } });
+  ok(goldFrame.ok === true, 'frame 1800 authoritative delta and immediately applied view satisfy the per-crate gold spawn/eat criterion on both clients', goldFrame.crates);
+  ok(
+    [A, B].every((c) => {
+      const p = c.displayGoldAtPreview, s = c.displayGoldAtSpawn;
+      return Boolean(p && s) && p.tick === GOLD_PREVIEW_TICK && p.lateWarned === true && p.lateSpawned === false && p.goldActive === false && GOLD_IDS.every((id) => p.entities[id]?.active === false) &&
+        s.tick === GOLD_SPAWN_TICK && s.lateWarned === true && s.lateSpawned === true && s.goldActive === true && GOLD_IDS.every((id) => s.entities[id]?.active === goldFrame.crates[id].activeA);
+    }),
+    'client display captured synchronously after authoritative frames 1700/1800 keeps late timing and per-crate active flags',
+    { preview: { A: A.displayGoldAtPreview, B: B.displayGoldAtPreview }, spawn: { A: A.displayGoldAtSpawn, B: B.displayGoldAtSpawn }, authoritative: Object.fromEntries(GOLD_IDS.map((id) => [id, goldFrame.crates[id].activeA])) },
+  );
   ok(
     Boolean(A.lastSim && B.lastSim) &&
       A.lastSim.mapSeed === r1.mapSeed && B.lastSim.mapSeed === r1.mapSeed &&
@@ -1424,7 +1613,9 @@ try {
     countdownMs: Math.round(tPlaying0 - tCountdown),
     round1: {
       matchId: r1.matchId, seed: r1.seed, mapSeed: r1.mapSeed, mapVersion: r1.mapVersion, mapLabel: r1.mapLabel, blockThemes: r1.blockThemes,
-      lateObjective: { firstWarnTick: A.firstWarnTick, firstSpawnTick: A.firstSpawnTick, allGoldCratesActiveFromTick: A.allGoldActiveAt, lateWarnAt: 85.05, lateSpawnAt: 90.05 },
+      lateObjective: { firstWarnTick: { A: A.firstWarnTick, B: B.firstWarnTick }, firstSpawnTick: { A: A.firstSpawnTick, B: B.firstSpawnTick }, goldSpawnFrame: GOLD_SPAWN_TICK, goldPreviewFrame: GOLD_PREVIEW_TICK, allThreeGoldCratesSimultaneouslyActiveFromTick: { A: A.allGoldActiveAt, B: B.allGoldActiveAt }, lateWarnAt: 85.05, lateSpawnAt: 90.05 },
+      goldSpawnFrame: { tick: GOLD_SPAWN_TICK, spawnEventIds: goldFrame.spawnEventIds, crates: goldFrame.crates, displayAtPreview: { A: A.displayGoldAtPreview, B: B.displayGoldAtPreview }, displayAtSpawn: { A: A.displayGoldAtSpawn, B: B.displayGoldAtSpawn } },
+      goldSpawnCriterionSelfTest: { positiveFixtureAccepted: goldCriterionSelfTest.positive, negativeFixtureCount: goldCriterionSelfTest.negativeCount, negativeCases: goldCriterionSelfTest.negativeCases },
       seats: 8, humans: 2, aiFill: 6,
       startedAtMs: Math.round(tResult - tPlaying0),
       comparedTicks: compare.comparedKeys.size,

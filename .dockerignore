@@ -15,3 +15,5 @@ docs
 *.tsbuildinfo
 .env
 .env.*
+.black-hole-game
+balance-records

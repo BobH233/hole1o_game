@@ -36,7 +36,26 @@ try {
   const sessionMod = await vite.ssrLoadModule('/client/net/session.ts');
   const worldMod = await vite.ssrLoadModule('/client/net/worldView.ts');
   const { OnlineSession, MemoryCredentialStore } = sessionMod;
-  const { stepMovement, DEFAULT_PLAY_BOUNDS, PLAYER_COLORS, FRAME_COUNT } = protocol;
+  const { stepMovement, DEFAULT_PLAY_BOUNDS, PLAYER_COLORS, FRAME_COUNT, MOVE_MODEL, TICK_MS } = protocol;
+
+  // Independent test-side derivation of the shared linear move model for a held +x input:
+  // speed(r) = baseSpeed + radiusSpeed * clamp(r), velocity ramps toward target speed by
+  // accel * dt per 20 Hz input sample, and position integrates v * dt for each sample.
+  // With r=0.92 clamped to minRadius 1.05: target = 11.2 - 0.38 * 1.05 = 10.801, accel step
+  // = 62 * 0.05 = 3.1 → v = 3.1, 6.2, 9.3, then 10.801 for the remaining 17 samples,
+  // x = (0.155 + 0.31 + 0.465 + 0.54005) + 16 * 0.54005 = 10.11085.
+  function expectedHeldMoveX(sampleCount, radius) {
+    const dt = TICK_MS / 1000;
+    const clampedRadius = Math.min(MOVE_MODEL.maxRadius, Math.max(MOVE_MODEL.minRadius, radius));
+    const targetSpeed = MOVE_MODEL.baseSpeed + MOVE_MODEL.radiusSpeed * clampedRadius;
+    let x = 0;
+    let vx = 0;
+    for (let i = 0; i < sampleCount; i++) {
+      vx = Math.min(targetSpeed, vx + MOVE_MODEL.accel * dt);
+      x += vx * dt;
+    }
+    return { x, vx };
+  }
 
   // -------------------------------------------------------------------------
   // Wire builders
@@ -447,9 +466,13 @@ try {
     const authBefore = s.getAuthoritativeView().holes.p2.x;
     const diag = s.getPredictionDiagnostics();
     ok(authBefore === 0, 'authoritative view is untouched by local prediction');
-    ok(diag.pendingCount === 20 && diag.predicted.x > 6 && diag.predicted.x < 10, 'prediction advanced locally from 20 unacknowledged inputs', diag.predicted);
+    const expectedAfterHold = expectedHeldMoveX(20, 0.92);
+    near(expectedAfterHold.x, 10.11085, 1e-12, 'independent expectation: 20 held inputs under the linear negative radius-speed model reach x=10.11085');
+    ok(diag.pendingCount === 20 && Math.abs(diag.predicted.x - expectedAfterHold.x) <= 1e-9 && Math.abs(diag.predicted.vx - expectedAfterHold.vx) <= 1e-9, 'prediction advanced locally from 20 unacknowledged inputs to the exact linear-model position and velocity', { predicted: diag.predicted, expected: expectedAfterHold });
     let frame = s.sampleDisplay(h.clock.now);
-    ok(frame.sim.holes[0].x > 6, 'display frame shows predicted local position');
+    const lastSampleAt = t0 + (inputs.length - 1) * TICK_MS;
+    const extraSeconds = Math.min(TICK_MS / 1000, (h.clock.now - lastSampleAt) / 1000);
+    near(frame.sim.holes[0].x, expectedAfterHold.x + expectedAfterHold.vx * extraSeconds, 1e-9, 'display frame extrapolates the predicted position by 45 ms since the last sample (capped at one tick)');
     ok(s.getAuthoritativeView().holes.p2.x === 0, 'sampling a display frame does not mutate authoritative state');
 
     // Release → immediate zero vector (no waiting for the next slot).
@@ -2963,6 +2986,136 @@ try {
     he.sock.open();
     he.sock.receive({ type: 'error', code: 'NOT_RECONNECTABLE', message: '房间尚未开局，掉线席位已释放，请重新加入' });
     ok(se.getViewState().phase === 'entry' && se.getViewState().connection === 'idle' && se.getViewState().error.includes('席位已释放') && !se.hasStoredCredential() && he.store.load() === null, 'expired lobby reconnect returns to entry and clears credential', se.getViewState());
+  }
+
+  // =========================================================================
+  console.log('\n[28] foreground resume of fake-alive socket without first pong: immediate reconnect, no duplicates, stale socket detached');
+  {
+    const windowListeners = new Map();
+    const documentListeners = new Map();
+    const listen = (map) => (type, cb) => {
+      const set = map.get(type) ?? new Set();
+      map.set(type, set);
+      set.add(cb);
+    };
+    const unlisten = (map) => (type, cb) => {
+      map.get(type)?.delete(cb);
+    };
+    const emit = (map, type) => {
+      for (const cb of [...(map.get(type) ?? [])]) cb({ type });
+    };
+    const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, 'window');
+    const hadDocument = Object.prototype.hasOwnProperty.call(globalThis, 'document');
+    const prevWindow = globalThis.window;
+    const prevDocument = globalThis.document;
+    const fakeDocument = {
+      hidden: false,
+      addEventListener: listen(documentListeners),
+      removeEventListener: unlisten(documentListeners),
+    };
+    globalThis.window = {
+      addEventListener: listen(windowListeners),
+      removeEventListener: unlisten(windowListeners),
+      location: { protocol: 'http:', host: '127.0.0.1:0' },
+    };
+    globalThis.document = fakeDocument;
+    const setPageHidden = (hidden) => {
+      fakeDocument.hidden = hidden;
+      emit(documentListeners, 'visibilitychange');
+    };
+    const fireWindow = (type) => emit(windowListeners, type);
+
+    const openHostLobby = (h, token) => {
+      h.session.updateProfile({ name: '房主', colorId: 'grape' });
+      h.session.createRoom();
+      const sock = h.sock;
+      sock.open();
+      sock.receive({
+        type: 'welcome', protocolVersion: 1, roomId: 'K7M2QX', playerId: 'p1',
+        reconnectToken: token, hostId: 'p1', capabilities: ['lobbyReconnect'],
+      });
+      sock.receive(lobbyRoom(protocol, { phase: 'lobby', hostId: 'p1', p1Ready: false }));
+      return sock;
+    };
+
+    try {
+      // (a) Host creates a room at t=0, hides before any ping/pong, stays hidden 7 s.
+      {
+        const h = makeHarness();
+        const s = h.session;
+        const oldSock = openHostLobby(h, 'tok-resume');
+        const staleOnMessage = oldSock.onmessage;
+        const staleOnClose = oldSock.onclose;
+        ok(h.clock.now === 0 && oldSock.readyState === 1 && s.getCredential()?.lobby === true, 'precondition: room created at local time 0 with lobby credential and no heartbeat yet');
+        ok(oldSock.sentOf('ping').length === 0, 'precondition: no ping sent before backgrounding');
+        setPageHidden(true);
+        h.advance(7000);
+        setPageHidden(false);
+        ok(h.sockets.length === 1 && s.getViewState().connection === 'connected', 'returning to foreground does not reconnect until the next tick');
+        h.advance(25);
+        h.tick();
+        ok(oldSock.readyState === 3 && h.sockets.length === 2, 'first foreground tick immediately closes the stale no-pong socket and opens one replacement', { oldReady: oldSock.readyState, sockets: h.sockets.length });
+        let st = s.getViewState();
+        ok(st.phase === 'lobby' && st.connection === 'reconnecting' && st.reconnectAttempt === 1 && st.reconnectWindowMs === 180000, 'foreground timeout enters lobby reconnect right away (no extra 6 s wait)', st);
+        const newSock = h.sock;
+        fireWindow('focus');
+        fireWindow('online');
+        setPageHidden(false);
+        h.advance(25);
+        h.tick();
+        ok(h.sockets.length === 2 && s.getViewState().reconnectAttempt === 1, 'repeated focus/online/visibility events and ticks do not duplicate the reconnect socket', { sockets: h.sockets.length, attempt: s.getViewState().reconnectAttempt });
+        staleOnMessage?.({ data: JSON.stringify({ type: 'error', code: 'INVALID_NAME', message: 'stale old socket' }) });
+        staleOnClose?.({ code: 1006, reason: 'stale close' });
+        ok(s.getViewState().connection === 'reconnecting' && s.getViewState().error === null && h.sockets.length === 2, 'stale callbacks from the dead old socket cannot change state or spawn another reconnect');
+        oldSock.receive({ type: 'error', code: 'INVALID_NAME', message: 'stale old socket' });
+        ok(s.getViewState().error === null && s.getViewState().connection === 'reconnecting', 'old socket is detached and cannot deliver messages');
+        newSock.open();
+        const rc = newSock.lastSent('reconnect');
+        ok(rc && rc.roomId === 'K7M2QX' && rc.playerId === 'p1' && rc.reconnectToken === 'tok-resume' && !('matchId' in rc), 'replacement socket sends the stored lobby reconnect credential', rc);
+        newSock.receive({
+          type: 'welcome', protocolVersion: 1, roomId: 'K7M2QX', playerId: 'p1',
+          reconnectToken: 'tok-resume', hostId: 'p1', capabilities: ['lobbyReconnect'],
+        });
+        newSock.receive(lobbyRoom(protocol, { phase: 'lobby', hostId: 'p1', p1Ready: false }));
+        st = s.getViewState();
+        ok(st.phase === 'lobby' && st.connection === 'connected' && h.sockets.length === 2 && oldSock.readyState === 3, 'replacement connection restores the lobby once without another socket');
+        s.destroy();
+      }
+
+      // (b) No pong short background keeps connection and starts the first ping; ponged short/long background behave normally.
+      {
+        const h = makeHarness();
+        const s = h.session;
+        const sock = openHostLobby(h, 'tok-short');
+        setPageHidden(true);
+        h.advance(3000);
+        setPageHidden(false);
+        h.tick();
+        ok(sock.readyState === 1 && h.sockets.length === 1 && s.getViewState().connection === 'connected', 'short background before the first pong keeps the connection');
+        const firstPing = sock.sentOf('ping');
+        ok(firstPing.length === 1 && firstPing[0].t === 1, 'first foreground tick after short resume sends the first ping immediately', firstPing);
+        h.advance(30);
+        sock.receive({ type: 'pong', t: 1 });
+        ok(s.getViewState().rttMs === 30, 'pong after resumed ping estimates RTT', s.getViewState().rttMs);
+        setPageHidden(true);
+        h.advance(2000);
+        setPageHidden(false);
+        h.tick();
+        ok(sock.readyState === 1 && h.sockets.length === 1 && s.getViewState().connection === 'connected', 'short background after a pong keeps the connection');
+        setPageHidden(true);
+        h.advance(7000);
+        setPageHidden(false);
+        h.advance(25);
+        h.tick();
+        ok(sock.readyState === 3 && h.sockets.length === 2 && s.getViewState().connection === 'reconnecting', 'long background after a pong aborts the stale socket and reconnects on the first foreground tick');
+        s.destroy();
+      }
+    } finally {
+      if (hadWindow) globalThis.window = prevWindow;
+      else delete globalThis.window;
+      if (hadDocument) globalThis.document = prevDocument;
+      else delete globalThis.document;
+    }
   }
 
   console.log(`\nONLINE SESSION PASS — ${passed} checks`);

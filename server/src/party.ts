@@ -3,13 +3,24 @@ import { FunPolls } from './funPolls';
 import { TICK_MS } from '../../shared/protocol';
 import type { Match, MatchSeat } from './match';
 import { minPlayers, partyRadius, PartyRound } from './partyGames';
+import { isRebuildDef } from '../../src/game/sim/rebuilding';
 
 function human(s: MatchSeat): boolean { return s.isHuman && !s.aiControlled && !s.offline; }
+
+/** 彩骰按前/中/后三个时段随机投放；每个时段最多一次，拾取结算后间隔至少 30 秒游戏时间。 */
+export const GAME_SLOTS: readonly (readonly [number, number])[] = [
+  [480, 720],   // 24–36s
+  [960, 1240],  // 48–62s
+  [1760, 1960], // 88–98s
+];
+export const MAX_GAME_ROUNDS = 2;
+export const MIN_GAME_TRIGGER_GAP_TICKS = 600; // 30s game time
+export const GAME_TRIGGER_CUTOFF_TICK = 2100;  // 105s: final 15s never spawn/pickup
+export const GAME_MARKER_TTL_TICKS = 300;      // 15s max stay
 
 /** Only party deadlines use the monotonic wall clock. Pickup and effect lifetimes use match ticks. */
 export class PartyDirector {
   private readonly polls: FunPolls;
-  private readonly gameTick: number;
   private readonly penaltyTick: number;
   private markers: PartyMarker[] = [];
   private offer?: PenaltyOffer;
@@ -21,11 +32,43 @@ export class PartyDirector {
   private lastEffects = '';
   private effectsActive = false;
   private dirty = false;
+  private markerSeq = 0;
+  private gameSpawns = 0;
+  private gameRoundsStarted = 0;
+  private gameSlot = 0;
+  private lastGameTriggerTick = Number.NEGATIVE_INFINITY;
+  private nextGameTick?: number;
 
   constructor(private match: Match, private random: () => number) {
-    this.gameTick = 600 + Math.floor(random() * 901);
+    this.scheduleNextGame(0);
     this.penaltyTick = random() < 0.2 ? 320 + Math.floor(random() * 1600) : -1;
     this.polls = new FunPolls(random, match.matchId);
+  }
+
+  /** Pick the next legal spawn tick from the remaining time slots. */
+  private scheduleNextGame(referenceTick: number): void {
+    this.nextGameTick = undefined;
+    if (this.gameRoundsStarted >= MAX_GAME_ROUNDS || this.gameSpawns >= GAME_SLOTS.length) return;
+    while (this.gameSlot < GAME_SLOTS.length) {
+      const [minTick, maxTick] = GAME_SLOTS[this.gameSlot];
+      const lower = Math.max(minTick, this.lastGameTriggerTick + MIN_GAME_TRIGGER_GAP_TICKS, referenceTick);
+      if (lower > maxTick || lower >= GAME_TRIGGER_CUTOFF_TICK) {
+        this.gameSlot += 1;
+        continue;
+      }
+      const upper = Math.min(maxTick, GAME_TRIGGER_CUTOFF_TICK - 1);
+      if (lower > upper) {
+        this.gameSlot += 1;
+        continue;
+      }
+      this.nextGameTick = lower + Math.floor(this.random() * (upper - lower + 1));
+      return;
+    }
+  }
+
+  private rescheduleGameAfterFailure(tick: number): void {
+    const retryDelay = 20 + Math.floor(this.random() * 40);
+    this.scheduleNextGame(tick + retryDelay);
   }
 
   get paused(): boolean { return !!this.round; }
@@ -33,10 +76,10 @@ export class PartyDirector {
 
   private pick<T>(values: readonly T[]): T { return values[Math.floor(this.random() * values.length)]; }
 
-  private spawn(kind: PartyMarker['kind']): void {
+  private spawn(kind: PartyMarker['kind']): boolean {
     const { seats, tick, bounds, layout, entities } = this.match;
     const players = seats.filter(s => human(s) && s.alive);
-    if (!players.length || seats.filter(human).length < 2) return;
+    if (!players.length || seats.filter(human).length < 2) return false;
     // Try a ring of open spots near active humans. Never place a pickup underneath a hole.
     for (let i = 0; i < 36; i++) {
       const anchor = this.pick(players);
@@ -47,13 +90,21 @@ export class PartyDirector {
       const near = (p: {x:number;z:number}, r:number) => Math.hypot(p.x-x, p.z-z) < r;
       if (seats.some(s => s.alive && near(s, s.r + 3)) || this.markers.some(m => near(m, 5))) continue;
       if (layout.pickups.some(p => near(p, 2)) || layout.entities.some(d => {
+        const footprint = Math.max(d.solidR, Math.hypot(d.w ?? 0, d.d ?? 0) / 2) + 1.1;
+        // Rebuild lots are inactive until a later batch, but the future building must not bury markers.
+        if (isRebuildDef(d)) return near(d, footprint);
         const st = entities[d.id];
-        return st.active && !d.routeId && near(st, Math.max(d.solidR, Math.hypot(d.w ?? 0, d.d ?? 0) / 2) + 1.1);
+        return st?.active && !d.routeId && near(st, footprint);
       })) continue;
-      this.markers.push({id: `${this.match.matchId}-${kind}`, kind, x, z, expiresTick: Math.min(tick + 300, kind === 'game' ? 1680 : 2200)});
+      this.markers.push({
+        id: `${this.match.matchId}-${kind}-${++this.markerSeq}`,
+        kind, x, z,
+        expiresTick: Math.min(tick + GAME_MARKER_TTL_TICKS, kind === 'game' ? GAME_TRIGGER_CUTOFF_TICK : 2200),
+      });
       this.dirty = true;
-      return;
+      return true;
     }
+    return false;
   }
 
   private targets(owner: string): string[] {
@@ -78,7 +129,20 @@ export class PartyDirector {
 
   afterStep(now: number): void {
     const { tick, seats } = this.match;
-    if (tick === this.gameTick) this.spawn('game');
+    if (
+      this.nextGameTick !== undefined && tick >= this.nextGameTick &&
+      tick < GAME_TRIGGER_CUTOFF_TICK &&
+      this.gameRoundsStarted < MAX_GAME_ROUNDS && this.gameSpawns < GAME_SLOTS.length &&
+      !this.markers.some(m => m.kind === 'game')
+    ) {
+      if (this.spawn('game')) {
+        this.gameSpawns += 1;
+        this.gameSlot += 1;
+        this.nextGameTick = undefined;
+      } else {
+        this.rescheduleGameAfterFailure(tick);
+      }
+    }
     if (this.penaltyTick >= 0 && tick === this.penaltyTick) this.spawn('penalty');
     this.updateOffer();
     if (this.effectsActive) {
@@ -93,6 +157,7 @@ export class PartyDirector {
       if (tick >= m.expiresTick) {
         this.markers.splice(i, 1);
         this.dirty = true;
+        if (m.kind === 'game') this.scheduleNextGame(tick + 1);
         continue;
       }
       const eligible = seats.filter(human);
@@ -107,7 +172,14 @@ export class PartyDirector {
       } else {
         const game = this.pick(GAME_IDS.filter(id => minPlayers(id) <= eligible.length));
         const players = eligible.map(({playerId,name,score}) => ({playerId,name,score}));
-        this.round = new PartyRound(m.id, game, players, now + 350, this.random);
+        const round = new PartyRound(m.id, game, players, now + 350, this.random);
+        this.settled = false;
+        this.openSent = false;
+        this.missedTracking = false;
+        this.round = round;
+        this.gameRoundsStarted += 1;
+        this.lastGameTriggerTick = tick;
+        this.scheduleNextGame(tick + 1);
         this.match.stopPartyMovement();
       }
       this.markers.splice(i,1);
@@ -165,6 +237,9 @@ export class PartyDirector {
 
   resume(): void {
     this.round = undefined;
+    this.settled = false;
+    this.openSent = false;
+    this.missedTracking = false;
     this.updateOffer();
     this.match.stopPartyMovement();
     this.dirty = true;

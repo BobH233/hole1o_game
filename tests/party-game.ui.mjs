@@ -223,6 +223,7 @@ async function openPage(viewport, opts = {}) {
     deviceScaleFactor: opts.dpr ?? 1,
     hasTouch: Boolean(opts.hasTouch),
     isMobile: Boolean(opts.isMobile),
+    ...(opts.reducedMotion ? { reducedMotion: opts.reducedMotion } : {}),
   });
   const page = await context.newPage();
   const errors = [];
@@ -281,10 +282,150 @@ async function screenshot(page, name) {
   return file;
 }
 
+async function g01Dom(page) {
+  return page.evaluate(async () => {
+    const mod = await import('/src/game/partyDice.ts');
+    const snap = window.__partyUI.getG01Snapshot();
+    const canvas = document.querySelector('.pg-dice-canvas');
+    let digest = 0;
+    let opaquePixels = 0;
+    if (canvas && canvas.width > 0 && canvas.height > 0) {
+      const ctx = canvas.getContext('2d');
+      const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      let h = 2166136261 >>> 0;
+      for (let i = 0; i < data.length; i += 97) {
+        h ^= data[i];
+        h = Math.imul(h, 16777619);
+        if (data[i + 3] > 0) opaquePixels += 1;
+      }
+      digest = h >>> 0;
+    }
+    const dice = [...document.querySelectorAll('.pg-die')].map((d) => {
+      const r = d.getBoundingClientRect();
+      return {
+        face: Number(d.dataset.face),
+        topFace: Number(d.dataset.topFace),
+        settled: d.dataset.settled,
+        q: (d.dataset.q || '').split(',').map(Number),
+        x: Number(d.dataset.x),
+        y: Number(d.dataset.y),
+        z: Number(d.dataset.z),
+        rect: { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height },
+        aria: d.getAttribute('aria-label'),
+      };
+    });
+    const scene = document.querySelector('.pg-dice-scene');
+    const readout = document.querySelector('.pg-dice-readout');
+    const note = document.querySelector('.pg-dice-note');
+    const row = document.querySelector('.pg-dice-row');
+    const rowRect = row?.getBoundingClientRect();
+    const resultCards = [...document.querySelectorAll('.pg-result')];
+    const isVisible = (node) => {
+      if (!node) return false;
+      const cs = getComputedStyle(node);
+      if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+      const r = node.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    };
+    const hiddenFromA11y = (node) => Boolean(node && (node.hidden || node.closest('[hidden], [aria-hidden="true"]')));
+    const decoded = snap ? snap.poses.map((p) => mod.faceUpFromQuaternion(p.q)) : [];
+    const qFromDom = dice.map((d) => (d.q.length === 4 && d.q.every(Number.isFinite) ? mod.faceUpFromQuaternion(d.q) : 0));
+    return {
+      phase: document.querySelector('.pg-panel')?.dataset.phase,
+      sceneState: scene?.dataset.state ?? null,
+      sceneMode: scene?.dataset.mode ?? null,
+      showcase: Boolean(document.querySelector('.pg-dice-showcase')),
+      diceRowRect: rowRect ? { x: rowRect.left, y: rowRect.top, w: rowRect.width, h: rowRect.height } : null,
+      clockText: (document.querySelector('.pg-clock-text')?.textContent || '').trim(),
+      resultsWrapPresent: Boolean(document.querySelector('.pg-results-wrap')),
+      resultsVisibleCount: resultCards.filter(isVisible).length,
+      resultsAccessibleCount: resultCards.filter((c) => isVisible(c) && !hiddenFromA11y(c)).length,
+      answerText: (document.querySelector('.pg-answer')?.textContent || '').trim(),
+      reducedMotion: scene?.dataset.reducedMotion ?? null,
+      dataValues: scene?.dataset.values ?? null,
+      dataTotal: scene?.dataset.total ?? null,
+      follow: scene?.dataset.follow ?? null,
+      followName: scene?.dataset.followName ?? null,
+      followSelf: scene?.dataset.followSelf ?? null,
+      collisions: scene?.dataset.collisions ?? null,
+      settleMs: scene?.dataset.settleMs ?? null,
+      dice,
+      qFromDom,
+      readoutText: (readout?.textContent || '').trim(),
+      readoutHidden: readout ? readout.hidden : null,
+      noteText: (note?.textContent || '').trim(),
+      noteHidden: note ? note.hidden : null,
+      waiting: document.querySelectorAll('.pg-die.is-waiting').length,
+      diceText: [...document.querySelectorAll('.pg-die')].map((d) => (d.textContent || '').trim()).join(''),
+      canvasW: canvas?.width ?? 0,
+      canvasH: canvas?.height ?? 0,
+      digest,
+      opaquePixels,
+      snapshot: snap,
+      decodedFaces: decoded,
+      panelStatus: (document.querySelector('.pg-status')?.textContent || '').trim(),
+      panelSpectator: document.querySelector('.pg-panel')?.dataset.spectator ?? null,
+      panelFollow: document.querySelector('.pg-panel')?.dataset.follow ?? null,
+      roleBadge: document.querySelector('.pg-role-badge')?.textContent ?? null,
+      cards: resultCards.map((c) => ({
+        playerId: c.dataset.player,
+        self: c.dataset.self === 'true',
+        won: c.dataset.won,
+        delta: c.dataset.delta,
+        deltaText: c.querySelector('.pg-result-delta')?.textContent,
+        badge: c.querySelector('.pg-result-badge')?.textContent,
+        name: c.querySelector('.pg-result-name')?.textContent,
+        dice: [...c.querySelectorAll('.pg-mini-die')].map((d) => d.dataset.face),
+        total: c.dataset.total,
+      })),
+    };
+  });
+}
+
+function assertG01VisualConsistent(info, label) {
+  ok(info.dice.length === 3 && info.waiting === 0 && info.diceText === '', `${label}: three real 3D dice with no ? placeholders`, info.dice.map((d) => d.face));
+  ok(info.canvasW > 0 && info.canvasH > 0 && info.opaquePixels > 400, `${label}: 3D canvas is visibly painted`, { w: info.canvasW, h: info.canvasH, opaque: info.opaquePixels });
+  ok(info.dice.every((d) => d.face === d.topFace && d.aria === `骰子 ${info.dice.indexOf(d) + 1}：${d.face} 点`), `${label}: each die reports its actual 3D top face and point label`, info.dice.map((d) => d.aria));
+  ok(info.qFromDom.every((f, i) => f === info.dice[i].face), `${label}: quaternion projected from live pose yields the displayed top face`, { qFaces: info.qFromDom, faces: info.dice.map((d) => d.face) });
+  ok(info.decodedFaces.length === 3 && info.decodedFaces.every((f, i) => f === info.dice[i].face), `${label}: snapshot quaternions agree with displayed faces`, { decoded: info.decodedFaces, faces: info.dice.map((d) => d.face) });
+  ok(info.snapshot && info.snapshot.poses.length === 3 && info.snapshot.poses.every((p, i) => Math.abs(p.x - info.dice[i].x) < 0.01 && Math.abs(p.y - info.dice[i].y) < 0.01 && Math.abs(p.z - info.dice[i].z) < 0.01), `${label}: proxies track the simulated die positions`, info.dice.map((d) => [d.x, d.y, d.z]));
+}
+
 function assertResultCards(cards, selfId, expected, label) {
   ok(cards.length === expected, `${label}: shows all 8 player results`, cards);
   ok(cards.every((c) => c.name && c.badge && c.deltaText !== undefined), `${label}: each card has name, win/loss and score delta`, cards);
   ok(cards.some((c) => c.playerId === selfId && c.self), `${label}: self card is highlighted`, cards.map((c) => c.playerId));
+}
+
+function assertG01ResultsHidden(info, label) {
+  ok(
+    info.phase !== 'results' &&
+      info.resultsVisibleCount === 0 &&
+      info.resultsAccessibleCount === 0 &&
+      info.answerText === '',
+    `${label}: rankings, points, win/loss and score deltas are not shown or exposed before settle`,
+    { phase: info.phase, visible: info.resultsVisibleCount, accessible: info.resultsAccessibleCount, wrap: info.resultsWrapPresent },
+  );
+  ok(
+    info.sceneMode === 'stage' &&
+      info.showcase === false &&
+      info.panelStatus !== '' &&
+      !info.panelStatus.includes('本局结束') &&
+      info.clockText !== '结果揭晓',
+    `${label}: full tray stays in place with no ended/revealed copy before settle`,
+    { mode: info.sceneMode, showcase: info.showcase, status: info.panelStatus, clock: info.clockText },
+  );
+}
+
+function rectClose(a, b, tol = 1.2) {
+  return Boolean(
+    a &&
+      b &&
+      Math.abs(a.x - b.x) <= tol &&
+      Math.abs(a.y - b.y) <= tol &&
+      Math.abs(a.w - b.w) <= tol &&
+      Math.abs(a.h - b.h) <= tol,
+  );
 }
 
 try {
@@ -316,7 +457,7 @@ try {
     ok(collapsed.display === 'none' && collapsed.hidden && collapsed.ariaHidden === 'true' && collapsed.width === 0, 'undefined game fully collapses (display none, hidden, no hit area)', collapsed);
     ok(collapsed.text === '' && collapsed.buttons === 0 && collapsed.panelChildren === 0, 'collapsed layer has no leftover text/buttons/panel content', collapsed);
 
-    console.log('\n[2] G01 dice auto-roll animation + results (no manual roll, no sends)');
+    console.log('\n[2] G01 real 3D dice: continuous throw/roll, no ? pause, natural settle into authoritative faces');
     {
       let game = makeGame('G01', { startMs: START, openMs: START + 1500, deadlineMs: START + 2000, closeMs: START + 4000 });
       await update(page, game, SELF, START + 100);
@@ -338,44 +479,392 @@ try {
       ok(g1.phase === 'rolling' && g1.diceCount === 3 && g1.buttons === 0, 'G01 shows three auto-rolling dice and zero manual-roll buttons', g1);
       ok(g1.title === '三枚六面骰' && g1.count === '8 人' && g1.roster === 8, 'G01 header shows 8-player room roster', g1);
       ok(g1.layerDisplay !== 'none' && g1.role === 'dialog' && g1.modal === 'true', 'overlay appears as an accessible modal dialog');
-      await update(page, game, SELF, START + 1050);
-      const facesB = await page.evaluate(() => [...document.querySelectorAll('.pg-die')].map((d) => d.dataset.face));
-      ok(facesB.join(',') !== g1.faces.join(','), 'G01 dice faces advance with the server clock', { a: g1.faces, b: facesB });
-      await update(page, game, SELF, START + 1700);
-      const waitG1 = await page.evaluate(() => ({
-        waiting: document.querySelectorAll('.pg-die.is-waiting').length,
-        text: document.querySelector('.pg-dice-note')?.textContent,
-      }));
-      ok(waitG1.waiting === 3 && waitG1.text === '即将揭晓', 'G01 pauses on ? dice until reveal', waitG1);
-      await update(page, game, SELF, START + 2000);
-      ok((await countOf(page, '.pg-die.is-waiting')) === 3, 'G01 remains waiting before results payload arrives');
 
-      game = { ...game, results: makeResults('G01') };
-      await update(page, game, SELF, START + 2000);
-      const g1res = await page.evaluate(() => ({
-        cards: [...document.querySelectorAll('.pg-result')].map((c) => ({
-          playerId: c.dataset.player,
-          self: c.dataset.self === 'true',
-          won: c.dataset.won,
-          delta: c.dataset.delta,
-          deltaText: c.querySelector('.pg-result-delta')?.textContent,
-          badge: c.querySelector('.pg-result-badge')?.textContent,
-          name: c.querySelector('.pg-result-name')?.textContent,
-          dice: [...c.querySelectorAll('.pg-mini-die')].map((d) => d.dataset.face),
-          total: c.dataset.total,
-        })),
-      }));
-      assertResultCards(g1res.cards, SELF, 8, 'G01 results');
-      ok(g1res.cards[0].dice.join(',') === '6,6,5' && g1res.cards[0].total === '17', 'G01 reveal shows every die and total points', g1res.cards[0]);
-      ok(g1res.cards[2].self && g1res.cards[2].badge === '胜' && g1res.cards[2].deltaText === '+20', 'G01 self card shows win + score gain');
-      ok(g1res.cards[1].badge === '负' && g1res.cards[1].deltaText === '-10', 'G01 loser card shows loss + deduction');
-      ok((await actionsOf(page)).length === 0, 'G01 never sends any action');
+      const g1samples = [];
+      for (const t of [100, 300, 520, 800, 1050, 1500, 1700, 2000]) {
+        await update(page, game, SELF, START + t);
+        await sleep(12);
+        const info = await g01Dom(page);
+        g1samples.push({ t, info });
+        ok(info.phase === (t < 1500 ? 'rolling' : 'closed'), `G01 t=${t}: phase follows server clock`, info.phase);
+        ok(info.snapshot.state === 'rolling' && info.sceneState === 'rolling', `G01 t=${t}: scene keeps rolling before results arrive`, info.sceneState);
+        assertG01VisualConsistent(info, `G01 rolling t=${t}`);
+        ok(info.readoutHidden === true && info.dataValues === null && info.dataTotal === null && info.follow === null, `G01 t=${t}: no result numbers or followed target leaked before results`, { readout: info.readoutText, values: info.dataValues });
+        ok(info.noteText === (t < 1500 ? '摇骰中…' : '即将揭晓'), `G01 t=${t}: note reflects rolling/waiting-for-reveal without ? dice`, info.noteText);
+        ok(info.collisions === null && info.settleMs === null, `G01 t=${t}: settle metadata not present before results`);
+      }
+      const uniqueDigests = new Set(g1samples.map((s) => s.info.digest));
+      ok(uniqueDigests.size >= 6, 'G01 rolling canvas changes continuously in real time (not a static placeholder)', uniqueDigests.size);
+      let continuousMoves = 0;
+      let totalMove = [0, 0, 0];
+      for (let i = 1; i < g1samples.length; i++) {
+        const a = g1samples[i - 1].info.dice;
+        const b = g1samples[i].info.dice;
+        const moved = [0, 1, 2].some((k) => Math.hypot(b[k].rect.x - a[k].rect.x, b[k].rect.y - a[k].rect.y) > 0.8);
+        if (moved && g1samples[i].info.digest !== g1samples[i - 1].info.digest) continuousMoves += 1;
+      }
+      for (let k = 0; k < 3; k++) {
+        const first = g1samples[0].info.dice[k].rect;
+        totalMove[k] = Math.max(...g1samples.map((s) => Math.hypot(s.info.dice[k].rect.x - first.x, s.info.dice[k].rect.y - first.y)));
+      }
+      ok(continuousMoves === g1samples.length - 1, 'G01 dice visibly keep moving between every sampled frame', continuousMoves);
+      ok(totalMove.every((d) => d >= 24), 'G01 every die travels visibly across the tray during the throw/roll', totalMove);
+      const faceValues = new Set(g1samples.flatMap((s) => s.info.dice.map((d) => d.face)));
+      ok(faceValues.size >= 4, 'G01 tumbling cycles real 3D faces through multiple values (no fixed CSS jitter)', [...faceValues]);
+      const waitG1 = g1samples.find((s) => s.t === 1700).info;
+      ok(waitG1.waiting === 0 && waitG1.dice.every((d) => d.face >= 1 && d.face <= 6) && !waitG1.noteText.includes('?'), 'G01 keeps real dice rolling while waiting (no ? pause / wrong-face stop)', waitG1.noteText);
+      const at2000 = g1samples.find((s) => s.t === 2000).info;
+      ok(at2000.sceneState === 'rolling' && at2000.waiting === 0, 'G01 still rolls naturally when results have not arrived at deadline');
+
+      // Server result payload arrives late (3.2s): keep rolling until then, settle in <=0.8s.
+      await sleep(340);
+      const resultsGame = { ...game, results: makeResults('G01') };
+      await update(page, game, SELF, START + 2500);
+      const lateBefore = await g01Dom(page);
+      ok(lateBefore.phase === 'closed' && lateBefore.sceneState === 'rolling' && lateBefore.snapshot.state === 'rolling', 'G01 remains rolling while server result is late (2.5s)', lateBefore.sceneState);
+      assertG01VisualConsistent(lateBefore, 'G01 late result 2.5s');
+      ok(lateBefore.digest !== at2000.digest, 'G01 canvas keeps evolving while waiting for late server result');
+      ok(lateBefore.dataValues === null && lateBefore.readoutHidden === true, 'G01 late result: still no authoritative values shown before payload');
+
+      await update(page, resultsGame, SELF, START + 3200);
+      const res0 = await g01Dom(page);
+      ok(res0.phase === 'closed' && res0.sceneState === 'settling' && res0.snapshot.state === 'settling', 'G01 late results start a settling phase instead of instant replace', res0.sceneState);
+      ok(res0.snapshot.settleStartMs === START + 3200, 'G01 late result settle starts at the actual arrival time', res0.snapshot.settleStartMs);
+      ok(res0.snapshot.settleDurationMs >= 500 && res0.snapshot.settleDurationMs <= 800 && res0.snapshot.collisions >= 1, 'G01 settle lasts 0.5-0.8s and includes a die-die collision', { ms: res0.snapshot.settleDurationMs, collisions: res0.snapshot.collisions });
+      assertG01VisualConsistent(res0, 'G01 settle t=0');
+      ok(res0.readoutHidden === true && res0.dataValues === null && res0.dataTotal === null, 'G01 settle: final values are not switched on before dice physically settle');
+      assertG01ResultsHidden(res0, 'G01 settle t=0');
+      ok(rectClose(res0.diceRowRect, lateBefore.diceRowRect), 'G01 results arriving do not shrink or jump the settling tray', { before: lateBefore.diceRowRect, settle: res0.diceRowRect });
+
+      const settleSamples = [{ dt: 0, info: res0 }];
+      for (const dt of [120, 300, 500, 800]) {
+        await update(page, resultsGame, SELF, START + 3200 + dt);
+        await sleep(12);
+        const info = await g01Dom(page);
+        settleSamples.push({ dt, info });
+        assertG01VisualConsistent(info, `G01 settle +${dt}ms`);
+      }
+      const midPoses = settleSamples.map((s) => s.info.snapshot.poses);
+      let settleMoving = 0;
+      for (let i = 1; i < midPoses.length; i++) {
+        if (midPoses[i].some((p, k) => Math.hypot(p.x - midPoses[i - 1][k].x, p.y - midPoses[i - 1][k].y, p.z - midPoses[i - 1][k].z) > 0.005)) settleMoving += 1;
+      }
+      ok(settleMoving >= 3, 'G01 settle keeps dice moving across frames before stopping', settleMoving);
+      ok(settleSamples.slice(1, 4).every((s) => s.info.sceneState === 'settling' && s.info.readoutHidden === true), 'G01 stays in settling state and hides final readout until dice stop');
+      for (const sample of settleSamples.slice(0, 4)) {
+        assertG01ResultsHidden(sample.info, `G01 settle +${sample.dt}ms`);
+        ok(rectClose(sample.info.diceRowRect, lateBefore.diceRowRect), `G01 settle +${sample.dt}ms: tray geometry stays steady until dice stop`, { before: lateBefore.diceRowRect, now: sample.info.diceRowRect });
+      }
+      const midFaces = settleSamples.slice(0, 4).flatMap((s) => s.info.dice.map((d) => d.face));
+      const settledInfo = settleSamples[settleSamples.length - 1].info;
+      const targetFaces = [5, 5, 6];
+      ok(midFaces.some((f, i) => f !== targetFaces[i % 3]), 'G01 dice roll through other real faces during settle (no early wrong-face freeze)', midFaces);
+      ok(settledInfo.sceneState === 'settled' && settledInfo.snapshot.state === 'settled', 'G01 is settled within 0.8s after results arrive', settledInfo.sceneState);
+      ok(settledInfo.phase === 'results' && settledInfo.resultsVisibleCount === 8 && settledInfo.resultsAccessibleCount === 8 && settledInfo.sceneMode === 'showcase' && settledInfo.showcase, 'G01 reveals all results together only after the dice physically settle', { phase: settledInfo.phase, visible: settledInfo.resultsVisibleCount, mode: settledInfo.sceneMode });
+      ok(settledInfo.dice.map((d) => d.face).join(',') === targetFaces.join(','), 'G01 final actual 3D top faces match self authoritative dice 5,5,6', settledInfo.dice.map((d) => d.face));
+      ok(settledInfo.decodedFaces.join(',') === targetFaces.join(',') && settledInfo.qFromDom.join(',') === targetFaces.join(','), 'G01 final orientations are physically face-up on the authoritative values');
+      ok(settledInfo.readoutHidden === false && settledInfo.readoutText.includes('你的点数') && settledInfo.readoutText.includes('5') && settledInfo.readoutText.includes('6') && settledInfo.readoutText.includes('16'), 'G01 settled stage shows player label, dice values and total', settledInfo.readoutText);
+      ok(settledInfo.dataValues === '5,5,6' && settledInfo.dataTotal === '16' && settledInfo.follow === SELF && settledInfo.followSelf === 'true', 'G01 settled scene exposes authoritative values/total for self');
+      ok(settledInfo.dice.every((d) => d.settled === 'true'), 'G01 settled dice are flagged settled');
+      ok(settledInfo.panelStatus === '本局结束', 'G01 self results keep standard status text', settledInfo.panelStatus);
+      assertResultCards(settledInfo.cards, SELF, 8, 'G01 settled results');
+      ok(settledInfo.cards[0].dice.join(',') === '6,6,5' && settledInfo.cards[0].total === '17', 'G01 reveal shows every die and total points', settledInfo.cards[0]);
+      ok(settledInfo.cards[2].self && settledInfo.cards[2].badge === '胜' && settledInfo.cards[2].deltaText === '+20', 'G01 self card shows win + score gain');
+      ok(settledInfo.cards[1].badge === '负' && settledInfo.cards[1].deltaText === '-10', 'G01 loser card shows loss + deduction');
+
+      // Stable readable settled frame retained, results reachable past closeMs until server closes.
+      // Let the real-time panel entrance animation finish so the canvas size stops changing.
+      await sleep(360);
+      await update(page, resultsGame, SELF, START + 3200 + 800);
+      await sleep(12);
+      const stableSettled = await g01Dom(page);
+      const settledDigest = stableSettled.digest;
+      const settledPoses = JSON.stringify(stableSettled.snapshot.poses);
+      const settledRects = JSON.stringify(stableSettled.dice.map((d) => d.rect));
+      ok(stableSettled.sceneState === 'settled' && stableSettled.dice.map((d) => d.face).join(',') === '5,5,6', 'G01 stays settled after panel layout settles');
+      await update(page, resultsGame, SELF, START + 3200 + 900);
+      await update(page, resultsGame, SELF, START + 6200);
+      await sleep(12);
+      const later = await g01Dom(page);
+      ok(later.sceneState === 'settled' && later.snapshot.state === 'settled', 'G01 settled frame persists while results remain on screen');
+      ok(later.digest === settledDigest && JSON.stringify(later.snapshot.poses) === settledPoses && JSON.stringify(later.dice.map((d) => d.rect)) === settledRects, 'G01 settled 3D dice stay completely still and readable', { digest: [later.digest, settledDigest], poses: JSON.stringify(later.snapshot.poses) === settledPoses, rects: JSON.stringify(later.dice.map((d) => d.rect)) === settledRects });
+      ok(later.dice.map((d) => d.face).join(',') === '5,5,6' && later.readoutText === stableSettled.readoutText, 'G01 settled faces/readout do not flip or reroll');
+      ok(later.cards.length === 8 && later.resultsVisibleCount === 8 && later.resultsAccessibleCount === 8 && later.phase === 'results', 'G01 all 8 player results remain visible after settle and past closeMs');
+      ok((await actionsOf(page)).length === 0, 'G01 never sends any action (no manual roll, no selection)');
+
       const started2 = makeGame('G01');
       await reset(page);
       await update(page, started2, SELF, START + 100);
       await page.keyboard.press('1');
       await page.keyboard.press('Enter');
+      await page.keyboard.press('Space');
       ok((await actionsOf(page)).length === 0, 'G01 cannot be manually rolled from keyboard');
+      await reset(page);
+      ok((await page.evaluate(() => ({ scene: document.querySelectorAll('.pg-dice-scene').length, canvas: document.querySelectorAll('.pg-dice-canvas').length, layer: getComputedStyle(document.querySelector('.party-game-layer')).display }))).scene === 0, 'G01 collapse removes scene and canvas resources');
+    }
+
+    console.log('\n[2b] G01 cross-round reset, spectator follow target, reconnect and background resume');
+    {
+      await reset(page);
+      let gameA = makeGame('G01', { id: 'evt-G01-round-A', startMs: START, openMs: START + 1500, deadlineMs: START + 2000, closeMs: START + 4000 });
+      await update(page, gameA, SELF, START + 300);
+      let aRoll = await g01Dom(page);
+      assertG01VisualConsistent(aRoll, 'G01 round A rolling');
+      await update(page, gameA, SELF, START + 2000);
+      await update(page, { ...gameA, results: makeResults('G01') }, SELF, START + 2000);
+      await update(page, { ...gameA, results: makeResults('G01') }, SELF, START + 2850);
+      const aSettled = await g01Dom(page);
+      ok(aSettled.sceneState === 'settled' && aSettled.dice.map((d) => d.face).join(',') === '5,5,6', 'G01 round A settles on its authoritative dice', aSettled.dice.map((d) => d.face));
+      ok(aSettled.phase === 'results' && aSettled.resultsVisibleCount === 8, 'G01 round A reveals rankings after settle');
+
+      // New round with new id resets trajectory/targets completely.
+      const gameB = makeGame('G01', { id: 'evt-G01-round-B', startMs: START, openMs: START + 1500, deadlineMs: START + 2000, closeMs: START + 4000 });
+      await update(page, gameB, SELF, START + 250);
+      const bRoll = await g01Dom(page);
+      ok(bRoll.snapshot.gameId === 'evt-G01-round-B' && bRoll.sceneState === 'rolling', 'G01 new round id resets scene to rolling', bRoll.snapshot.gameId);
+      assertG01VisualConsistent(bRoll, 'G01 round B rolling');
+      ok(bRoll.readoutHidden === true && bRoll.dataValues === null && bRoll.dataTotal === null && bRoll.follow === null && bRoll.noteText === '摇骰中…', 'G01 new round clears previous readout/target/values');
+      ok(bRoll.dice.some((d, i) => Math.hypot(d.x - aSettled.dice[i].x, d.z - aSettled.dice[i].z) > 0.2), 'G01 new round does not reuse settled poses from previous round');
+      const resultsB = makeResults('G01').map((r) => (r.playerId === SELF ? { ...r, dice: [1, 2, 3] } : r));
+      await update(page, { ...gameB, results: resultsB }, SELF, START + 2000);
+      await update(page, { ...gameB, results: resultsB }, SELF, START + 2850);
+      const bSettled = await g01Dom(page);
+      ok(bSettled.sceneState === 'settled' && bSettled.dice.map((d) => d.face).join(',') === '1,2,3', 'G01 round B settles on its own new authoritative dice [1,2,3]', bSettled.dice.map((d) => d.face));
+      ok(bSettled.readoutText.includes('1') && bSettled.readoutText.includes('2') && bSettled.readoutText.includes('3') && bSettled.readoutText.includes('6') && bSettled.dataTotal === '6', 'G01 round B readout updates to new values and total 6', bSettled.readoutText);
+      ok(bSettled.phase === 'results' && bSettled.resultsVisibleCount === 8, 'G01 round B reveals rankings after settle');
+
+      // Spectator without own result: explicitly follows winner p1 (小满), all 8 cards still shown.
+      const gameSpec = makeGame('G01', { id: 'evt-G01-spectator', startMs: START, openMs: START + 1500, deadlineMs: START + 2000, closeMs: START + 4000, results: makeResults('G01') });
+      await update(page, gameSpec, 'spectator-x', START + 2000);
+      const specSettling = await g01Dom(page);
+      ok(specSettling.panelSpectator === 'true' && specSettling.roleBadge === '观战中', 'G01 spectator is explicitly marked as 观战中');
+      ok(specSettling.snapshot.target && specSettling.snapshot.target.isSelf === false && specSettling.snapshot.target.playerId === 'p1', 'G01 spectator follows a concrete target player (winner p1)', specSettling.snapshot.target);
+      assertG01ResultsHidden(specSettling, 'G01 spectator settle');
+      ok(specSettling.follow === 'p1' && specSettling.followName === '小满' && specSettling.followSelf === 'false' && specSettling.panelFollow === null, 'G01 spectator scene settles on its target while the panel does not reveal it yet');
+      ok(specSettling.panelStatus === '观战中', 'G01 spectator footer withholds the followed target until settle completes', specSettling.panelStatus);
+      await update(page, gameSpec, 'spectator-x', START + 2850);
+      const specSettled = await g01Dom(page);
+      ok(specSettled.sceneState === 'settled' && specSettled.dice.map((d) => d.face).join(',') === '6,6,5', 'G01 spectator dice settle on followed player authoritative [6,6,5]', specSettled.dice.map((d) => d.face));
+      ok(specSettled.readoutHidden === false && specSettled.readoutText.includes('观战中 · 跟随 小满') && specSettled.readoutText.includes('17') && specSettled.dataTotal === '17', 'G01 spectator readout names followed player and shows their total 17', specSettled.readoutText);
+      ok(specSettled.phase === 'results' && specSettled.resultsVisibleCount === 8 && specSettled.resultsAccessibleCount === 8, 'G01 spectator results reveal only after settle', { phase: specSettled.phase, visible: specSettled.resultsVisibleCount });
+      ok(specSettled.cards.length === 8 && specSettled.cards.every((c) => c.name && c.badge && c.deltaText !== undefined), 'G01 spectator results: shows all 8 player results with name, win/loss and delta', specSettled.cards);
+      ok(specSettled.cards.every((c) => c.self === false), 'G01 spectator never mislabels a card as self (follow target is named in scene/readout)', specSettled.cards.map((c) => [c.playerId, c.self]));
+      ok(specSettled.panelStatus === '观战中 · 跟随 小满' && specSettled.panelFollow === 'p1', 'G01 spectator follow target stays clear after settle');
+
+      // Reconnect mid-settle: fresh scene anchors settle to server deadline (already part-way through).
+      await reset(page);
+      const gameRe = makeGame('G01', { id: 'evt-G01-reconnect', startMs: START, openMs: START + 1500, deadlineMs: START + 2000, closeMs: START + 4000, results: makeResults('G01') });
+      await update(page, gameRe, SELF, START + 2400);
+      const reMid = await g01Dom(page);
+      ok(reMid.sceneState === 'settling' && reMid.snapshot.settleStartMs === START + 2000, 'G01 reconnect mid-results catches up from server deadline', { state: reMid.sceneState, start: reMid.snapshot.settleStartMs });
+      assertG01ResultsHidden(reMid, 'G01 reconnect mid-settle');
+      await update(page, gameRe, SELF, START + 2850);
+      const reSettled = await g01Dom(page);
+      ok(reSettled.sceneState === 'settled' && reSettled.dice.map((d) => d.face).join(',') === '5,5,6', 'G01 reconnect finishes settling on authoritative faces', reSettled.dice.map((d) => d.face));
+      ok(reSettled.phase === 'results' && reSettled.resultsVisibleCount === 8, 'G01 reconnect reveals results once catch-up settle finishes');
+      // Reconnect late in results: immediately settled readable frame.
+      await reset(page);
+      await update(page, gameRe, SELF, START + 3600);
+      const reLate = await g01Dom(page);
+      ok(reLate.sceneState === 'settled' && reLate.dice.map((d) => d.face).join(',') === '5,5,6' && reLate.readoutHidden === false, 'G01 reconnect late in results shows settled 3D dice immediately', reLate.sceneState);
+      ok(reLate.phase === 'results' && reLate.resultsVisibleCount === 8 && reLate.resultsAccessibleCount === 8 && reLate.panelStatus === '本局结束', 'G01 very late reconnect reveals results immediately without an extra wait or reveal delay', { phase: reLate.phase, visible: reLate.resultsVisibleCount });
+      assertG01VisualConsistent(reLate, 'G01 reconnect late');
+
+      // Background resume / huge frame gap while rolling then results: deterministic, no stuck animation.
+      await reset(page);
+      const gameBg = makeGame('G01', { id: 'evt-G01-background', startMs: START, openMs: START + 1500, deadlineMs: START + 2000, closeMs: START + 4000 });
+      await update(page, gameBg, SELF, START + 400);
+      const bgA = await g01Dom(page);
+      await update(page, gameBg, SELF, START + 3600);
+      const bgB = await g01Dom(page);
+      assertG01VisualConsistent(bgB, 'G01 background resume rolling');
+      ok(bgB.sceneState === 'rolling' && bgB.digest !== bgA.digest && bgB.snapshot.poses.some((p, i) => Math.hypot(p.x - bgA.snapshot.poses[i].x, p.y - bgA.snapshot.poses[i].y, p.z - bgA.snapshot.poses[i].z) > 0.05), 'G01 resumes rolling naturally after a long background gap');
+      const bgRes = { ...gameBg, results: makeResults('G01') };
+      await update(page, bgRes, SELF, START + 3800);
+      const bgSettle0 = await g01Dom(page);
+      ok(bgSettle0.sceneState === 'settling' && bgSettle0.snapshot.settleStartMs === START + 3800, 'G01 late-results after resume begins settle at arrival');
+      assertG01ResultsHidden(bgSettle0, 'G01 background settle t=0');
+      await update(page, bgRes, SELF, START + 3800 + 400);
+      const bgSettleMid = await g01Dom(page);
+      assertG01VisualConsistent(bgSettleMid, 'G01 background slow frame mid-settle');
+      ok(bgSettleMid.sceneState === 'settling', 'G01 slow 400ms frame continues settle smoothly');
+      assertG01ResultsHidden(bgSettleMid, 'G01 background mid-settle');
+      await update(page, bgRes, SELF, START + 3800 + 5000);
+      const bgDone = await g01Dom(page);
+      ok(bgDone.sceneState === 'settled' && bgDone.dice.map((d) => d.face).join(',') === '5,5,6' && bgDone.readoutHidden === false, 'G01 huge frame jump lands directly on settled authoritative result');
+      ok(bgDone.phase === 'results' && bgDone.resultsVisibleCount === 8 && bgDone.resultsAccessibleCount === 8, 'G01 huge frame jump reveals all results together once settled');
+      assertResultCards(bgDone.cards, SELF, 8, 'G01 background results');
+
+      // Cancel disposes dice scene cleanly.
+      await update(page, { ...gameBg, id: 'evt-G01-cancel', cancelled: true }, SELF, START + 800);
+      const cancelledInfo = await page.evaluate(() => ({
+        title: document.querySelector('.pg-cancel-title')?.textContent,
+        scenes: document.querySelectorAll('.pg-dice-scene').length,
+        canvases: document.querySelectorAll('.pg-dice-canvas').length,
+      }));
+      ok(cancelledInfo.title === '本局已取消' && cancelledInfo.scenes === 0 && cancelledInfo.canvases === 0, 'G01 cancel replaces stage and disposes dice canvas/scene', cancelledInfo);
+      await reset(page);
+    }
+
+    console.log('\n[2b2] G01 settled frame resists server-clock RTT regression + follow-target switch');
+    {
+      await reset(page);
+      const rrGame = makeGame('G01', {
+        id: 'evt-G01-rtt-regress',
+        startMs: START,
+        openMs: START + 1500,
+        deadlineMs: START + 2000,
+        closeMs: START + 4000,
+        results: makeResults('G01'),
+      });
+      await update(page, rrGame, SELF, START + 2000);
+      const rrStart = await g01Dom(page);
+      ok(rrStart.sceneState === 'settling' && rrStart.snapshot.settleStartMs === START + 2000, 'G01 RTT regression: fresh results start settling from server deadline', { state: rrStart.sceneState, start: rrStart.snapshot.settleStartMs });
+      assertG01ResultsHidden(rrStart, 'G01 RTT regression settle start');
+      await update(page, rrGame, SELF, START + 2300);
+      const rrMid = await g01Dom(page);
+      ok(rrMid.sceneState === 'settling' && rrMid.readoutHidden === true && rrMid.dataValues === null && rrMid.dataTotal === null, 'G01 RTT regression: mid-settle still hides final values', { state: rrMid.sceneState, readout: rrMid.readoutHidden, values: rrMid.dataValues });
+      assertG01ResultsHidden(rrMid, 'G01 RTT regression mid-settle');
+      await update(page, rrGame, SELF, START + 2900);
+      await sleep(360);
+      await update(page, rrGame, SELF, START + 2900);
+      const rrSettled = await g01Dom(page);
+      ok(rrSettled.sceneState === 'settled' && rrSettled.snapshot.state === 'settled' && rrSettled.phase === 'results' && rrSettled.resultsVisibleCount === 8 && rrSettled.readoutHidden === false, 'G01 RTT regression: dice settle and reveal all results once', { state: rrSettled.sceneState, phase: rrSettled.phase, visible: rrSettled.resultsVisibleCount });
+      assertG01VisualConsistent(rrSettled, 'G01 RTT regression settled');
+      await page.evaluate(() => {
+        window.__g01RttRefs = {
+          scene: document.querySelector('.pg-dice-scene'),
+          readout: document.querySelector('.pg-dice-readout'),
+          cards: [...document.querySelectorAll('.pg-result')],
+          cardText: [...document.querySelectorAll('.pg-result')].map((c) => c.textContent),
+        };
+      });
+      const rrSettledPoses = JSON.stringify(rrSettled.snapshot.poses);
+      const rrSettledDigest = rrSettled.digest;
+      const rrSettledReadout = rrSettled.readoutText;
+      const rrSettledCards = JSON.stringify(rrSettled.cards);
+      // RTT jitter estimates server time back inside the settle window twice.
+      await update(page, rrGame, SELF, START + 2120);
+      await update(page, rrGame, SELF, START + 2250);
+      await sleep(20);
+      const rrRollback = await g01Dom(page);
+      ok(rrRollback.sceneState === 'settled' && rrRollback.snapshot.state === 'settled', 'G01 RTT regression: settled scene does not fall back to settling when server time regresses', { sceneState: rrRollback.sceneState, snapshot: rrRollback.snapshot.state });
+      assertG01VisualConsistent(rrRollback, 'G01 RTT regression rolled-back clock');
+      ok(rrRollback.digest === rrSettledDigest && JSON.stringify(rrRollback.snapshot.poses) === rrSettledPoses && rrRollback.dice.map((d) => d.face).join(',') === '5,5,6', 'G01 RTT regression: final frame and poses stay frozen', { digest: [rrRollback.digest, rrSettledDigest], posesSame: JSON.stringify(rrRollback.snapshot.poses) === rrSettledPoses });
+      ok(rrRollback.readoutHidden === false && rrRollback.readoutText === rrSettledReadout && rrRollback.dataValues === '5,5,6' && rrRollback.dataTotal === '16' && rrRollback.noteHidden === true, 'G01 RTT regression: settled readout and values stay readable', { hidden: rrRollback.readoutHidden, readout: rrRollback.readoutText, values: rrRollback.dataValues, total: rrRollback.dataTotal, note: rrRollback.noteText });
+      ok(rrRollback.phase === 'results' && rrRollback.resultsVisibleCount === 8 && rrRollback.resultsAccessibleCount === 8 && JSON.stringify(rrRollback.cards) === rrSettledCards, 'G01 RTT regression: result cards stay visible unchanged', { phase: rrRollback.phase, visible: rrRollback.resultsVisibleCount, cardsSame: JSON.stringify(rrRollback.cards) === rrSettledCards });
+      const rrIdentity = await page.evaluate(() => {
+        const refs = window.__g01RttRefs;
+        const cards = [...document.querySelectorAll('.pg-result')];
+        return {
+          sameScene: document.querySelector('.pg-dice-scene') === refs.scene,
+          sameReadout: document.querySelector('.pg-dice-readout') === refs.readout,
+          sameCards: cards.length === refs.cards.length && cards.every((c, i) => c === refs.cards[i]),
+          cardsConnected: refs.cards.every((c) => c.isConnected),
+          cardText: cards.map((c) => c.textContent),
+          refCardText: refs.cardText,
+        };
+      });
+      ok(rrIdentity.sameScene && rrIdentity.sameReadout && rrIdentity.sameCards && rrIdentity.cardsConnected && JSON.stringify(rrIdentity.cardText) === JSON.stringify(rrIdentity.refCardText), 'G01 RTT regression: scene, readout and result cards are not destroyed or recreated', rrIdentity);
+
+      // A genuinely new round still resets after the settled lock.
+      const rrNext = makeGame('G01', { id: 'evt-G01-rtt-next', startMs: START, openMs: START + 1500, deadlineMs: START + 2000, closeMs: START + 4000 });
+      await update(page, rrNext, SELF, START + 100);
+      const rrNextRoll = await g01Dom(page);
+      ok(rrNextRoll.snapshot.gameId === 'evt-G01-rtt-next' && rrNextRoll.sceneState === 'rolling' && rrNextRoll.readoutHidden === true && rrNextRoll.dataValues === null && rrNextRoll.dataTotal === null && rrNextRoll.follow === null, 'G01 new round clears the previous settled lock/readout', { gameId: rrNextRoll.snapshot.gameId, state: rrNextRoll.sceneState, values: rrNextRoll.dataValues });
+      assertG01VisualConsistent(rrNextRoll, 'G01 new round after RTT regression');
+
+      // Switching a watched target while live-rolling was seen restarts settle for the new target.
+      await reset(page);
+      const switchBase = makeGame('G01', { id: 'evt-G01-follow-switch', startMs: START, openMs: START + 1500, deadlineMs: START + 2000, closeMs: START + 4000 });
+      const switchResults = { ...switchBase, results: makeResults('G01') };
+      await update(page, switchBase, 'spectator-x', START + 300);
+      await update(page, switchBase, 'spectator-x', START + 1800);
+      await update(page, switchResults, 'spectator-x', START + 2000);
+      await update(page, switchResults, 'spectator-x', START + 2900);
+      const p1Settled = await g01Dom(page);
+      ok(p1Settled.sceneState === 'settled' && p1Settled.follow === 'p1' && p1Settled.followSelf === 'false' && p1Settled.dataTotal === '17' && p1Settled.phase === 'results', 'G01 follow-target switch: spectator settles on followed p1 first', { state: p1Settled.sceneState, follow: p1Settled.follow, total: p1Settled.dataTotal });
+      await update(page, switchResults, 'p2', START + 2950);
+      const switched = await g01Dom(page);
+      ok(switched.sceneState === 'settling' && switched.snapshot.state === 'settling' && switched.snapshot.target?.playerId === 'p2' && switched.follow === 'p2' && switched.followSelf === 'true' && switched.snapshot.settleStartMs === START + 2950, 'G01 follow-target switch: new target starts its own settle instead of reusing p1 final frame', { state: switched.sceneState, target: switched.snapshot.target, follow: switched.follow, followSelf: switched.followSelf, settleStart: switched.snapshot.settleStartMs });
+      assertG01ResultsHidden(switched, 'G01 follow-target switch settling');
+      ok(switched.readoutHidden === true && switched.dataValues === null && switched.dataTotal === null && switched.noteHidden === false, 'G01 follow-target switch: old readout is cleared and final values are not revealed early', { readout: switched.readoutHidden, values: switched.dataValues, total: switched.dataTotal, note: switched.noteText });
+      await update(page, switchResults, 'p2', START + 3850);
+      await sleep(360);
+      await update(page, switchResults, 'p2', START + 3850);
+      const p2Settled = await g01Dom(page);
+      ok(p2Settled.sceneState === 'settled' && p2Settled.dice.map((d) => d.face).join(',') === '3,4,2' && p2Settled.dataValues === '3,4,2' && p2Settled.dataTotal === '9' && p2Settled.readoutHidden === false && p2Settled.readoutText.includes('你的点数') && p2Settled.phase === 'results' && p2Settled.resultsVisibleCount === 8, 'G01 follow-target switch: new target settles on its own dice and then reveals results', { state: p2Settled.sceneState, faces: p2Settled.dice.map((d) => d.face), values: p2Settled.dataValues, total: p2Settled.dataTotal, readout: p2Settled.readoutText, phase: p2Settled.phase });
+      assertG01VisualConsistent(p2Settled, 'G01 follow-target switch settled');
+      const p2Poses = JSON.stringify(p2Settled.snapshot.poses);
+      const p2Readout = p2Settled.readoutText;
+      await update(page, switchResults, 'p2', START + 3050);
+      await update(page, switchResults, 'p2', START + 3150);
+      const p2Rollback = await g01Dom(page);
+      ok(p2Rollback.sceneState === 'settled' && p2Rollback.follow === 'p2' && p2Rollback.dataValues === '3,4,2' && p2Rollback.dataTotal === '9' && JSON.stringify(p2Rollback.snapshot.poses) === p2Poses && p2Rollback.readoutText === p2Readout && p2Rollback.phase === 'results' && p2Rollback.resultsVisibleCount === 8, 'G01 follow-target switch: new target also resists later clock regression', { state: p2Rollback.sceneState, follow: p2Rollback.follow, values: p2Rollback.dataValues, total: p2Rollback.dataTotal, readout: p2Rollback.readoutText });
+      await reset(page);
+    }
+
+    console.log('\n[2c] G01 prefers-reduced-motion: gentler 3D motion, fast settle, low-motion CSS');
+    {
+      const { context: rmContext, page: rmPage, errors: rmErrors } = await openPage({ width: 1280, height: 800 }, { dpr: 1, reducedMotion: 'reduce' });
+      try {
+        const rmGame = makeGame('G01', { id: 'evt-G01-reduced', startMs: START, openMs: START + 1500, deadlineMs: START + 2000, closeMs: START + 4000 });
+        await update(rmPage, rmGame, SELF, START + 100);
+        const r0 = await g01Dom(rmPage);
+        assertG01VisualConsistent(r0, 'G01 reduced rolling t=100');
+        ok(r0.reducedMotion === 'true' && r0.snapshot.reducedMotion === true && r0.sceneState === 'rolling', 'G01 reduced-motion preference is detected by the 3D scene');
+        await update(rmPage, rmGame, SELF, START + 800);
+        const r1 = await g01Dom(rmPage);
+        assertG01VisualConsistent(r1, 'G01 reduced rolling t=800');
+        ok(r1.sceneState === 'rolling' && r1.digest !== r0.digest, 'G01 reduced motion still gently moves real 3D dice before reveal');
+        ok(r1.dice.every((d, i) => Math.hypot(d.x - r0.dice[i].x, d.z - r0.dice[i].z) < 0.8), 'G01 reduced motion keeps rolling displacement calm instead of flinging dice');
+        await update(rmPage, { ...rmGame, results: makeResults('G01') }, SELF, START + 2000);
+        const rs0 = await g01Dom(rmPage);
+        ok(rs0.sceneState === 'settling' && rs0.snapshot.settleDurationMs <= 500, 'G01 reduced settle uses shorter duration <=500ms', rs0.snapshot.settleDurationMs);
+        assertG01ResultsHidden(rs0, 'G01 reduced settle t=0');
+        await update(rmPage, { ...rmGame, results: makeResults('G01') }, SELF, START + 2000 + 420);
+        const rs1 = await g01Dom(rmPage);
+        assertG01VisualConsistent(rs1, 'G01 reduced settled');
+        ok(rs1.sceneState === 'settled' && rs1.dice.map((d) => d.face).join(',') === '5,5,6' && rs1.readoutHidden === false, 'G01 reduced motion settles quickly on authoritative faces 5,5,6');
+        ok(rs1.phase === 'results' && rs1.resultsVisibleCount === 8 && rs1.resultsAccessibleCount === 8, 'G01 reduced motion still reveals all results once settled');
+        await sleep(360);
+        await update(rmPage, { ...rmGame, results: makeResults('G01') }, SELF, START + 2000 + 420);
+        const rsStable = await g01Dom(rmPage);
+        const rsPoses = JSON.stringify(rsStable.snapshot.poses);
+        const rsDigest = rsStable.digest;
+        const rsReadout = rsStable.readoutText;
+        await rmPage.evaluate(() => {
+          window.__g01ReducedRefs = {
+            scene: document.querySelector('.pg-dice-scene'),
+            readout: document.querySelector('.pg-dice-readout'),
+            cards: [...document.querySelectorAll('.pg-result')],
+          };
+        });
+        await update(rmPage, { ...rmGame, results: makeResults('G01') }, SELF, START + 2000 + 60);
+        await update(rmPage, { ...rmGame, results: makeResults('G01') }, SELF, START + 2000 + 120);
+        const rsAfterRegress = await g01Dom(rmPage);
+        ok(rsAfterRegress.sceneState === 'settled' && rsAfterRegress.snapshot.state === 'settled' && JSON.stringify(rsAfterRegress.snapshot.poses) === rsPoses && rsAfterRegress.digest === rsDigest && rsAfterRegress.readoutHidden === false && rsAfterRegress.readoutText === rsReadout && rsAfterRegress.dataValues === '5,5,6' && rsAfterRegress.dataTotal === '16', 'G01 reduced settled frame/readout stays fixed when server time regresses', { state: rsAfterRegress.sceneState, posesSame: JSON.stringify(rsAfterRegress.snapshot.poses) === rsPoses, digestSame: rsAfterRegress.digest === rsDigest, readout: rsAfterRegress.readoutText });
+        ok(rsAfterRegress.phase === 'results' && rsAfterRegress.resultsVisibleCount === 8 && rsAfterRegress.resultsAccessibleCount === 8, 'G01 reduced settled results stay revealed on clock regression', { phase: rsAfterRegress.phase, visible: rsAfterRegress.resultsVisibleCount });
+        const rsIdentity = await rmPage.evaluate(() => {
+          const refs = window.__g01ReducedRefs;
+          const cards = [...document.querySelectorAll('.pg-result')];
+          return {
+            sameScene: document.querySelector('.pg-dice-scene') === refs.scene,
+            sameReadout: document.querySelector('.pg-dice-readout') === refs.readout,
+            sameCards: cards.length === refs.cards.length && cards.every((c, i) => c === refs.cards[i]),
+          };
+        });
+        ok(rsIdentity.sameScene && rsIdentity.sameReadout && rsIdentity.sameCards, 'G01 reduced settled scene/readout/cards are not recreated on clock regression', rsIdentity);
+        const css = await rmPage.evaluate(() => ({
+          readoutAnim: getComputedStyle(document.querySelector('.pg-dice-readout')).animationName,
+          panelAnim: getComputedStyle(document.querySelector('.pg-panel')).animationName,
+          layerAnim: getComputedStyle(document.querySelector('.party-game-layer')).animationName,
+        }));
+        ok(css.readoutAnim === 'none' && css.panelAnim === 'none' && css.layerAnim === 'none', 'G01 reduced motion disables CSS entrance/pop animations', css);
+        ok(rmErrors.length === 0, 'G01 reduced-motion flow has no page/console errors', rmErrors.slice(0, 5));
+      } finally {
+        await rmContext.close();
+      }
     }
 
     console.log('\n[3] G02: pre/open gating, send exactly once, server locked ack, results, no self-close');
@@ -983,6 +1472,7 @@ try {
       hasTouch: layout.touch,
       isMobile: layout.mobile,
     });
+    const G01_TIMING = { openMs: START + 1500, deadlineMs: START + 2000, closeMs: START + 4000 };
     const scenarios = [
       { label: 'G02-open', game: makeGame('G02'), now: START + 3000 },
       { label: 'G05-open', game: makeGame('G05', { question: { items: ['路灯', '邮筒', '', '消防栓', '电话亭', '垃圾桶'] } }), now: START + 3000 },
@@ -994,7 +1484,9 @@ try {
       { label: 'G11-open', game: makeGame('G11'), now: START + 3000 },
       { label: 'G12-open', game: makeGame('G12'), now: START + 3000 },
       { label: 'G02-results', game: { ...makeGame('G02'), results: makeResults('G02', 'A'), answer: 'A' }, now: DEADLINE + 100 },
-      { label: 'G01-results', game: { ...makeGame('G01'), results: makeResults('G01') }, now: START + 2000 },
+      { label: 'G01-results', game: { ...makeGame('G01', G01_TIMING), results: makeResults('G01') }, now: START + 2000 },
+      { label: 'G01-settled', game: { ...makeGame('G01', G01_TIMING), results: makeResults('G01') }, now: START + 2850 },
+      { label: 'G01-rolling', game: makeGame('G01', G01_TIMING), now: START + 560 },
       { label: 'G08-results', game: { ...makeGame('G08'), results: makeResults('G08'), answer: 'B' }, now: DEADLINE + 100 },
       { label: 'G02-cancelled', game: { ...makeGame('G02'), cancelled: true }, now: START + 3000 },
     ];
@@ -1020,12 +1512,21 @@ try {
           const r = c.getBoundingClientRect();
           return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
         });
+        const visibleCards = [...document.querySelectorAll('.pg-result')].filter((c) => {
+          const cs = getComputedStyle(c);
+          if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+          if (c.closest('[hidden], [aria-hidden="true"]')) return false;
+          const r = c.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        }).length;
         return {
           viewport: { width: innerWidth, height: innerHeight },
           docScrollW: document.documentElement.scrollWidth,
           layerDisplay: getComputedStyle(layer).display,
           panel: pr,
           stage: sr,
+          visibleCards,
+          showcase: Boolean(document.querySelector('.pg-dice-showcase')),
           stageScrollW: stage.scrollWidth,
           stageClientW: stage.clientWidth,
           stageScrollH: stage.scrollHeight,
@@ -1039,6 +1540,12 @@ try {
         };
       });
       ok(geo.layerDisplay !== 'none', `${layout.name} ${sc.label}: overlay visible`);
+      if (sc.label === 'G01-results') {
+        ok(geo.visibleCards === 0 && !geo.showcase, `${layout.name} ${sc.label}: settling frame keeps results hidden`, { cards: geo.visibleCards, showcase: geo.showcase });
+      }
+      if (sc.label === 'G01-settled') {
+        ok(geo.visibleCards === 8 && geo.showcase, `${layout.name} ${sc.label}: settled frame reveals all 8 results`, { cards: geo.visibleCards, showcase: geo.showcase });
+      }
       ok(geo.panel.left >= -1 && geo.panel.top >= -1 && geo.panel.right <= geo.viewport.width + 1 && geo.panel.bottom <= geo.viewport.height + 1, `${layout.name} ${sc.label}: panel fits inside viewport`, geo.panel);
       ok(geo.docScrollW <= geo.viewport.width && geo.panelScrollW <= geo.panelClientW + 1 && geo.stageScrollW <= geo.stageClientW + 1, `${layout.name} ${sc.label}: no horizontal overflow`, { doc: geo.docScrollW, panel: [geo.panelScrollW, geo.panelClientW], stage: [geo.stageScrollW, geo.stageClientW] });
       ok(geo.stageScrollH <= geo.stageClientH + 2, `${layout.name} ${sc.label}: content fits without hidden vertical scrolling`, { scrollH: geo.stageScrollH, clientH: geo.stageClientH });
@@ -1049,7 +1556,7 @@ try {
       for (const c of geo.cards) {
         ok(c.left >= -1 && c.right <= geo.viewport.width + 1 && c.top >= -1 && c.bottom <= geo.viewport.height + 1, `${layout.name} ${sc.label}: result card inside viewport`, c);
       }
-      if (layout.name === 'portrait-390x844' && ['G02-open', 'G06-open', 'G08-open', 'G12-open', 'G02-results', 'G01-results'].includes(sc.label)) {
+      if (layout.name === 'portrait-390x844' && ['G02-open', 'G06-open', 'G08-open', 'G12-open', 'G02-results', 'G01-results', 'G01-settled', 'G01-rolling'].includes(sc.label)) {
         await screenshot(page, `${layout.name}-${sc.label}.png`);
       }
       if (layout.name === 'landscape-844x390' && ['G02-open', 'G06-open', 'G12-open', 'G02-results'].includes(sc.label)) {

@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { GeoBag, VERTEX_MAT } from './geom';
 import { tileTexture, signTexture } from './textures';
-import { BLOCKS, BOUNDARY_WALL, OUTER_PARK_GROUND, OUTER_PARK_PATHS, PARK_POND, PLAY_BOUNDS, ROADS_X, ROADS_Z, VIEW_WORLD, type BlockDef } from '../sim/layout';
+import { BLOCKS, BOUNDARY_WALL, OUTER_PARK_GROUND, OUTER_PARK_PATHS, PLAY_BOUNDS, ROADS_X, ROADS_Z, VIEW_WORLD, type BlockDef } from '../sim/layout';
 import { MAP_ZONE_RECTS, zoneHash, zonePointInRect, type ZoneRect } from '../sim/zones';
 import type { MapLayout } from '../sim/types';
 
@@ -209,7 +209,7 @@ function buildInnerSurface(block: BlockDef, parent: THREE.Group, grassMat: THREE
   }
 }
 
-function buildBlockDetails(block: BlockDef, parent: THREE.Group, bag: GeoBag, deco: GeoBag): void {
+function buildBlockDetails(block: BlockDef, parent: THREE.Group, bag: GeoBag): void {
   const cx = (block.x0 + block.x1) / 2;
   const cz = (block.z0 + block.z1) / 2;
   if (block.theme === 'park') {
@@ -226,21 +226,12 @@ function buildBlockDetails(block: BlockDef, parent: THREE.Group, bag: GeoBag, de
     for (let i = 0; i < 4; i++) {
       bag.cyl(0.34, 0.38, 0.035, '#fff0d4', hx + 2.2 + i * 1.15, 0.2, -33.0 - i * 0.42, { seg: 12 });
     }
-    // tiny flower patches
-    const flowerCols = ['#ff8fb1', '#ffe066', '#fff7ec', '#b79cff'];
-    for (let i = 0; i < 14; i++) {
-      const a = i * 2.13;
-      const r = 2.3 + (i % 4) * 1.15;
-      const fx = cx + Math.cos(a) * r * 1.45;
-      const fz = cz + Math.sin(a) * r * 0.9;
-      if (Math.abs(fx - hx) < 6.0 && Math.abs(fz - hz) < 6.0) continue;
-      if (Math.hypot(fx - PARK_POND.x, fz - PARK_POND.z) < PARK_POND.r + 0.35) continue;
-      deco.sphere(0.11, flowerCols[i % flowerCols.length], fx, 0.3, fz, { detail: 0 });
-      deco.sphere(0.08, '#4fbf77', fx + 0.14, 0.25, fz + 0.08, { detail: 0 });
-    }
+    // Park flower clumps, grass daisies and sweet-plaza candy stones are real
+    // individual props emitted by mapgen/smallProps and rendered by props.ts.
   }
   if (block.theme === 'sweet') {
-    // Sweets plaza: big round carpet + candy pebbles around the block centre (cupcake tower site)
+    // Sweets plaza: big round carpet around the block centre (cupcake tower site).
+    // Candy stones around the ring are individual props from mapgen/smallProps.
     const tx = cx;
     const tz = cz;
     bag.cyl(6.4, 6.5, 0.035, '#ffd9da', tx, 0.196, tz, { seg: 44 });
@@ -248,25 +239,6 @@ function buildBlockDetails(block: BlockDef, parent: THREE.Group, bag: GeoBag, de
     bag.torus(6.42, 0.15, '#ff9db5', tx, 0.222, tz, { rx: Math.PI / 2, tubular: 56, radial: 8 });
     bag.torus(5.68, 0.075, '#5fd8d2', tx, 0.235, tz, { rx: Math.PI / 2, tubular: 52, radial: 6 });
     bag.torus(4.95, 0.05, '#ffd166', tx, 0.24, tz, { rx: Math.PI / 2, tubular: 48, radial: 6 });
-    const candy = ['#ff8fb1', '#5fd8d2', '#ffd166', '#b79cff', '#74dcc0', '#ff9f6e'];
-    for (let i = 0; i < 18; i++) {
-      const a = (i / 18) * Math.PI * 2 + 0.12;
-      const r = 7.15 + (i % 2) * 0.32;
-      const x = tx + Math.cos(a) * r;
-      const z = tz + Math.sin(a) * r;
-      // keep the entrance lanes clear
-      if (Math.abs(x - tx) < 1.6 || Math.abs(z - tz) < 1.6) continue;
-      bag.sphere(0.15, candy[i % candy.length], x, 0.26, z, { detail: 1, sy: 0.75 });
-    }
-  }
-  if (block.theme === 'grass') {
-    // scattered tiny daisies
-    const cols = ['#fff7ec', '#ffe37a', '#ffb1c8'];
-    for (let i = 0; i < 16; i++) {
-      const fx = block.x0 + 1.8 + ((i * 37 + block.x0 * 7) % 1000) / 1000 * (block.x1 - block.x0 - 3.6);
-      const fz = block.z0 + 1.8 + ((i * 61 + block.z0 * 11 + 300) % 1000) / 1000 * (block.z1 - block.z0 - 3.6);
-      deco.sphere(0.07, cols[i % cols.length], fx, 0.23, fz, { detail: 0 });
-    }
   }
 }
 
@@ -816,6 +788,8 @@ export function createBaseWorld(): BaseWorldHandle {
     // building ground pads so houses sit on tidy lots rather than raw grass
     const pads = new GeoBag();
     for (const def of layout.entities) {
+      // Rebuilt replacements sit on their source building's existing pad: no duplicate pad mesh.
+      if (def.id.startsWith('rebuild_')) continue;
       if (def.kind === 'house' || def.kind === 'building' || def.kind === 'tall') {
         pads.rbox((def.w ?? 4) + 1.05, 0.026, (def.d ?? 4) + 1.05, 0.28, '#ffeacb', def.x, 0.178, def.z);
       }
@@ -824,18 +798,15 @@ export function createBaseWorld(): BaseWorldHandle {
     padsMesh.receiveShadow = true;
     blocksLayer.add(padsMesh);
 
-    // block decor: park hub/pond (B1), sweet plaza rings, grass daisies
+    // block decor: park hub/pond (B1), sweet plaza rings
     const blockBag = new GeoBag();
-    const daisyBag = new GeoBag();
     for (const b of BLOCKS) {
       const theme = layout.blockThemes[b.id] ?? b.theme;
-      buildBlockDetails({ ...b, theme }, blocksLayer, blockBag, daisyBag);
+      buildBlockDetails({ ...b, theme }, blocksLayer, blockBag);
     }
     const detailsMesh = blockBag.build(VERTEX_MAT);
     detailsMesh.receiveShadow = true;
     blocksLayer.add(detailsMesh);
-    const daisyMesh = daisyBag.build(VERTEX_MAT);
-    blocksLayer.add(daisyMesh);
     buildZoneGround(layout, blocksLayer);
   };
 
@@ -985,20 +956,8 @@ export function createBaseWorld(): BaseWorldHandle {
       const sa = Math.sin(a);
       pier.box(0.14, 0.02, p.r - 1.25, '#e6d4b8', p.x + ca * ((p.r + 1.1) / 2), p.y + 0.062, p.z + sa * ((p.r + 1.1) / 2), { ry: -a + Math.PI / 2 });
     }
-    // mooring bollards around the seaward rim
-    for (let i = 0; i < 7; i++) {
-      const a = -1.25 + i * 0.42;
-      const bx = p.x + Math.cos(a) * (p.r - 0.45);
-      const bz = p.z + Math.sin(a) * (p.r - 0.45);
-      pier.cyl(0.17, 0.21, 0.55, '#334f86', bx, p.y + 0.27, bz, { seg: 10 });
-      pier.sphere(0.2, '#334f86', bx, p.y + 0.56, bz, { detail: 1 });
-      pier.torus(0.2, 0.055, '#ffd166', bx, p.y + 0.43, bz, { rx: Math.PI / 2, tubular: 16, radial: 6 });
-    }
-    // stone edge posts near the walkway
-    for (const s of [-1, 1]) {
-      pier.cyl(0.3, 0.36, 0.62, '#fff0d8', p.x - 4.9, p.y + 0.31, p.z + s * 1.9, { seg: 12 });
-      pier.sphere(0.28, '#ff8b72', p.x - 4.9, p.y + 0.72, p.z + s * 1.9, { detail: 1 });
-    }
+    // All mooring bollards and stone edge posts are individual swallowable props
+    // (mapgen/smallProps -> pier_bollard / pier_post), with no static duplicates.
     const pierMesh = pier.build(VERTEX_MAT);
     pierMesh.receiveShadow = true;
     pierMesh.castShadow = true;
@@ -1006,31 +965,9 @@ export function createBaseWorld(): BaseWorldHandle {
   }
 
   // -------------------------------------------------------------------------
-  // Beach props fixed to the scenery: buoys, grass tufts, starfish, shells
+  // Beach shells / grass tufts / starfish are individual swallowable props
+  // (mapgen/smallProps -> props.ts), no longer baked into the sand mesh.
   // -------------------------------------------------------------------------
-  const sandDeco = new GeoBag();
-  for (let i = 0; i < 42; i++) {
-    const z = -55 + ((i * 97) % 111);
-    const x = 70.0 + ((i * 53) % 90) / 10;
-    if (x > beach.x1 - 0.35 || Math.abs(z) > beach.z1 - 1) continue;
-    if (Math.hypot(x - 72, z - 35.2) < 6.6) continue;
-    const tuft = i % 4 === 0;
-    if (tuft) {
-      for (let k = -1; k <= 1; k++) {
-        sandDeco.cone(0.08, 0.42, '#78c96f', x + k * 0.12, 0.25, z + (k % 2) * 0.06, { rz: k * 0.24, seg: 5 });
-      }
-    } else {
-      sandDeco.sphere(0.07, i % 2 === 0 ? '#ffb1c8' : '#fff6e8', x, 0.13, z, { detail: 0 });
-    }
-  }
-  // starfish
-  for (const [x, z] of [[74.8, -8], [73.2, 24.5], [74.8, 44.8]] as Array<[number, number]>) {
-    sandDeco.cyl(0.22, 0.24, 0.06, '#ff8c69', x, 0.09, z, { seg: 10 });
-    sandDeco.sphere(0.1, '#ffb38f', x, 0.13, z, { detail: 0 });
-  }
-  const sandDecoMesh = sandDeco.build(VERTEX_MAT);
-  sandDecoMesh.receiveShadow = true;
-  group.add(sandDecoMesh);
 
   // -------------------------------------------------------------------------
   // Moving boats & gulls = living backdrop
@@ -1092,16 +1029,8 @@ export function createBaseWorld(): BaseWorldHandle {
     });
   }
 
-  // boardwalk flower boxes / rail posts for visual rhythm (non-eatable tiny decor)
-  const tinyDecor = new GeoBag();
-  for (let z = -50; z <= 50; z += 10) {
-    if (Math.abs(z - 35.2) < 8.5) continue;
-    tinyDecor.cyl(0.11, 0.13, 0.55, '#fff1da', 59.2, 0.4, z, { seg: 8 });
-    tinyDecor.sphere(0.17, '#ffe066', 59.2, 0.72, z, { detail: 1 });
-  }
-  const tinyMesh = tinyDecor.build(VERTEX_MAT);
-  tinyMesh.castShadow = true;
-  group.add(tinyMesh);
+  // Boardwalk miniature lamp-posts are individual swallowable props now
+  // (mapgen/smallProps -> boardwalk_post), not part of the static base mesh.
   void boardDeck;
   void signTexture;
 

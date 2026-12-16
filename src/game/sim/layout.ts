@@ -188,8 +188,8 @@ export const ROAD_END_PLANTERS: readonly RoadEndPlanterSpec[] = (() => {
 })();
 
 /** Shared gameplay metadata for each road-end long planter (single source for mapgen + validation). */
-export const ROAD_END_PLANTER_SIZE = 1.45;
-export const ROAD_END_PLANTER_SCORE = 120;
+export const ROAD_END_PLANTER_SIZE = 1.0;
+export const ROAD_END_PLANTER_SCORE = 50;
 export const ROAD_END_PLANTER_SOLID_R = 0.85;
 
 export const PIER_CENTER = { x: 72, z: 35.2, r: 5.8 };

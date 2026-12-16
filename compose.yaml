@@ -1,6 +1,7 @@
 # 黑洞大冒险 · 好友对战单容器示例
 # 生产：同源 HTTP（静态 dist + /healthz）与 /ws 都在 8080；WSS 由外层反向代理终止 TLS。
 # 房间只保存在进程内存中：请保持单副本运行；重启会丢失进行中的房间（客户端提示房间已结束并回大厅）。
+# 多人平衡记录写入命名卷 balance-records（/data/balance-records）：普通容器重建/删除不会清空历史记录。
 
 services:
   game:
@@ -17,6 +18,9 @@ services:
       MAX_CONNECTIONS: "1000"
       HEARTBEAT_INTERVAL_MS: "15000"
       ENDED_TTL_MS: "600000"
+      BALANCE_RECORD_DIR: "/data/balance-records"
+    volumes:
+      - balance-records:/data/balance-records
     restart: unless-stopped
     init: true
     stop_grace_period: 10s
@@ -26,3 +30,6 @@ services:
       timeout: 3s
       retries: 3
       start_period: 5s
+
+volumes:
+  balance-records:

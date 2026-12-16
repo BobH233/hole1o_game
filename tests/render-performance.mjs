@@ -355,6 +355,39 @@ try {
           entities[id] = { ...entities[id], ...patch };
         };
         const near = (a, b, eps) => Math.abs(a - b) <= eps;
+        const auditDefinitionViews = (defsList, viewIds) => {
+          const expected = [];
+          const skippedInactiveRebuild = [];
+          const hiddenOrdinary = [];
+          for (const d of defsList) {
+            const rebuild = d.id.startsWith('rebuild_');
+            const active = Boolean(d.active);
+            if (rebuild && !active) skippedInactiveRebuild.push(d.id);
+            else expected.push(d.id);
+            if (!rebuild && !active) hiddenOrdinary.push(d.id);
+          }
+          expected.sort();
+          skippedInactiveRebuild.sort();
+          hiddenOrdinary.sort();
+          const actual = viewIds.slice().sort();
+          const expectedSet = new Set(expected);
+          const actualSet = new Set(actual);
+          return {
+            expectedCount: expected.length,
+            actualCount: actual.length,
+            expected,
+            actual,
+            skippedInactiveRebuild,
+            hiddenOrdinaryCount: hiddenOrdinary.length,
+            missing: expected.filter((id) => !actualSet.has(id)),
+            extra: actual.filter((id) => !expectedSet.has(id)),
+            skippedWithViews: skippedInactiveRebuild.filter((id) => actualSet.has(id)),
+            hiddenOrdinaryMissing: hiddenOrdinary.filter((id) => !actualSet.has(id)),
+            uniqueActual: actualSet.size === actual.length,
+            exact: actual.length === expected.length && actual.every((id, i) => id === expected[i]),
+          };
+        };
+        const defsWithState = (state) => layout.entities.map((d) => ({ id: d.id, active: Boolean(state.entities[d.id]?.active) }));
         const poseOf = (view) => ({
           visible: view.group.visible,
           x: view.group.position.x,
@@ -808,6 +841,7 @@ try {
         renderer.sync(onlineB, [], DT, DT); // triggers loadRound(onlineB) for new roundId
         syncFrames(onlineB, 4);
         const auditAfterNewRound = renderer.getDebugAudit();
+        const roundBViewAudit = auditDefinitionViews(defsWithState(onlineB), auditAfterNewRound.viewIds);
         const roundB = {
           prop: poseOf(renderer.views.get(defs.prop.id)),
           dropVisible: renderer.views.get(defs.drop.id).group.visible,
@@ -819,6 +853,7 @@ try {
             auditBeforeNewRound.objectsChildren === auditAfterNewRound.objectsChildren,
           viewCount: auditAfterNewRound.viewIds.length,
           entityCount: layout.entities.length,
+          viewAudit: roundBViewAudit,
         };
         // Menu / ready phase.
         const menuEnts = cloneEntities();
@@ -900,6 +935,8 @@ try {
         };
 
         // ---- G. visual / quality configuration preserved ------------------------------
+        const visualDebugAudit = renderer.getDebugAudit();
+        const visualViewAudit = auditDefinitionViews(defsWithState(projState), visualDebugAudit.viewIds);
         const visual = {
           shadowMapEnabled: renderer.renderer.shadowMap.enabled,
           sunCastShadow: renderer.sun.castShadow,
@@ -910,9 +947,10 @@ try {
           cameraFov: camera.fov,
           cameraNear: camera.near,
           cameraFar: camera.far,
-          objectsChildren: renderer.getDebugAudit().objectsChildren,
+          objectsChildren: visualDebugAudit.objectsChildren,
           entityCount: layout.entities.length,
           pickupCount: layout.pickups.length,
+          viewAudit: visualViewAudit,
         };
 
         return {
@@ -1012,8 +1050,16 @@ try {
         om.roundB.houseOccluded === false &&
         om.roundB.anyOccluded === false &&
         om.roundB.auditStable &&
-        om.roundB.viewCount === om.roundB.entityCount,
-      'online rematch/new layout object + new roundId rebuilds round views with poses reset and no leaked fades',
+        om.roundB.viewCount === om.roundB.viewAudit.expectedCount &&
+        om.roundB.viewAudit.exact &&
+        om.roundB.viewAudit.uniqueActual &&
+        om.roundB.viewAudit.missing.length === 0 &&
+        om.roundB.viewAudit.extra.length === 0 &&
+        om.roundB.viewAudit.skippedInactiveRebuild.length > 0 &&
+        om.roundB.viewAudit.skippedWithViews.length === 0 &&
+        om.roundB.viewAudit.hiddenOrdinaryMissing.length === 0 &&
+        om.roundB.viewAudit.expectedCount + om.roundB.viewAudit.skippedInactiveRebuild.length === om.roundB.entityCount,
+      'online rematch/new layout object + new roundId rebuilds exact views for all non-skipped definitions with poses reset and no leaked fades',
       om.roundB,
     );
     ok(
@@ -1039,8 +1085,16 @@ try {
         reg.visual.toneMapping === 7 /* NeutralToneMapping */ &&
         reg.visual.bgHex !== null &&
         reg.visual.cameraFov === 36 &&
-        reg.visual.objectsChildren === reg.visual.entityCount + reg.visual.pickupCount + 1,
-      'high-quality shadows, tone mapping, background and scene graph child count preserved',
+        reg.visual.viewAudit.exact &&
+        reg.visual.viewAudit.uniqueActual &&
+        reg.visual.viewAudit.missing.length === 0 &&
+        reg.visual.viewAudit.extra.length === 0 &&
+        reg.visual.viewAudit.skippedInactiveRebuild.length > 0 &&
+        reg.visual.viewAudit.skippedWithViews.length === 0 &&
+        reg.visual.viewAudit.hiddenOrdinaryMissing.length === 0 &&
+        reg.visual.viewAudit.expectedCount + reg.visual.viewAudit.skippedInactiveRebuild.length === reg.visual.entityCount &&
+        reg.visual.objectsChildren === reg.visual.viewAudit.expectedCount + reg.visual.pickupCount + 1,
+      'high-quality shadows, tone mapping, background and scene graph child count preserved for exact visible-definition views',
       reg.visual,
     );
 

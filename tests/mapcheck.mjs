@@ -220,6 +220,130 @@ function runAiGrowthInPage(args) {
   };
 }
 
+function installRoundSceneAudit() {
+  window.__mapcheckAuditRoundScene = () => {
+    const g = window.__game;
+    const L = g.sim.layout;
+    const S = g.sim.state;
+    const audit = g.renderer.getDebugAudit();
+    const inactiveRebuildIds = [];
+    const inactiveOrdinaryIds = [];
+    const expectedViewIds = [];
+    const missingEntityStateIds = [];
+    for (const def of L.entities) {
+      const st = S.entities[def.id];
+      if (!st) missingEntityStateIds.push(def.id);
+      const active = Boolean(st && st.active);
+      const isRebuild = def.id.startsWith('rebuild_');
+      if (isRebuild && !active) inactiveRebuildIds.push(def.id);
+      else expectedViewIds.push(def.id);
+      if (!isRebuild && !active) inactiveOrdinaryIds.push(def.id);
+    }
+    expectedViewIds.sort();
+    inactiveRebuildIds.sort();
+    inactiveOrdinaryIds.sort();
+    missingEntityStateIds.sort();
+    const expectedPickupIds = L.pickups.map((p) => p.id).sort();
+    const actualViewIds = audit.viewIds.slice().sort();
+    const actualPickupIds = audit.pickupIds.slice().sort();
+    const expectedSet = new Set(expectedViewIds);
+    const actualSet = new Set(actualViewIds);
+    const expectedPickupSet = new Set(expectedPickupIds);
+    const missingViewIds = expectedViewIds.filter((id) => !actualSet.has(id));
+    const extraViewIds = actualViewIds.filter((id) => !expectedSet.has(id));
+    const duplicateViewIds = [...new Set(actualViewIds.filter((id, i) => actualViewIds.indexOf(id) !== i))];
+    const missingInactiveOrdinaryIds = inactiveOrdinaryIds.filter((id) => !actualSet.has(id));
+    const staleInactiveRebuildViewIds = inactiveRebuildIds.filter((id) => actualSet.has(id));
+    const missingPickupIds = expectedPickupIds.filter((id) => !actualPickupIds.includes(id));
+    const extraPickupIds = actualPickupIds.filter((id) => !expectedPickupSet.has(id));
+    const duplicatePickupIds = [...new Set(actualPickupIds.filter((id, i) => actualPickupIds.indexOf(id) !== i))];
+
+    const entityGroupCounts = {};
+    const pickupGroupCounts = {};
+    const otherChildren = [];
+    for (const child of g.renderer.objectsLayer.children) {
+      const name = typeof child?.name === 'string' ? child.name : '';
+      if (name.startsWith('entity:')) {
+        const id = name.slice('entity:'.length);
+        entityGroupCounts[id] = (entityGroupCounts[id] || 0) + 1;
+      } else if (name.startsWith('pickup:')) {
+        const id = name.slice('pickup:'.length);
+        pickupGroupCounts[id] = (pickupGroupCounts[id] || 0) + 1;
+      } else {
+        otherChildren.push(name);
+      }
+    }
+    const entityGroupIds = Object.keys(entityGroupCounts);
+    const pickupGroupIds = Object.keys(pickupGroupCounts);
+    const duplicateEntityGroupIds = entityGroupIds.filter((id) => entityGroupCounts[id] > 1);
+    const unexpectedEntityGroupIds = entityGroupIds.filter((id) => !expectedSet.has(id));
+    const missingEntityGroupIds = expectedViewIds.filter((id) => !entityGroupCounts[id]);
+    const duplicatePickupGroupIds = pickupGroupIds.filter((id) => pickupGroupCounts[id] > 1);
+    const unexpectedPickupGroupIds = pickupGroupIds.filter((id) => !expectedPickupSet.has(id));
+    const missingPickupGroupIds = expectedPickupIds.filter((id) => !pickupGroupCounts[id]);
+    const unexpectedOtherChildren = otherChildren.filter((name) => name !== 'late-drop-markers');
+    const lateMarkerGroupCount = otherChildren.filter((name) => name === 'late-drop-markers').length;
+    const expectedChildren = expectedViewIds.length + expectedPickupIds.length + 1;
+    const viewsMatch =
+      missingEntityStateIds.length === 0 &&
+      missingViewIds.length === 0 &&
+      extraViewIds.length === 0 &&
+      duplicateViewIds.length === 0 &&
+      missingInactiveOrdinaryIds.length === 0 &&
+      staleInactiveRebuildViewIds.length === 0 &&
+      actualViewIds.length === expectedViewIds.length;
+    const pickupsMatch =
+      missingPickupIds.length === 0 &&
+      extraPickupIds.length === 0 &&
+      duplicatePickupIds.length === 0 &&
+      actualPickupIds.length === expectedPickupIds.length;
+    const sceneGraphMatch =
+      duplicateEntityGroupIds.length === 0 &&
+      unexpectedEntityGroupIds.length === 0 &&
+      missingEntityGroupIds.length === 0 &&
+      duplicatePickupGroupIds.length === 0 &&
+      unexpectedPickupGroupIds.length === 0 &&
+      missingPickupGroupIds.length === 0 &&
+      unexpectedOtherChildren.length === 0 &&
+      lateMarkerGroupCount === 1 &&
+      audit.objectsChildren === expectedChildren;
+    return {
+      expectedViewIds,
+      actualViewIds,
+      missingViewIds,
+      extraViewIds,
+      duplicateViewIds,
+      inactiveRebuildIds,
+      inactiveOrdinaryIds,
+      missingInactiveOrdinaryIds,
+      staleInactiveRebuildViewIds,
+      missingEntityStateIds,
+      expectedPickupIds,
+      actualPickupIds,
+      missingPickupIds,
+      extraPickupIds,
+      duplicatePickupIds,
+      duplicateEntityGroupIds,
+      unexpectedEntityGroupIds,
+      missingEntityGroupIds,
+      duplicatePickupGroupIds,
+      unexpectedPickupGroupIds,
+      missingPickupGroupIds,
+      unexpectedOtherChildren,
+      lateMarkerGroupCount,
+      viewsMatch,
+      pickupsMatch,
+      sceneGraphMatch,
+      expectedEntityViewCount: expectedViewIds.length,
+      entityCount: L.entities.length,
+      expectedChildren,
+      objectsChildren: audit.objectsChildren,
+      lateMarkers: audit.lateMarkers,
+      lateCount: L.late.drops.length,
+    };
+  };
+}
+
 const browser = await chromium.launch({
   executablePath: CHROME,
   headless: true,
@@ -490,17 +614,21 @@ try {
 
   // ---- 5. Continuous restart in the live game (no stale views, fresh layouts)
   console.log('\n[mapcheck] live start / restart / mode switch');
+  await page.addInitScript(installRoundSceneAudit);
   await page.reload({ waitUntil: 'networkidle' });
   await page.waitForFunction(() => window.__game?.appPhase === 'menu', null, { timeout: 8000 });
   await page.waitForTimeout(400);
   const menuInfo = await page.evaluate(() => {
     const g = window.__game;
     const mi = g.debug.mapInfo();
-    const audit = g.renderer.getDebugAudit();
-    const ids = g.sim.layout.entityIds.slice().sort();
-    return { seed: g.sim.layout.mapSeed, fp: mi.fingerprint, issues: mi.summary.issues, viewsMatch: JSON.stringify(audit.viewIds) === JSON.stringify(ids), audit, entityCount: g.sim.layout.entities.length, pickupCount: g.sim.layout.pickups.length };
+    const scene = window.__mapcheckAuditRoundScene();
+    return { seed: g.sim.layout.mapSeed, fp: mi.fingerprint, issues: mi.summary.issues, ...scene, pickupCount: g.sim.layout.pickups.length };
   });
-  ok(menuInfo.issues.length === 0 && menuInfo.viewsMatch, 'menu attract scene renders exactly the current layout views', { issues: menuInfo.issues, entityCount: menuInfo.entityCount, views: menuInfo.audit.viewIds.length });
+  ok(
+    menuInfo.issues.length === 0 && menuInfo.viewsMatch && menuInfo.pickupsMatch && menuInfo.sceneGraphMatch && menuInfo.objectsChildren === menuInfo.expectedChildren,
+    'menu attract scene renders exact expected views (only inactive rebuild defs unmodelled; inactive ordinary objects kept) with no duplicates or stale groups',
+    menuInfo,
+  );
   await page.click('#btn-start');
   await page.waitForFunction(() => window.__game.appPhase === 'playing');
   await page.waitForTimeout(320);
@@ -508,16 +636,11 @@ try {
   const seenFps = new Set([menuInfo.fp]);
   const readRound = async () => page.evaluate(() => {
     const g = window.__game;
-    const L = g.sim.layout;
-    const audit = g.renderer.getDebugAudit();
-    const ids = L.entityIds.slice().sort();
-    const pids = L.pickups.map((p) => p.id).sort();
+    const scene = window.__mapcheckAuditRoundScene();
     return {
-      seed: L.mapSeed, fp: g.debug.mapInfo().fingerprint, phase: g.appPhase, mode: g.sim.state.mode,
-      issues: g.debug.validateLayout(), viewsMatch: JSON.stringify(audit.viewIds) === JSON.stringify(ids),
-      pickupsMatch: JSON.stringify(audit.pickupIds) === JSON.stringify(pids),
-      objectsChildren: audit.objectsChildren, expectedChildren: L.entities.length + L.pickups.length + 1,
-      lateMarkers: audit.lateMarkers, lateCount: L.late.drops.length, entityCount: L.entities.length,
+      seed: g.sim.layout.mapSeed, fp: g.debug.mapInfo().fingerprint, phase: g.appPhase, mode: g.sim.state.mode,
+      issues: g.debug.validateLayout(),
+      ...scene,
       holesAtSpawn: g.sim.state.holes.every((h) => Math.hypot(h.x - h.vx, h.z - h.vz) >= 0 && (h.id !== 'player' ? true : h.x === 0 && h.z === 0)),
       allInactiveGold: Object.values(g.sim.state.entities).filter((e) => (e.id.startsWith('gold_') || e.id.startsWith('cargo_') || e.id.startsWith('drop_')) && e.active).length === 0,
       scoreZero: g.sim.state.holes.every((h) => h.score === 0),
@@ -525,7 +648,7 @@ try {
   });
   let last = await readRound();
   ok(last.seed !== menuInfo.seed && last.fp !== menuInfo.fp, 'first round after page load uses a fresh layout different from the menu preview', { menuSeed: menuInfo.seed, roundSeed: last.seed });
-  ok(last.viewsMatch && last.pickupsMatch && last.objectsChildren === last.expectedChildren && last.lateMarkers === last.lateCount, 'round loads one view per entity, pickup and a 9-marker late-drop group', last);
+  ok(last.viewsMatch && last.pickupsMatch && last.sceneGraphMatch && last.objectsChildren === last.expectedChildren && last.lateMarkers === last.lateCount, 'round loads one view per expected entity (only inactive rebuild defs unmodelled), pickup and a 9-marker late-drop group', last);
   seenSeeds.add(last.seed); seenFps.add(last.fp);
   for (let i = 0; i < 6; i++) {
     await page.click('#btn-pause');
@@ -534,9 +657,9 @@ try {
     await page.waitForFunction(() => window.__game.appPhase === 'playing');
     await page.waitForTimeout(260);
     const r = await readRound();
-    ok(r.issues.length === 0 && r.viewsMatch && r.pickupsMatch && r.objectsChildren === r.expectedChildren && r.lateMarkers === r.lateCount, `restart #${i + 1}: fresh layout is valid and scene graph has no stale views`, r);
+    ok(r.issues.length === 0 && r.viewsMatch && r.pickupsMatch && r.sceneGraphMatch && r.objectsChildren === r.expectedChildren && r.lateMarkers === r.lateCount, `restart #${i + 1}: fresh layout is valid and scene graph has no stale views`, r);
     ok(!seenSeeds.has(r.seed) && !seenFps.has(r.fp), `restart #${i + 1}: produces a new unused layout (seed ${r.seed})`, { seed: r.seed });
-    ok(r.allInactiveGold && r.scoreZero && r.objectsChildren === r.entityCount + 8 + 1, `restart #${i + 1}: scores, gold crates and late drops reset cleanly`, r);
+    ok(r.allInactiveGold && r.scoreZero && r.objectsChildren === r.expectedEntityViewCount + 8 + 1, `restart #${i + 1}: scores, gold crates and late drops reset cleanly`, r);
     seenSeeds.add(r.seed); seenFps.add(r.fp); last = r;
   }
   // mode switch → landmark with a fresh seeded layout, same layout IDs from mode-independent mapSeed
@@ -551,19 +674,41 @@ try {
   await page.waitForFunction(() => window.__game.appPhase === 'playing');
   await page.waitForTimeout(320);
   const lmRound = await readRound();
-  ok(lmRound.mode === 'landmark' && lmRound.issues.length === 0 && lmRound.viewsMatch && lmRound.objectsChildren === lmRound.expectedChildren, 'mode switch starts a valid landmark round with matching scene graph', lmRound);
+  ok(lmRound.mode === 'landmark' && lmRound.issues.length === 0 && lmRound.viewsMatch && lmRound.pickupsMatch && lmRound.sceneGraphMatch && lmRound.objectsChildren === lmRound.expectedChildren, 'mode switch starts a valid landmark round with matching scene graph', lmRound);
   // same seeded layout in both modes through the live UI path
   const liveSeedCheck = await page.evaluate((seed) => {
     const g = window.__game;
     g.debug.startWithSeed('race', seed, 4242);
     const raceFp = g.debug.mapInfo().fingerprint;
     const raceLandmarks = g.sim.layout.landmarkIds.map((id) => { const d = g.sim.layout.entityMap[id]; return [+d.x.toFixed(2), +d.z.toFixed(2)]; });
+    const raceScene = window.__mapcheckAuditRoundScene();
     g.debug.startWithSeed('landmark', seed, 4242);
     const lmFp = g.debug.mapInfo().fingerprint;
     const lmLm = g.sim.layout.landmarkIds.map((id) => { const d = g.sim.layout.entityMap[id]; return [+d.x.toFixed(2), +d.z.toFixed(2)]; });
-    return { raceFp, lmFp, same: raceFp === lmFp && JSON.stringify(raceLandmarks) === JSON.stringify(lmLm), mode: g.sim.state.mode, seed: g.sim.layout.mapSeed, views: g.renderer.getDebugAudit().viewIds.length, entities: g.sim.layout.entities.length };
+    const lmScene = window.__mapcheckAuditRoundScene();
+    return {
+      raceFp, lmFp,
+      same: raceFp === lmFp && JSON.stringify(raceLandmarks) === JSON.stringify(lmLm),
+      mode: g.sim.state.mode, seed: g.sim.layout.mapSeed,
+      raceViewsMatch: raceScene.viewsMatch, racePickupsMatch: raceScene.pickupsMatch, raceSceneGraphMatch: raceScene.sceneGraphMatch,
+      raceObjectsChildren: raceScene.objectsChildren, raceExpectedChildren: raceScene.expectedChildren,
+      raceViews: raceScene.actualViewIds.length, raceExpectedViews: raceScene.expectedEntityViewCount, raceEntities: raceScene.entityCount,
+      raceInactiveRebuildCount: raceScene.inactiveRebuildIds.length, raceInactiveOrdinaryCount: raceScene.inactiveOrdinaryIds.length,
+      lmViewsMatch: lmScene.viewsMatch, lmPickupsMatch: lmScene.pickupsMatch, lmSceneGraphMatch: lmScene.sceneGraphMatch,
+      lmObjectsChildren: lmScene.objectsChildren, lmExpectedChildren: lmScene.expectedChildren,
+      lmViews: lmScene.actualViewIds.length, lmExpectedViews: lmScene.expectedEntityViewCount, lmEntities: lmScene.entityCount,
+      lmInactiveRebuildCount: lmScene.inactiveRebuildIds.length, lmInactiveOrdinaryCount: lmScene.inactiveOrdinaryIds.length,
+    };
   }, SEEDS[4]);
-  ok(liveSeedCheck.same && liveSeedCheck.mode === 'landmark' && liveSeedCheck.seed === SEEDS[4] && liveSeedCheck.views === liveSeedCheck.entities, 'debug.startWithSeed pins an exact layout across modes and renderer reloads it', liveSeedCheck);
+  ok(
+    liveSeedCheck.same && liveSeedCheck.mode === 'landmark' && liveSeedCheck.seed === SEEDS[4] &&
+      liveSeedCheck.raceViewsMatch && liveSeedCheck.racePickupsMatch && liveSeedCheck.raceSceneGraphMatch &&
+      liveSeedCheck.raceObjectsChildren === liveSeedCheck.raceExpectedChildren &&
+      liveSeedCheck.lmViewsMatch && liveSeedCheck.lmPickupsMatch && liveSeedCheck.lmSceneGraphMatch &&
+      liveSeedCheck.lmObjectsChildren === liveSeedCheck.lmExpectedChildren,
+    'debug.startWithSeed pins an exact layout across modes and renderer reloads it',
+    liveSeedCheck,
+  );
   ok(errors.length === 0, 'mapcheck page has no console errors or page exceptions', errors.slice(0, 5));
   await context.close();
   console.log(`\nMAPCHECK PASS — ${passed} checks`);

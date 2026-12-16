@@ -55,7 +55,7 @@ let vite = null;
 try {
   serverProc = spawn(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
     cwd: path.join(ROOT, 'server'),
-    env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', HEARTBEAT_INTERVAL_MS: '0' },
+    env: { ...process.env, PORT: String(PORT), HOST: '127.0.0.1', HEARTBEAT_INTERVAL_MS: '0', BALANCE_RECORD_DIR: 'off' },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let serverLog = '';
@@ -108,9 +108,9 @@ try {
   }
 
   // =======================================================================
-  console.log('\n[L1] lobby: create, same-name guest via room code, invalid code, AI fill, ready, countdown');
+  console.log('\n[L1] lobby: create, differently named guest via room code, invalid code, AI fill, ready, countdown');
   const A = makeClient('星河旅人', 'pink');
-  const B = makeClient('星河旅人', 'pink');
+  const B = makeClient('月光旅人', 'pink');
   const C = makeClient('小柚', 'sky');
   assert.equal(A.sockets.length, 0, 'no socket before entering multiplayer');
   A.session.createRoom();
@@ -124,13 +124,13 @@ try {
   await waitFor(() => C.session.getViewState().error !== null, 'wrong code error');
   ok(C.session.getViewState().phase === 'entry' && C.session.getViewState().error.includes('房间'), 'wrong room code is rejected with a clear error', C.session.getViewState().error);
 
-  // Guest B joins with the same nickname and same colour preference.
+  // Guest B joins with a different Chinese nickname and the same colour preference.
   B.session.joinRoom(code);
   await waitFor(() => B.session.getViewState().phase === 'lobby' && A.session.getViewState().room.members.length === 2, 'B joined');
   ok(A.session.getViewState().room.code === B.session.getViewState().room.code && code === B.session.getViewState().room.code, 'both clients share the same room code');
   const aSelf = A.session.getViewState().room.members.find((m) => m.isSelf);
   const bSelf = B.session.getViewState().room.members.find((m) => m.isSelf);
-  ok(aSelf.playerId !== bSelf.playerId && aSelf.name === '星河旅人' && bSelf.name === '星河旅人', 'two different players with the same Chinese nickname get distinct IDs', { a: aSelf.playerId, b: bSelf.playerId });
+  ok(aSelf.playerId !== bSelf.playerId && aSelf.name === '星河旅人' && bSelf.name === '月光旅人' && aSelf.name !== bSelf.name, 'two different Chinese nicknames get distinct IDs and stay intact', { a: { id: aSelf.playerId, name: aSelf.name }, b: { id: bSelf.playerId, name: bSelf.name } });
   ok(aSelf.isHost && !bSelf.isHost && B.session.getViewState().room.hostId === aSelf.playerId, 'host is the creator; guest is not host');
   ok(aSelf.colorId !== bSelf.colorId, 'colour conflict is resolved by the server (guest gets a free colour)', { a: aSelf.colorId, b: bSelf.colorId });
 

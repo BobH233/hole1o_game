@@ -80,7 +80,7 @@ try {
   // Fast server heartbeat so a frozen/offline background host is detected and retained.
   spawnProc(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
     cwd: path.join(ROOT, 'server'),
-    env: { ...process.env, PORT: String(SERVER_PORT), HOST: '127.0.0.1', HEARTBEAT_INTERVAL_MS: '700' },
+    env: { ...process.env, PORT: String(SERVER_PORT), HOST: '127.0.0.1', HEARTBEAT_INTERVAL_MS: '700', BALANCE_RECORD_DIR: 'off' },
   });
   await waitFor(async () => (await fetch(HEALTH)).ok, 'server healthz', 20000, 100);
   spawnProc(path.join(ROOT, 'node_modules', '.bin', 'vite'), ['--host', '127.0.0.1', '--port', String(VITE_PORT), '--strictPort', '--bypass-lock'], {

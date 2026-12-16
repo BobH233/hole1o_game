@@ -32,8 +32,10 @@ import {
   type PartyMessage,
   type ReconnectMessage,
   type ResultMessage,
+  type RoomMember,
   type RoomState,
   type ServerMessage,
+  type TransferHostMessage,
   type WelcomeMessage,
 } from '../../shared/protocol';
 import type { PartyAction, PartyGame, PartyState } from '../../shared/party';
@@ -94,6 +96,7 @@ import type { RttSample } from '../sync/clock';
 
 export const RECONNECT_GRACE_MS = RECONNECT_GRACE_FRAMES * TICK_MS; // 15 s
 const ENTRY_TIMEOUT_MS = 10000;
+const HOST_TRANSFER_TIMEOUT_MS = 5000;
 const PED_TRACK_MAX_SAMPLES = 24;
 
 interface PedTrackSample {
@@ -482,6 +485,8 @@ export class OnlineSession implements LobbyController {
   private awaitingReconnectFullSince = -1;
   private reconnectCounter = 0;
   private requestCounter = 0;
+  /** Local deadline for a transferHost request (covers silently dropped/rate-limited messages). */
+  private transferHostDeadlineMono: number | null = null;
 
   // Timer
   private ticker: ReturnType<typeof setInterval> | null = null;
@@ -610,6 +615,78 @@ export class OnlineSession implements LobbyController {
     this.lobbyFailure = null;
     this.state = { ...this.state, error: null };
     this.transport.send({ type: 'setAiFill', roomId: room.roomId, enabled: Boolean(enabled) });
+    this.emit();
+  }
+
+  openHostTransfer(): void {
+    const room = this.room;
+    if (!room || !this.canHostTransferNow(room)) return;
+    const selfId = this.selfId;
+    if (!selfId || !room.members.some((m) => this.isEligibleTransferTarget(room, selfId, m.playerId))) return;
+    if (this.state.transferHostOpen) return;
+    this.lobbyFailure = null;
+    this.transferHostDeadlineMono = null;
+    this.state = {
+      ...this.state,
+      transferHostOpen: true,
+      transferHostTargetId: null,
+      transferHostSubmitting: false,
+      error: null,
+    };
+    this.emit();
+  }
+
+  selectHostTransferTarget(playerId: string): void {
+    const room = this.room;
+    if (!room || !this.canHostTransferNow(room)) return;
+    if (!this.state.transferHostOpen || this.state.transferHostSubmitting) return;
+    const selfId = this.selfId;
+    if (!selfId || typeof playerId !== 'string' || !this.isEligibleTransferTarget(room, selfId, playerId)) return;
+    this.lobbyFailure = null;
+    this.state = { ...this.state, transferHostTargetId: playerId, error: null };
+    this.emit();
+  }
+
+  cancelHostTransfer(): void {
+    if (this.state.transferHostSubmitting) return;
+    if (!this.state.transferHostOpen && this.state.transferHostTargetId === null) return;
+    this.transferHostDeadlineMono = null;
+    this.state = {
+      ...this.state,
+      transferHostOpen: false,
+      transferHostTargetId: null,
+      transferHostSubmitting: false,
+      error: null,
+    };
+    this.emit();
+  }
+
+  confirmHostTransfer(): void {
+    const room = this.room;
+    if (!room || !this.canHostTransferNow(room)) {
+      if (this.state.transferHostOpen || this.state.transferHostTargetId !== null || this.state.transferHostSubmitting) {
+        this.state = { ...this.state, ...this.closedHostTransferFields() };
+        this.emit();
+      }
+      return;
+    }
+    if (!this.state.transferHostOpen || this.state.transferHostSubmitting) return;
+    const selfId = this.selfId;
+    const targetId = this.state.transferHostTargetId;
+    if (!selfId || targetId === null || !this.isEligibleTransferTarget(room, selfId, targetId)) {
+      this.state = { ...this.state, transferHostTargetId: null, transferHostSubmitting: false };
+      this.emit();
+      return;
+    }
+    this.lobbyFailure = null;
+    this.transferHostDeadlineMono = this.now() + HOST_TRANSFER_TIMEOUT_MS;
+    this.state = { ...this.state, transferHostSubmitting: true, error: null };
+    const request: TransferHostMessage = { type: 'transferHost', roomId: room.roomId, targetPlayerId: targetId };
+    const sent = this.transport.send(request);
+    if (!sent) {
+      this.transferHostDeadlineMono = null;
+      this.state = { ...this.state, transferHostSubmitting: false, error: '连接状态异常，请稍后重试' };
+    }
     this.emit();
   }
 
@@ -767,6 +844,7 @@ export class OnlineSession implements LobbyController {
       reconnectAttempt: 0,
       reconnectDeadlineAt: this.wallNow() + windowMs,
       reconnectWindowMs: windowMs,
+      ...this.closedHostTransferFields(),
     };
     this.lastNotifiedPhase = this.state.phase;
     this.emit();
@@ -999,6 +1077,27 @@ export class OnlineSession implements LobbyController {
       this.emit();
     }
 
+    // Host-transfer request timeout: the server may silently drop rate-limited messages.
+    // Unlock the picker for an explicit retry; never auto-resend and still follow any late roomState.
+    if (this.transferHostDeadlineMono !== null && now >= this.transferHostDeadlineMono) {
+      this.transferHostDeadlineMono = null;
+      if (this.state.transferHostSubmitting) {
+        const room = this.room;
+        const selfId = this.selfId;
+        const stillValid =
+          room !== null &&
+          selfId !== null &&
+          this.canHostTransferNow(room) &&
+          this.state.transferHostOpen &&
+          this.state.transferHostTargetId !== null &&
+          this.isEligibleTransferTarget(room, selfId, this.state.transferHostTargetId);
+        this.state = stillValid
+          ? { ...this.state, transferHostSubmitting: false, error: '转让请求超时，请重试' }
+          : { ...this.state, ...this.closedHostTransferFields(), error: '转让请求超时，请重试' };
+        this.emit();
+      }
+    }
+
     // Reconnect scheduling.
     if (this.reconnectActive) {
       if (now >= this.reconnectDeadlineMono) {
@@ -1072,6 +1171,7 @@ export class OnlineSession implements LobbyController {
     this.transport.close();
     this.clearReconnectLoop();
     this.lobbyFailure = null;
+    this.transferHostDeadlineMono = null;
     this.credential = null;
     this.lobbyReconnectSupported = false;
     this.store.clear();
@@ -1095,6 +1195,7 @@ export class OnlineSession implements LobbyController {
       reconnectAttempt: 0,
       reconnectDeadlineAt: null,
       reconnectWindowMs: null,
+      ...this.closedHostTransferFields(),
     };
     this.startTicker();
     this.emit();
@@ -1300,6 +1401,59 @@ export class OnlineSession implements LobbyController {
     return this.selfId !== null && room.hostId === this.selfId;
   }
 
+  private closedHostTransferFields(): {
+    transferHostOpen: false;
+    transferHostTargetId: null;
+    transferHostSubmitting: false;
+  } {
+    return { transferHostOpen: false, transferHostTargetId: null, transferHostSubmitting: false };
+  }
+
+  private canHostTransferNow(room: RoomState | null): boolean {
+    if (!room || room.phase !== 'lobby') return false;
+    if (this.state.phase !== 'lobby' || this.state.connection !== 'connected') return false;
+    if (this.reconnectActive || !this.transport.isOpen) return false;
+    const selfId = this.selfId;
+    if (!selfId || room.hostId !== selfId) return false;
+    const self = room.members.find((m) => m.playerId === selfId);
+    if (!self || self.isAI || self.aiControlled || self.online === false) return false;
+    return true;
+  }
+
+  private isEligibleTransferTarget(room: RoomState, selfId: string, playerId: string): boolean {
+    if (!playerId || playerId === selfId) return false;
+    const member: RoomMember | undefined = room.members.find((m) => m.playerId === playerId);
+    if (!member) return false;
+    if (member.isAI || member.aiControlled) return false;
+    if (member.online === false) return false;
+    return true;
+  }
+
+  /** Drops a stale choice (target left/went offline/AI) or the whole picker when host rights/phase are gone. */
+  private hostTransferFieldsForRoom(room: RoomState, phase: 'lobby' | 'countdown'): Partial<LobbyViewState> {
+    const cur = this.state;
+    if (!cur.transferHostOpen && cur.transferHostTargetId === null && !cur.transferHostSubmitting) return {};
+    if (phase !== 'lobby' || !this.canHostTransferNow(room)) {
+      this.transferHostDeadlineMono = null;
+      return this.closedHostTransferFields();
+    }
+    const selfId = this.selfId;
+    if (!selfId) {
+      this.transferHostDeadlineMono = null;
+      return this.closedHostTransferFields();
+    }
+    if (cur.transferHostTargetId !== null) {
+      if (!this.isEligibleTransferTarget(room, selfId, cur.transferHostTargetId)) {
+        this.transferHostDeadlineMono = null;
+        return { transferHostTargetId: null, transferHostSubmitting: false };
+      }
+    } else if (cur.transferHostSubmitting) {
+      this.transferHostDeadlineMono = null;
+      return { transferHostSubmitting: false };
+    }
+    return {};
+  }
+
   private handleRoomState(room: RoomState, _now: number): void {
     if (room.protocolVersion !== PROTOCOL_VERSION) {
       this.fatalProtocol();
@@ -1314,13 +1468,29 @@ export class OnlineSession implements LobbyController {
       this.pendingPurpose = null;
       this.entryTimeoutAt = null;
     }
+    const prevRoom = this.room;
     this.room = room;
     const prevPhase = this.state.phase;
+    const hostNotice =
+      prevRoom && prevRoom.roomId === room.roomId && prevRoom.hostId !== room.hostId && room.hostId !== null
+        ? room.hostId === this.selfId
+          ? '你已成为新房主'
+          : prevRoom.hostId === this.selfId
+            ? (() => {
+                const nextHost = room.members.find((m) => m.playerId === room.hostId);
+                return nextHost ? `已将房主转让给 ${nextHost.name}` : null;
+              })()
+            : null
+        : null;
 
     // Round-controlling state arrives through full / delta / result snapshots.
     if (room.phase === 'playing' || room.phase === 'ended') {
       if (this.state.room && this.state.room.code === room.roomId) {
-        this.state = { ...this.state, room: mapRoomState(room, this.selfId, this.wallNow(), this.roomRoundNumber) };
+        this.state = {
+          ...this.state,
+          room: mapRoomState(room, this.selfId, this.wallNow(), this.roomRoundNumber),
+          ...this.closedHostTransferFields(),
+        };
       }
       return;
     }
@@ -1368,13 +1538,14 @@ export class OnlineSession implements LobbyController {
         busy: false,
         // Keep a START_FAILED reason across the roomState(lobby, all unready) that immediately follows it.
         error: this.lobbyFailure ?? null,
-        notice: null,
+        notice: hostNotice,
         result: null,
         room: mapRoomState(room, this.selfId, this.wallNow(), this.roomRoundNumber),
         rttMs: rttMs !== null ? Math.round(rttMs) : null,
         reconnectAttempt: 0,
         reconnectDeadlineAt: null,
         reconnectWindowMs: null,
+        ...this.hostTransferFieldsForRoom(room, 'lobby'),
       };
       this.emit();
       return;
@@ -1403,13 +1574,16 @@ export class OnlineSession implements LobbyController {
       connection: 'connected',
       busy: false,
       error: null,
+      notice: null,
       result: null,
       room: mapRoomState(room, this.selfId, this.wallNow(), this.roomRoundNumber),
       rttMs: countdownRttMs !== null ? Math.round(countdownRttMs) : null,
       reconnectAttempt: 0,
       reconnectDeadlineAt: null,
       reconnectWindowMs: null,
+      ...this.closedHostTransferFields(),
     };
+    this.transferHostDeadlineMono = null;
     this.emit();
   }
 
@@ -1696,7 +1870,9 @@ export class OnlineSession implements LobbyController {
       reconnectWindowMs: null,
       rttMs: fullRttMs !== null ? Math.round(fullRttMs) : null,
       room: this.room ? mapRoomState(this.room, this.selfId, this.wallNow(), this.roomRoundNumber) : this.state.room,
+      ...this.closedHostTransferFields(),
     };
+    this.transferHostDeadlineMono = null;
 
     if (full.phase === 'ended' || full.result) {
       if (full.result) {
@@ -1833,6 +2009,33 @@ export class OnlineSession implements LobbyController {
       return;
     }
 
+    const transferError = msg.requestType === 'transferHost' || (!msg.requestType && this.state.transferHostSubmitting);
+    if (
+      transferError &&
+      (msg.requestType === 'transferHost' ||
+        this.state.transferHostOpen ||
+        this.state.transferHostTargetId !== null ||
+        this.state.transferHostSubmitting)
+    ) {
+      this.transferHostDeadlineMono = null;
+      let next: LobbyViewState = { ...this.state, error: text, transferHostSubmitting: false };
+      if (
+        !this.canHostTransferNow(this.room) ||
+        msg.code === 'NOT_HOST' ||
+        msg.code === 'FORBIDDEN' ||
+        msg.code === 'ROOM_MISMATCH' ||
+        msg.code === 'BAD_PHASE' ||
+        msg.code === 'NOT_IN_ROOM'
+      ) {
+        next = { ...next, ...this.closedHostTransferFields() };
+      } else if (msg.code === 'BAD_MESSAGE' || (msg.code && /TARGET|OFFLINE|NOT_FOUND|INVALID/.test(msg.code))) {
+        next = { ...next, transferHostTargetId: null };
+      }
+      this.state = next;
+      this.emit();
+      return;
+    }
+
     if (this.rematchPending) {
       this.rematchPending = false;
       if (this.resultView) this.resultView = { ...this.resultView, rematchPending: false };
@@ -1912,6 +2115,7 @@ export class OnlineSession implements LobbyController {
     }
 
     this.pendingEnded = false;
+    this.transferHostDeadlineMono = null;
     this.stopSampling(now);
     this.clearPartyState(now);
     if (view && (view.phase !== 'ended' || view.result === null)) {
@@ -1924,6 +2128,7 @@ export class OnlineSession implements LobbyController {
       phase: 'result',
       result: this.resultView,
       error: null,
+      ...this.closedHostTransferFields(),
     };
     this.emit();
     this.options.onRoundEnd?.(this.resultView);
@@ -2148,6 +2353,7 @@ export class OnlineSession implements LobbyController {
       reconnectAttempt: 0,
       reconnectDeadlineAt: this.wallNow() + windowMs,
       reconnectWindowMs: windowMs,
+      ...this.closedHostTransferFields(),
     };
     this.startTicker();
     this.emit();
@@ -2216,6 +2422,7 @@ export class OnlineSession implements LobbyController {
     this.clearCredential();
     this.lobbyReconnectSupported = false;
     this.lobbyFailure = null;
+    this.transferHostDeadlineMono = null;
     this.room = null;
     this.lastRoomId = null;
     this.selfId = null;

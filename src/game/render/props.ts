@@ -3,6 +3,7 @@ import type { EntityDef, EntityState, SimState } from '../sim/types';
 import { GeoBag, makeSprite, VERTEX_MAT } from './geom';
 import { signTexture } from './textures';
 import { buildDistrictProp } from './districtProps';
+import { isSmallDecorVariant } from '../sim/smallProps';
 import {
   SIGN_BG,
   SIGN_BORDER,
@@ -292,14 +293,72 @@ function buildUmbrella(bag: GeoBag, def: EntityDef): void {
     bag.add(geo, i % 2 === 0 ? c1 : '#fff6e8', 0, 0, 0);
   }
   bag.torus(r - 0.02, 0.045, c2, 0, 1.84, 0, { rx: Math.PI / 2, tubular: 36, radial: 6 });
-  // beach towel
-  bag.rbox(0.9, 0.055, 1.65, 0.02, c2, 0.72, 0.04, 0.28, { ry: 0.3 });
-  bag.rbox(0.9, 0.06, 0.22, 0.02, c1, 0.72, 0.065, 0.82, { ry: 0.3 });
-  bag.rbox(0.9, 0.06, 0.22, 0.02, c1, 0.72, 0.065, 0.22, { ry: 0.3 });
-  // small cooler
-  bag.rbox(0.42, 0.32, 0.32, 0.08, '#36c8c8', -0.48, 0.22, 0.58, { ry: -0.2 });
-  bag.rbox(0.44, 0.08, 0.34, 0.04, '#fff6e8', -0.48, 0.4, 0.58, { ry: -0.2 });
   void h;
+}
+
+// Umbrella towel & cooler: separate swallowable props using the exact old
+// offsets/rotations (mapgen derives their world centres from the umbrella).
+function buildBeachTowel(bag: GeoBag, def: EntityDef): void {
+  const main = def.color;
+  const stripe = def.color2 ?? '#ff7a6e';
+  bag.rbox(0.9, 0.055, 1.65, 0.02, main, 0, 0.04, 0);
+  const sin = Math.sin(0.3);
+  const cos = Math.cos(0.3);
+  // Old stripe centres sat at umbrella-local (0.72, 0.28 + 0.54) and (0.72, 0.28 - 0.06),
+  // each rotated +0.3; convert those deltas into this prop's rotated local frame.
+  bag.rbox(0.9, 0.06, 0.22, 0.02, stripe, -0.54 * sin, 0.065, 0.54 * cos);
+  bag.rbox(0.9, 0.06, 0.22, 0.02, stripe, 0.06 * sin, 0.065, -0.06 * cos);
+}
+
+function buildBeachCooler(bag: GeoBag, def: EntityDef): void {
+  bag.rbox(0.42, 0.32, 0.32, 0.08, def.color, 0, 0.22, 0);
+  bag.rbox(0.44, 0.08, 0.34, 0.04, def.color2 ?? '#fff6e8', 0, 0.4, 0);
+}
+
+function buildBoardwalkPost(bag: GeoBag, def: EntityDef): void {
+  const yOff = def.baseY ?? 0;
+  // Original static mesh was placed on boardwalk top y=0.13.
+  bag.cyl(0.11, 0.13, 0.55, def.color, 0, 0.4 - yOff, 0, { seg: 8 });
+  bag.sphere(0.17, def.color2 ?? '#ffe066', 0, 0.72 - yOff, 0, { detail: 1 });
+}
+
+function buildPierBollard(bag: GeoBag, def: EntityDef): void {
+  bag.cyl(0.17, 0.21, 0.55, def.color, 0, 0.27, 0, { seg: 10 });
+  bag.sphere(0.2, def.color, 0, 0.56, 0, { detail: 1 });
+  bag.torus(0.2, 0.055, def.color2 ?? '#ffd166', 0, 0.43, 0, { rx: Math.PI / 2, tubular: 16, radial: 6 });
+}
+
+function buildPierPost(bag: GeoBag, def: EntityDef): void {
+  bag.cyl(0.3, 0.36, 0.62, def.color, 0, 0.31, 0, { seg: 12 });
+  bag.sphere(0.28, def.color2 ?? '#ff8b72', 0, 0.72, 0, { detail: 1 });
+}
+
+function buildBeachShell(bag: GeoBag, def: EntityDef): void {
+  bag.sphere(0.07, def.color, 0, 0.075, 0, { detail: 0 });
+}
+
+function buildGrassTuft(bag: GeoBag, def: EntityDef): void {
+  for (let k = -1; k <= 1; k++) {
+    bag.cone(0.08, 0.42, def.color, k * 0.12, 0.195, (k % 2) * 0.06, { rz: k * 0.24, seg: 5 });
+  }
+}
+
+function buildStarfish(bag: GeoBag, def: EntityDef): void {
+  bag.cyl(0.22, 0.24, 0.06, def.color, 0, 0.035, 0, { seg: 10 });
+  bag.sphere(0.1, def.color2 ?? '#ffb38f', 0, 0.075, 0, { detail: 0 });
+}
+
+function buildParkFlower(bag: GeoBag, def: EntityDef): void {
+  bag.sphere(0.11, def.color, 0, 0.115, 0, { detail: 0 });
+  bag.sphere(0.08, def.accent ?? '#4fbf77', 0.14, 0.065, 0.08, { detail: 0 });
+}
+
+function buildGrassDaisy(bag: GeoBag, def: EntityDef): void {
+  bag.sphere(0.07, def.color, 0, 0.045, 0, { detail: 0 });
+}
+
+function buildCandyStone(bag: GeoBag, def: EntityDef): void {
+  bag.sphere(0.15, def.color, 0, 0.075, 0, { detail: 1, sy: 0.75 });
 }
 
 function buildSandcastle(bag: GeoBag, def: EntityDef): void {
@@ -354,13 +413,24 @@ export function createPropView(def: EntityDef): EntityView {
       case 'cone': buildCone(bag, def); break;
       case 'cart': buildCart(bag, def, extras); break;
       case 'umbrella': buildUmbrella(bag, def); break;
+      case 'beach_towel': buildBeachTowel(bag, def); break;
+      case 'beach_cooler': buildBeachCooler(bag, def); break;
+      case 'boardwalk_post': buildBoardwalkPost(bag, def); break;
+      case 'pier_bollard': buildPierBollard(bag, def); break;
+      case 'pier_post': buildPierPost(bag, def); break;
+      case 'beach_shell': buildBeachShell(bag, def); break;
+      case 'grass_tuft': buildGrassTuft(bag, def); break;
+      case 'starfish': buildStarfish(bag, def); break;
+      case 'park_flower': buildParkFlower(bag, def); break;
+      case 'grass_daisy': buildGrassDaisy(bag, def); break;
+      case 'candy_stone': buildCandyStone(bag, def); break;
       case 'sandcastle': buildSandcastle(bag, def); break;
       case 'beachball': buildBeachball(bag, def); break;
       default: bag.box(0.6, 0.6, 0.6, def.color, 0, 0.3, 0);
     }
   }
   const mesh = bag.build();
-  mesh.castShadow = true;
+  mesh.castShadow = !isSmallDecorVariant(def.variant);
   mesh.receiveShadow = true;
   group.add(mesh);
   for (const e of extras) group.add(e);

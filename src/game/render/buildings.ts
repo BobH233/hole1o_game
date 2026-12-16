@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { EntityDef } from '../sim/types';
 import { GeoBag, GHOST_MAT } from './geom';
+import { buildRenewalTerrace, buildRenewalTower } from './rebuiltBuildings';
 import { signTexture } from './textures';
 import {
   SIGN_BG,
@@ -535,7 +536,9 @@ export function createBuildingView(def: EntityDef): EntityView {
   if (def.kind === 'house') buildHouse(def, bag);
   else if (def.kind === 'building') {
     if (def.variant === 'shop') buildShop(def, bag, extras);
+    else if (def.variant === 'renewal_terrace') buildRenewalTerrace(def, bag);
     else buildLarge(def, bag, extras);
-  } else buildTall(def, bag, extras);
+  } else if (def.kind === 'tall' && def.variant === 'renewal_tower') buildRenewalTower(def, bag);
+  else buildTall(def, bag, extras);
   return makeView(def, group, bag, extras);
 }

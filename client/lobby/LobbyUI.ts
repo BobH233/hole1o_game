@@ -6,6 +6,7 @@ import {
   ROOM_CODE_LENGTH,
   buildInviteLink,
   canHostStart,
+  isHostTransferCandidate,
   parseInviteCode,
   sanitizeRoomCode,
   truncateNickname,
@@ -39,6 +40,8 @@ const ICON_BACK =
   '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const ICON_AI =
   '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="7.5" width="14" height="11" rx="3.2" fill="currentColor"/><circle cx="9.6" cy="13" r="1.5" fill="#fff8eb"/><circle cx="14.4" cy="13" r="1.5" fill="#fff8eb"/><path d="M12 4v3.5" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><circle cx="12" cy="3.6" r="1.4" fill="currentColor"/></svg>';
+const ICON_TRANSFER =
+  '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.5 9.5h13.2l-3.1-3.1M19.5 14.5H6.3l3.1 3.1" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
 function esc(value: string): string {
   return value.replace(/[&<>"']/g, (ch) => {
@@ -138,6 +141,8 @@ export class LobbyUI {
   private composing = false;
   /** Set when the visitor of an invite link explicitly chooses to create their own room instead. */
   private explicitCreate = false;
+  /** Tracks modal focus restoration across rerenders. */
+  private transferDialogActive = false;
 
   constructor(options: LobbyUIOptions) {
     this.controller = options.controller;
@@ -283,6 +288,7 @@ export class LobbyUI {
     }
 
     const wasHidden = this.root.classList.contains('is-hidden');
+    const wasTransferDialogActive = this.transferDialogActive;
     const { html, ghost, hidden } = this.visibleContent(s);
     if (hidden) {
       this.stopTick();
@@ -312,6 +318,16 @@ export class LobbyUI {
       }
     }
 
+    const transferDialog = this.root.querySelector<HTMLElement>('.mp-transfer');
+    this.transferDialogActive = transferDialog !== null;
+    if (transferDialog) {
+      this.ensureTransferFocus(transferDialog, !wasTransferDialogActive);
+    } else if (wasTransferDialogActive) {
+      const trigger = this.root.querySelector<HTMLButtonElement>('[data-action="open-transfer"]:not(:disabled)');
+      const panel = this.root.querySelector<HTMLElement>('.mp-room');
+      (trigger ?? panel)?.focus({ preventScroll: true });
+    }
+
     if (focusField) {
       const el = this.root.querySelector<HTMLInputElement>(`[data-field="${focusField}"]`);
       if (el && !el.disabled) {
@@ -327,6 +343,18 @@ export class LobbyUI {
     }
     if (wasHidden) this.root.classList.remove('is-hidden');
     this.syncTick();
+  }
+
+  private ensureTransferFocus(dialog: HTMLElement, force: boolean): void {
+    const active = document.activeElement as HTMLElement | null;
+    if (!force && active && dialog.contains(active) && !(active instanceof HTMLButtonElement && active.disabled)) return;
+    const target =
+      dialog.querySelector<HTMLButtonElement>('.mp-transfer-option.is-selected:not(:disabled)') ??
+      dialog.querySelector<HTMLButtonElement>('.mp-transfer-option:not(:disabled)') ??
+      dialog.querySelector<HTMLButtonElement>('[data-action="cancel-transfer"]:not(:disabled)') ??
+      dialog.querySelector<HTMLButtonElement>('button:not(:disabled)');
+    if (target) target.focus({ preventScroll: true });
+    else dialog.focus({ preventScroll: true });
   }
 
   private errorText(s: LobbyViewState): string {
@@ -515,6 +543,15 @@ export class LobbyUI {
         `<span>开始游戏</span>` +
         `</button>`
       : '';
+    const canTransferHost =
+      isHost && self !== null && !self.isAi && !self.aiTakeover && self.online && s.connection === 'connected';
+    const transferCandidates = members.filter(isHostTransferCandidate);
+    const transferBtn = canTransferHost
+      ? `<button type="button" class="mp-btn mp-btn-soft mp-btn-sm mp-transfer-open" data-action="open-transfer" aria-haspopup="dialog"${transferCandidates.length > 0 && !s.busy && !s.transferHostSubmitting ? '' : ' disabled'}>` +
+        `${ICON_TRANSFER}<span>转让房主</span>` +
+        `</button>`
+      : '';
+    const transferDialog = s.transferHostOpen && canTransferHost ? this.renderHostTransfer(s, room) : '';
 
     const notice = s.notice ? `<div class="mp-notice" role="status">${esc(s.notice)}</div>` : '';
     const rtt = this.rttLabel(s.rttMs);
@@ -522,7 +559,7 @@ export class LobbyUI {
 
     return (
       `<div class="mp-scrim" aria-hidden="true"></div>` +
-      `<section class="mp-panel mp-room" role="dialog" aria-modal="true" aria-label="好友房间">` +
+      `<section class="mp-panel mp-room" role="dialog" aria-modal="true" aria-label="好友房间" tabindex="-1"${transferDialog ? ' inert aria-hidden="true"' : ''}>` +
       `<header class="mp-room-head">` +
       `<div class="mp-room-head-left">` +
       `<div class="mp-eyebrow">好友房间${roundTag}</div>` +
@@ -552,6 +589,7 @@ export class LobbyUI {
       `<div class="mp-actions">` +
       readyBtn +
       startBtn +
+      transferBtn +
       `</div>` +
       `<div class="mp-error${err ? '' : ' is-empty'}" role="alert" data-error>${esc(err)}</div>` +
       `<button type="button" class="mp-btn mp-btn-ghost mp-btn-leave" data-action="leave"><span>退出房间</span></button>` +
@@ -561,7 +599,62 @@ export class LobbyUI {
       `<span class="mp-conn"><span class="mp-conn-dot" aria-hidden="true"></span><span>已连接</span><span data-rtt>${rtt}</span></span>` +
       `<span class="mp-foot-note">${hostOnline || room.hostId === null ? '' : '房主掉线，正在等待重连'}</span>` +
       `</footer>` +
-      `</section>`
+      `</section>` +
+      transferDialog
+    );
+  }
+
+  private renderHostTransfer(s: LobbyViewState, room: RoomView): string {
+    const candidates = room.members.filter(isHostTransferCandidate);
+    const target = candidates.find((m) => m.playerId === s.transferHostTargetId) ?? null;
+    const busy = s.transferHostSubmitting;
+    const err = this.errorText(s);
+    const options = candidates
+      .map((m) => {
+        const selected = target?.playerId === m.playerId;
+        return (
+          `<button type="button" class="mp-transfer-option${selected ? ' is-selected' : ''}" data-action="pick-transfer" data-player-id="${esc(m.playerId)}" role="option" aria-selected="${selected ? 'true' : 'false'}"${busy ? ' disabled' : ''}>` +
+          holeAvatar(m.colorA, m.colorB, 'mp-hole-sm') +
+          `<span class="mp-transfer-option-main">` +
+          `<span class="mp-transfer-option-name">${esc(m.name)}</span>` +
+          `<span class="mp-transfer-option-meta">${m.ready ? '已准备' : '未准备'}</span>` +
+          `</span>` +
+          `<span class="mp-transfer-option-check" aria-hidden="true">${selected ? ICON_CHECK : ''}</span>` +
+          `</button>`
+        );
+      })
+      .join('');
+    const list =
+      candidates.length > 0
+        ? `<div class="mp-transfer-list" role="listbox" aria-label="选择新房主">${options}</div>`
+        : `<div class="mp-transfer-empty">当前没有可转让的在线队友</div>`;
+    const confirm = target
+      ? `<div class="mp-transfer-confirm" role="group" aria-label="确认转让房主">` +
+        `<div class="mp-transfer-confirm-label">确认转让给</div>` +
+        `<div class="mp-transfer-confirm-target">${holeAvatar(target.colorA, target.colorB, 'mp-hole-sm')}<b class="mp-transfer-confirm-name">${esc(target.name)}</b></div>` +
+        `<div class="mp-transfer-confirm-actions">` +
+        `<button type="button" class="mp-btn mp-btn-primary mp-btn-sm" data-action="confirm-transfer"${busy ? ' disabled' : ''}>${busy ? '<span class="mp-spinner" aria-hidden="true"></span>转让中…' : '确认转让'}</button>` +
+        `<button type="button" class="mp-btn mp-btn-soft mp-btn-sm" data-action="cancel-transfer"${busy ? ' disabled' : ''}>取消</button>` +
+        `</div>` +
+        `</div>`
+      : '';
+    const cancelOnly = target
+      ? ''
+      : `<div class="mp-transfer-actions"><button type="button" class="mp-btn mp-btn-soft mp-btn-sm" data-action="cancel-transfer"${busy ? ' disabled' : ''}>取消</button></div>`;
+    return (
+      `<div class="mp-transfer-layer">` +
+      `<div class="mp-transfer-scrim" aria-hidden="true"></div>` +
+      `<section class="mp-transfer" role="dialog" aria-modal="true" aria-label="转让房主" tabindex="-1">` +
+      `<div class="mp-transfer-head">` +
+      `<h3 class="mp-transfer-title">转让房主</h3>` +
+      `<button type="button" class="mp-transfer-close" data-action="cancel-transfer" aria-label="关闭转让房主"${busy ? ' disabled' : ''}>×</button>` +
+      `</div>` +
+      list +
+      confirm +
+      cancelOnly +
+      `<div class="mp-error${err ? '' : ' is-empty'}" role="alert" data-error>${esc(err)}</div>` +
+      `</section>` +
+      `</div>`
     );
   }
 
@@ -751,11 +844,11 @@ export class LobbyUI {
   }
 
   private paintError(): void {
-    const el = this.root.querySelector<HTMLElement>('[data-error]');
     const text = this.errorText(this.state);
-    if (!el) return;
-    el.textContent = text;
-    el.classList.toggle('is-empty', text === '');
+    for (const el of this.root.querySelectorAll<HTMLElement>('[data-error]')) {
+      el.textContent = text;
+      el.classList.toggle('is-empty', text === '');
+    }
   }
 
   private focusField(field: 'name' | 'code'): void {
@@ -885,6 +978,42 @@ export class LobbyUI {
           this.controller.setAiFill(!room.aiFill);
         }
         break;
+      case 'open-transfer':
+        if (
+          room &&
+          room.phase === 'lobby' &&
+          self &&
+          !self.isAi &&
+          self.online &&
+          room.hostId === self.playerId &&
+          s.connection === 'connected' &&
+          !s.transferHostSubmitting
+        ) {
+          this.controller.openHostTransfer();
+        }
+        break;
+      case 'pick-transfer':
+        if (el.dataset.playerId && !s.transferHostSubmitting) {
+          this.sound('select');
+          this.controller.selectHostTransferTarget(el.dataset.playerId);
+        }
+        break;
+      case 'confirm-transfer':
+        if (
+          room &&
+          room.phase === 'lobby' &&
+          self &&
+          room.hostId === self.playerId &&
+          s.transferHostOpen &&
+          s.transferHostTargetId &&
+          !s.transferHostSubmitting
+        ) {
+          this.controller.confirmHostTransfer();
+        }
+        break;
+      case 'cancel-transfer':
+        if (!s.transferHostSubmitting) this.controller.cancelHostTransfer();
+        break;
       case 'start':
         if (room && canHostStart(room, self?.playerId ?? null).ok) this.controller.startGame();
         break;
@@ -1003,6 +1132,38 @@ export class LobbyUI {
   };
 
   private onKeyDown = (event: KeyboardEvent): void => {
+    if (event.key === 'Tab' && this.state.transferHostOpen) {
+      const dialog = this.root.querySelector<HTMLElement>('.mp-transfer');
+      if (dialog) {
+        const focusables = [...dialog.querySelectorAll<HTMLElement>('button:not(:disabled)')].filter((el) => el.offsetParent !== null);
+        if (focusables.length === 0) {
+          event.preventDefault();
+          dialog.focus({ preventScroll: true });
+        } else {
+          const first = focusables[0];
+          const last = focusables[focusables.length - 1];
+          const active = document.activeElement as HTMLElement | null;
+          if (!active || !dialog.contains(active) || active === dialog) {
+            event.preventDefault();
+            (event.shiftKey ? last : first).focus({ preventScroll: true });
+          } else if (event.shiftKey && active === first) {
+            event.preventDefault();
+            last.focus({ preventScroll: true });
+          } else if (!event.shiftKey && active === last) {
+            event.preventDefault();
+            first.focus({ preventScroll: true });
+          }
+        }
+      }
+      return;
+    }
+    if (event.key === 'Escape') {
+      if (this.state.transferHostOpen && !this.state.transferHostSubmitting) {
+        event.preventDefault();
+        this.controller.cancelHostTransfer();
+      }
+      return;
+    }
     if (event.key !== 'Enter') return;
     // Never submit while an IME is composing (Chinese input confirming a candidate with Enter).
     // `isComposing` covers modern browsers; keyCode 229 covers WebKit firing the confirm keydown

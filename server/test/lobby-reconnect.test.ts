@@ -9,7 +9,7 @@ import {
   LOBBY_RECONNECT_HOST_MS,
   type ServerMessage,
 } from '../../shared/protocol';
-import { createHarness, flush, waitUntil, type Harness, type TestClient } from './helpers';
+import { advanceDrained, createHarness, flush, waitUntil, type Harness, type TestClient } from './helpers';
 
 type Caps = string[] | undefined;
 
@@ -465,6 +465,111 @@ test('非法凭据与跨房旧凭据不能劫持在线成员或新邀请；额�
       playerId: other.playerId!,
       reconnectToken: other.token!,
     }, 'NOT_RECONNECTABLE');
+    assert.equal(room.humans.length, 2);
+  } finally {
+    await h.close();
+  }
+});
+
+test('大厅离线席位被开局清理后：无 matchId 大厅凭据重连 playing/ended 返回终态 NOT_RECONNECTABLE(requestType=reconnect)，有效局中重连与身份校验不受影响', async () => {
+  const h = await createHarness({
+    config: { sweepIntervalMs: 100, lobbyReconnectHostMs: 60_000, lobbyReconnectMemberMs: 30_000, countdownMs: 1000 },
+  });
+  try {
+    const host = await createRoom(h, '房主');
+    const code = host.roomId!;
+    const friend = await joinRoom(h, code, '队友');
+    const stale = await joinRoom(h, code, '离线客人');
+    await flush();
+    const room = h.server.getRoom(code)!;
+    const staleId = stale.playerId!;
+    const staleToken = stale.token!;
+    assert.equal(room.humans.length, 3);
+    await stale.close();
+    await waitUntil(() => room.humans.find((m) => m.playerId === staleId)?.conn === null);
+    await flush();
+    await readyAll([host, friend]);
+    const cdP = host.waitForNew((m) => m.type === 'roomState' && m.phase === 'countdown');
+    host.send({ type: 'start', roomId: code });
+    await cdP;
+    const hostFullP = host.waitFor((m) => m.type === 'full');
+    const friendFullP = friend.waitFor((m) => m.type === 'full');
+    h.clock.advance(1000);
+    await hostFullP;
+    await friendFullP;
+    await flush();
+    assert.equal(room.phase, 'playing');
+    assert.equal(room.humans.some((m) => m.playerId === staleId), false, '离线大厅席在开局时被清理');
+    const matchId = room.match!.matchId;
+
+    // 已开局：持无 matchId 大厅凭据重连 → 明确终态，客户端可立即清凭据停重试。
+    const stalePlaying = await h.connect();
+    const playingErr = await sendExpectError(
+      stalePlaying,
+      { type: 'reconnect', roomId: code, playerId: staleId, reconnectToken: staleToken },
+      'NOT_RECONNECTABLE',
+    );
+    assert.equal(playingErr.requestType, 'reconnect');
+    assert.match(playingErr.message, /大厅席位已释放.*请重新加入/);
+    assert.equal(stalePlaying.welcome, null);
+    assert.equal(room.humans.length, 2);
+
+    // 身份校验仍保留：错误 token 即使带 matchId 也返回 INVALID_TOKEN（带 requestType 归因）。
+    const bad = await h.connect();
+    const badErr = await sendExpectError(
+      bad,
+      { type: 'reconnect', roomId: code, matchId, playerId: friend.playerId!, reconnectToken: 'deadbeef' },
+      'INVALID_TOKEN',
+    );
+    assert.equal(badErr.requestType, 'reconnect');
+    assert.equal(room.humans.length, 2);
+
+    // 有效局中重连（带 matchId）仍可正常接管旧连接并恢复控制。
+    const friendNew = await h.connect();
+    const gameFullP = friendNew.waitFor((m) => m.type === 'full' && m.matchId === matchId);
+    friendNew.send({
+      type: 'reconnect',
+      roomId: code,
+      matchId,
+      playerId: friend.playerId!,
+      reconnectToken: friend.token!,
+    });
+    await flush(4);
+    await advanceDrained(h, 1);
+    const gameFull = (await gameFullP) as Extract<ServerMessage, { type: 'full' }>;
+    await flush();
+    assert.equal(gameFull.you.playerId, friend.playerId);
+    assert.equal(gameFull.you.spectator, false);
+    assert.equal(room.match!.seats.find((s) => s.playerId === friend.playerId)!.aiControlled, false);
+    await friend.waitClose(2000);
+
+    // 推进到已结束，无 matchId 旧大厅凭据同样返回终态。
+    await advanceDrained(h, 2400 - room.match!.tick - 1, 20);
+    assert.equal(room.phase, 'ended');
+    const staleEnded = await h.connect();
+    const endedErr = await sendExpectError(
+      staleEnded,
+      { type: 'reconnect', roomId: code, playerId: staleId, reconnectToken: staleToken },
+      'NOT_RECONNECTABLE',
+    );
+    assert.equal(endedErr.requestType, 'reconnect');
+    assert.match(endedErr.message, /大厅席位已释放.*请重新加入/);
+    assert.equal(staleEnded.welcome, null);
+    assert.equal(room.humans.length, 2);
+
+    // 有效结算重连（带 matchId）仍恢复终局全量。
+    const friendEnded = await h.connect();
+    const endedFullP = friendEnded.waitFor((m) => m.type === 'full' && m.matchId === matchId && m.phase === 'ended');
+    friendEnded.send({
+      type: 'reconnect',
+      roomId: code,
+      matchId,
+      playerId: friend.playerId!,
+      reconnectToken: friend.token!,
+    });
+    const endedFull = (await endedFullP) as Extract<ServerMessage, { type: 'full' }>;
+    await flush();
+    assert.equal(endedFull.you.playerId, friend.playerId);
     assert.equal(room.humans.length, 2);
   } finally {
     await h.close();

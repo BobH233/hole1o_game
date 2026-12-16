@@ -157,13 +157,14 @@ setInterval(() => {
 
 | 消息 | 字段 | 说明 |
 | --- | --- | --- |
-| `createRoom` | `name`, `color?`, `requestId?`, `capabilities?` | 仅需昵称；`color` 可选，可为主题 id（如 `pink`）或 `colorA` 十六进制；默认分配空闲色。可选 `capabilities: ['lobbyReconnect']` 声明支持开局前保席；旧客户端省略。返回 `welcome` + `roomState` 广播 |
-| `joinRoom` | `code`, `name`, `color?`, `requestId?`, `capabilities?` | 仅昵称 + 房间码（大小写/首尾空白归一化）；同名允许；颜色冲突自动分配空闲色；房间满/已开局/错误码有对应错误。可选 `capabilities: ['lobbyReconnect']` 声明支持开局前保席 |
+| `createRoom` | `name`, `color?`, `requestId?`, `capabilities?` | 仅需昵称（清洗与唯一规则见 §3）；`color` 可选，可为主题 id（如 `pink`）或 `colorA` 十六进制；默认分配空闲色。可选 `capabilities: ['lobbyReconnect']` 声明支持开局前保席；旧客户端省略。返回 `welcome` + `roomState` 广播 |
+| `joinRoom` | `code`, `name`, `color?`, `requestId?`, `capabilities?` | 仅昵称 + 房间码（大小写/首尾空白归一化）；房间内昵称不可与在席真人（含掉线保留席）重复：按展示名归一化查重，重名返回 `NAME_TAKEN` 且不占席，跨房可同名；颜色冲突自动分配空闲色；房间满/已开局/错误码有对应错误。可选 `capabilities: ['lobbyReconnect']` 声明支持开局前保席 |
 | `ready` | `roomId`, `ready` | 仅大厅；切换自己的准备状态 |
 | `setAiFill` | `roomId`, `enabled` | 仅大厅且仅房主；**值变化时重置所有准备状态**；开启时总席位补足 8 |
+| `transferHost` | `roomId`, `targetPlayerId` | 仅大厅且仅当前房主；`targetPlayerId` 须为同房在线的其他真人玩家（不能是自己、AI、离线保留席、外房/不存在玩家），否则 `BAD_MESSAGE`；成功仅切换 `hostId` 并向所有在线成员广播 `roomState`（`members[].isHost` 同步更新），不重置准备状态、不修改 `aiFill`、不改变房间码/邀请链接、席位/昵称/颜色、连接或重连凭据，不发送 `welcome`。非房主 `NOT_HOST`、非大厅 `BAD_PHASE`、房间不匹配 `ROOM_MISMATCH`、未绑定/未入房 `NOT_IN_ROOM`；错误均带 `requestType: 'transferHost'` |
 | `start` | `roomId` | 仅大厅且仅房主；至少 2 名在线真人、所有真人已准备；进入 3 秒倒计时并锁定席位 |
 | `input` | `roomId`, `matchId`, `seq`, `moveX`, `moveZ` | 仅对局中有效；`seq` 为正整数递增；`moveX/moveZ` 有限数值，服务端归一化/截断；每连接每秒最多 20 条（突发桶 24） |
-| `reconnect` | `roomId`, `matchId?`, `playerId`, `reconnectToken` | 对局中 `matchId` 必填，在帧初处理（见 §6）；结算后立即处理并下发终态全量；大厅/倒计时可省略 `matchId`，凭据恢复原席位并回 `welcome` + `roomState`（未声明能力/已清理的席位返回 `NOT_RECONNECTABLE`） |
+| `reconnect` | `roomId`, `matchId?`, `playerId`, `reconnectToken` | 对局中 `matchId` 必填，在帧初处理（见 §6）；结算后立即处理并下发终态全量；大厅/倒计时可省略 `matchId`，凭据恢复原席位并回 `welcome` + `roomState`（未声明能力或席位已释放返回 `NOT_RECONNECTABLE`；空房已回收返回 `ROOM_NOT_FOUND`） |
 | `requestFull` | `roomId`, `matchId` | 缺基线/主动重同步；立即返回当前 tick 全量（不重放历史事件） |
 | `getResult` | `roomId`, `matchId` | 结算后重复请求返回同一份冻结结果（最近 4 局保留） |
 | `rematch` | `roomId`, `matchId` | 结算后回原房大厅（保留房间码与真人，清准备/AI 补位席位，保留 `aiFill` 选项）；大厅内重复发送幂等返回 `roomState` |
@@ -175,7 +176,7 @@ setInterval(() => {
 | 消息 | 关键字段 | 说明 |
 | --- | --- | --- |
 | `welcome` | `roomId, playerId, reconnectToken, hostId, requestId?`, `capabilities?` | 建房/入房/大厅重连成功；`reconnectToken` 仅发给本人，勿广播/打日志；`capabilities` 仅回显客户端声明且服务端支持的能力（如 `['lobbyReconnect']`），旧客户端忽略 |
-| `roomState` | `phase, hostId, aiFill, members[], humanCount, aiCount, totalSeats, matchId, countdownMs?` | 大厅/倒计时成员（含保留的离线真人席位，`RoomMember.online` 标明在线状态；AI 以 `aiCount/totalSeats` 表示）；开局瞬间广播一次含 AI 席位的 `playing` 状态；之后对局中不再广播，避免泄露离线信息 |
+| `roomState` | `phase, hostId, aiFill, members[], humanCount, aiCount, totalSeats, matchId, countdownMs?` | 大厅/倒计时成员（含保留的离线真人席位，`RoomMember.online` 标明在线状态、`RoomMember.isHost` 标明当前房主；AI 以 `aiCount/totalSeats` 表示）；`transferHost` 成功时向在线成员广播更新后的 `hostId`/`isHost`；开局瞬间广播一次含 AI 席位的 `playing` 状态；之后对局中不再广播，避免泄露离线信息 |
 | `full` | 见 §5.1 | 目标连接专用全量快照；初始（tick=-1）、重连帧末、`requestFull`、结算后重连 |
 | `delta` | 见 §5.2 | 每帧一次（20Hz）；最后一帧带 `result` |
 | `result` | `roomId, matchId, result` | 终局广播与 `getResult` 回复；同一份冻结对象，重复请求字节一致 |
@@ -185,18 +186,18 @@ setInterval(() => {
 
 ### 2.3 错误码
 
-`BAD_JSON`（忽略）/`BAD_MESSAGE`、`INVALID_NAME`、`ROOM_NOT_FOUND`、`ROOM_FULL`、`ROOM_STARTED`、`ROOM_LIMIT`、`ALREADY_IN_ROOM`、`NOT_IN_ROOM`、`ROOM_MISMATCH`、`BAD_PHASE`、`NOT_HOST`、`NEED_PLAYERS`、`NOT_ALL_READY`、`INVALID_TOKEN`、`STALE_MATCH`、`NOT_RECONNECTABLE`、`NOT_IN_MATCH`、`MATCH_NOT_ENDED`、`MATCH_IN_PROGRESS`、`BUSY`。
+`BAD_JSON`（忽略）/`BAD_MESSAGE`、`INVALID_NAME`、`NAME_TAKEN`、`ROOM_NOT_FOUND`、`ROOM_FULL`、`ROOM_STARTED`、`ROOM_LIMIT`、`ALREADY_IN_ROOM`、`NOT_IN_ROOM`、`ROOM_MISMATCH`、`BAD_PHASE`、`NOT_HOST`、`NEED_PLAYERS`、`NOT_ALL_READY`、`INVALID_TOKEN`、`STALE_MATCH`、`NOT_RECONNECTABLE`、`NOT_IN_MATCH`、`MATCH_NOT_ENDED`、`MATCH_IN_PROGRESS`、`BUSY`。
 
 ---
 
 ## 3. 身份、昵称、颜色与邀请
 
-- **无账号体系**：建房只需昵称，加入只需昵称 + 六位房间码。昵称去首尾空白、移除控制字符后按 Unicode 码点保留中文，最多 16 个码点；空值/纯空白拒绝（`INVALID_NAME`）。
-- **同名允许**：身份由服务端生成的 `playerId` 与 `reconnectToken` 唯一确定；`full.you.playerId` 是每个视角的本地 ID（2–8 人各自不同），客户端必须用它定位自己的洞，用 `seats[].colorA/name` 或后缀区分同名玩家。
+- **无账号体系**：建房只需昵称，加入只需昵称 + 六位房间码。昵称清洗控制/不可见字符、折叠空白并去首尾，按 Unicode 码点保留中文与可见 emoji 组合（单个 😀 算 1 个码点）；服务端最多 16 个码点，前端输入上限 12 个码点并整字截断；清洗后为空或仅剩不可见字符拒绝（`INVALID_NAME`）。
+- **房间内昵称唯一、跨房可同名**：`joinRoom` 与房间内在席真人（含掉线保留席）比较实际展示名，查重键经 NFKC 归一化并忽略大小写、全半角、空白及 Unicode 默认可忽略字符；重名返回 `NAME_TAKEN`（不占席、不挤掉原玩家），主动离开或保留席到期释放后（无需等待下一次定时清扫）可再次使用，不同房间可同名。身份由服务端生成的 `playerId` 与 `reconnectToken` 唯一确定；`full.you.playerId` 是每个视角的本地 ID（2–8 人各自不同），客户端必须用它定位自己的洞。AI 补位名自动避让房内真人及彼此，不影响 AI 难度属性。
 - **颜色**：`PLAYER_COLORS` 提供 8 套主题（`id/colorA/colorB/colorC`）。未指定或冲突时分配第一个空闲色；成员离开/新一轮空闲色自动释放。
 - **邀请只包含房间码**：邀请链接形如 `?room=ABCDEF`（客户端生成）；房间码为 6 位大写字母数字（去除易混淆字符的 32 字母表拼接）。邀请链接不携带任何凭据。
-- **重连凭据**：建房/入房时服务端通过 `welcome.reconnectToken` 下发 32 位十六进制随机串（128 bit）；`full.you.reconnectToken` 仅下发给本人。开局前（大厅/倒计时）凭据同样有效（声明 `lobbyReconnect` 能力的客户端），`matchId` 为空；服务端校验 `(roomId, playerId, reconnectToken)` 三元组，绝不按昵称或 `playerId` 单独恢复；错误凭据/他人凭据返回 `INVALID_TOKEN`，不会挤掉在线玩家。旧连接被同凭据新连接替换时收到 `4001 replaced`，不新增席位。
-- **房主**：开局前由建房者担任；房主意外掉线时在保留窗口内继续保留房主席位与权限（3 分钟），超时清理或主动退出时才转给剩余在线真人中最早加入者；全员离线且大厅无保留席位时回收。对局中掉线/离开后立即转给剩余在线真人中最早加入者；全员离线时 `hostId=null`，对局中首位有效重连者接任，原房主随后回来仍是普通成员。结算后回大厅（`rematch`）时对离线成员清出席位并交给最早加入的在线真人。
+- **重连凭据**：建房/入房时服务端通过 `welcome.reconnectToken` 下发 32 位十六进制随机串（128 bit）；`full.you.reconnectToken` 仅下发给本人。开局前（大厅/倒计时）凭据同样有效（声明 `lobbyReconnect` 能力的客户端），`matchId` 为空；服务端校验 `(roomId, playerId, reconnectToken)` 三元组，绝不按昵称或 `playerId` 单独恢复。声明能力且席位尚在时错误凭据/他人凭据返回 `INVALID_TOKEN`，不会挤掉在线玩家；未声明能力或席位已释放返回 `NOT_RECONNECTABLE`，空房已回收返回 `ROOM_NOT_FOUND`。旧连接被同凭据新连接替换时收到 `4001 replaced`，不新增席位。
+- **房主**：开局前由建房者担任；仅大厅阶段的当前房主可通过 `transferHost` 主动转让给同房在线的其他真人（倒计时、对局中与结算阶段拒绝，见 §2.1）。转让成功只把 `roomId` 内 `hostId` 切换为 `targetPlayerId` 并广播 `roomState`（`members[].isHost` 同步更新）：**保留所有成员准备状态**、`aiFill` 设置、房间码与邀请链接、席位/昵称/颜色、连接和 `(roomId, playerId, reconnectToken)` 重连身份；原房主立即失去开始对局、修改补位与再次转让等权限并成为普通成员（凭据不变，在线替换后仍不夺回房主），新房主获得全部房主权限并可再次转让或转回。离线保留席、AI、自己、外房玩家或其他无效目标均不可作为受让人且不改变状态。房主意外掉线时在保留窗口内继续保留房主席位与权限（3 分钟，按当前新房主身份计算；原房主按普通成员窗口），超时清理或主动退出时才转给剩余在线真人中最早加入者；全员离线且大厅无保留席位时回收。对局中掉线/离开后立即转给剩余在线真人中最早加入者；全员离线时 `hostId=null`，对局中首位有效重连者接任，原房主随后回来仍是普通成员。结算后回大厅（`rematch`）时对离线成员清出席位并清准备，当前房主仍在线则保留房主身份（含转让后的新房主），否则交给最早加入的在线真人。
 
 ---
 
@@ -215,35 +216,45 @@ setInterval(() => {
 2. **帧初到期**：道具到期、连击到期、复活（`respawnAt <= f`，结算后不再复活）、行人/车辆再生、道具再生、权威小物滚动补给（周期检查，见第 5 步）；`f === 1700` 预告 3 个金箱落点；`f === 1800` 激活 3 个金箱。随后保存**本帧判定快照**：`r0 = 半径`、保护（`f < shieldUntil`）、boost/double/magnet 是否有效（`f < until`）。
 3. **移动与动态实体**：
    - **3a 行驶车辆**：`kind === 'car'` 且带 `routeId` 的 10 辆行驶车沿路线以 `speed * 0.05` 前进（在路端沿半圆弧掉头，驶入对向车道）；路边 15 辆静止车与餐车无 `routeId`，保持位置/朝向不变，作为行人的障碍（不阻挡黑洞）。
-   - **3b 玩家**：截取本帧输入（见 §4.3）后，真人按加速度模型移动、AI 按决策移动；使用 `r0` 与帧初 boost；位置只按有效边界（以 `full.layout.bounds` 为准）钳制，黑洞可自由穿过任意不可吞场景物（含建筑、地标、树、道具、静止车、过大的行驶车），不被推出/阻挡，原吞食体型门槛仍生效（见第 5 步）。**玩家之间不做分离推挤**，体型接近可交错通过。
+   - **3b 玩家**：截取本帧输入（见 §4.3）后，真人按共享 `MOVE_MODEL` 的加速度模型移动：目标满速为 `(11.2 - 0.38 * clamp(r0, 1.05, 5.45)) * (boost ? 1.62 : 1)`（小洞更快、大洞稍慢；加速度 62 / 减速度 50，客户端本地预演共用），AI 按决策移动；使用 `r0` 与帧初 boost；位置只按有效边界（以 `full.layout.bounds` 为准）钳制，黑洞可自由穿过任意不可吞场景物（含建筑、地标、树、道具、静止车、过大的行驶车），不被推出/阻挡，原吞食体型门槛仍生效（见第 5 步）。**玩家之间不做分离推挤**，体型接近可交错通过。
    - **3c 行人**（数量按布局 `PED_ROUTE_PLAN` / 实际路线人数，当前密度仍在调参，不固定为旧版人数；`kind === 'ped'` 带 `routeId`）：在洞口移动之后、吃/互吞判定之前更新（与单机顺序一致）。每帧按状态机运行：`walk` 沿路线投影跟随 → 有存活洞进入其“触发半径” `((2.75 + min(洞半径, 4.2) * 1.1) * vision)` 时进入 `react`（停顿 `reaction` 秒并转向威胁）→ 主要威胁仍在则 `flee`（对触发半径 ×1.34 内所有洞做加权排斥 + 上次逃离方向滞回，绕障选向，最高 `fleeSpeed`）→ 威胁解除后 `calm`（投影回路线；若路线前方被静止的洞守住则原地等待，避免循环）→ 距路线 < 0.34 时恢复 `walk`。`walkSpeed/fleeSpeed/reaction/vision/avoidSide` 按实体 ID 数字后缀确定性推导，与单机一致。行人独立绕障：被建筑/地标/树/道具/静止车（AABB/圆）推出并抵消入墙速度，**不瞬移、不穿障碍**；只有隐式自由逃离，不离开边界。
 4. **玩家互吞**：仅用移动后的位置、`r0` 与帧初保护状态。**按 `r0` 降序逐组处理**（同半径为一组，组内先计算胜者再统一结算）；被吞者立即退出本帧后续判定，**已死亡者不得再争抢**。对每个可吞目标，在仍存活的合格吞者中：**先比帧初半径（大者优先）→ 再比中心距离（近者优先）→ 完全等距按固定席位号**；因此较大但稍远的洞仍优先于较小且更近的洞。吞者固定 `+260` 分（一栋普通住宅基础分，独立于连击/双倍/金箱），`opponentsEaten+1`，**不增加体型、不改变连击**；被吞者**保留全部积分**，清空连击与全部临时效果（发 `powerupEnd`），`respawnAt = T+60`，下一次移动/争抢从 T+60 帧开始。
 5. **城市物品 / 金箱争抢**：仅本帧未被吞且存活的席位参与，使用 `r0`、帧初 double/magnet 状态与移动后位置（**城市物品/金箱/普通道具只按距离与席位，不比较洞半径**）：
    - 普通城市实体：可吞条件 `def.size <= r0 * 1.0`；到达条件 `d <= r0 + def.size * 0.28`（中心到洞心距离）；获胜者在合格幸存者中取 `d` 最小，完全等距按席位号（较大但更远的洞不会优先）。
    - 磁力（`f < magnetUntil`）：只对普通小件（`ped/prop/tree/car`）额外允许 `d <= 8.4 + r0 * 2.2` 的收集范围；仍受 `def.size <= r0` 限制；对建筑、玩家、道具、金箱无效。
    - 城市计分：`combo = (连击仍有效 ? combo+1 : 1)`，`comboUntil = f + 60`（inclusive，T 帧吃的连击到 T+60 仍可续）；倍率统一调用单机 `scoreMultiplier(combo, doubleActive, false)`：`comboMultiplier(combo) = min(3, 1+floor(combo/2))`（`COMBO_CAP=3`），再乘双倍 2，并受 `MAX_MULTIPLIER=4` 封顶（**最多 4 倍，不会出现 6 倍**）；`points = def.score * multiplier`；`eaten+1`，建筑类（`house/building/tall/landmark`）另计 `buildingsEaten+1`。
-   - 成长（`server/src/balance.ts::balancedGrowthArea`，对所有席位/角色完全一致，详见 §4.2.1）：以单机 `growthArea(size)`（`size <= 1.9` 为 `0.23*size^1.68`；更大尺寸按 `GROWTH_DIMINISH_POWER = 0.68` 软化，有效幂 `1.68 - 0.68 = 1.0`，随尺寸严格递增，不再递减）为基础；`r = min(MAX_RADIUS(5.45), sqrt(r² + balancedGrowthArea(size, kind, r)))`；升级发 `levelUp`。金箱不成长（固定 520 分），道具不成长。
+   - 成长（`server/src/balance.ts::balancedGrowthArea`，对所有席位/角色完全一致，详见 §4.2.1）：以单机 `growthArea(size)`（`size <= 1.9` 为 `0.23*size^1.68`；更大尺寸按 `GROWTH_DIMINISH_POWER = 0.68` 软化，有效幂 `1.68 - 0.68 = 1.0`，随尺寸严格递增，不再递减）为基础，叠加小件低半径追赶、大件/吃楼系数与高半径平滑衰减；`r = min(MAX_RADIUS(5.45), sqrt(r² + balancedGrowthArea(size, kind, r)))`；升级发 `levelUp`。金箱不成长（固定 520 分），道具不成长。
    - 金箱（`kind === 'gold'`，`f >= 1800` 且已激活）：任意体型可吞，不设最小体型与大小门槛；到达条件 `d <= r0`；同样最近者胜、等距席位号；固定 `+520` 分（两栋普通住宅基础分），`goldCrates+1`，**不受 double/连击影响、不改变连击、不增加体型**。
-   - 每个对象当前这次出现只结算一次，立即 `active=false`；静态实体默认不再出现（`respawnAt=0`）。普通低分小 prop（仅 `kind === 'prop'` 的低分普通小物；水景/摊位/餐车/沙堡/地标/道具/行人/车辆/金箱/末段货物不参与）被吞后写入计划回归帧，由服务端权威补给按分区枯竭程度与相对目标小批量滚动补回原 ID/原位；补给避开出生/复活/拾取/金箱驻点及存活洞的可吞范围与磁铁范围，使用独立确定性随机流、不消耗主 RNG，同一小物被吞后冷却固定 120 帧（6 秒），到期后按分区预算滚动回归；随席位数变化的是目标活跃量、每波上限与整局总预算（具体系数仍在试调，以 `server/src/supply.ts` 为准），不新增实体或协议字段。行人/车辆 `respawnAt = f + (80..140)` / `f + (240..360)`（4–7 / 12–18 秒，种子随机）；再生时回到路线起点位姿（行人重置为 `walk` 并清空威胁记忆/速度方向）；**同一 ID 再次出现后可重新争抢**。
+   - 每个对象当前这次出现只结算一次，立即 `active=false`；静态实体默认不再出现（`respawnAt=0`）；普通原始建筑被吞后由重建系统按 §4.2.2 重新激活其 `rebuild_<sourceId>` 定义（地标/金箱/空投不重建）。普通低分小 prop（仅 `kind === 'prop'` 的低分普通小物；水景/摊位/餐车/沙堡/地标/道具/行人/车辆/金箱/末段货物不参与）被吞后写入计划回归帧，由服务端权威补给按分区枯竭程度与相对目标小批量滚动补回原 ID/原位；补给避开出生/复活/拾取/金箱驻点及存活洞的可吞范围与磁铁范围，使用独立确定性随机流、不消耗主 RNG，同一小物被吞后冷却固定 120 帧（6 秒），到期后按分区预算滚动回归；随席位数变化的是目标活跃量、每波上限与整局总预算（具体系数仍在试调，以 `server/src/supply.ts` 为准），不新增实体或协议字段。行人/车辆 `respawnAt = f + (80..140)` / `f + (240..360)`（4–7 / 12–18 秒，种子随机）；再生时回到路线起点位姿（行人重置为 `walk` 并清空威胁记忆/速度方向）；**同一 ID 再次出现后可重新争抢**。
 6. **道具争抢**：存活席位中 `d <= r0 + 1.05` 者最近获胜（等距席位号）；`active=false`，`respawnAt = f + 220`（11 秒）；帧 T 拾取的道具**从 T+1 帧生效**，持续 N 帧时最后有效帧为 `T+N`，即 `until = T+1+N`（exclusive 截止帧），帧 `T+N+1` 开始时到期并发 `powerupEnd`。同类刷新截止帧（覆盖，不叠加）；异类并存。`MAGNET_DURATION=9s(180帧)`、`BOOST_DURATION=5.5s(110帧)`、`DOUBLE_DURATION=11s(220帧)`。本帧拾取的双倍不影响本帧已结算的城市场景（double 在步骤 5 前已捕获）。
 7. **收尾**：更新 `tick=f`；若 `f === 2399` 冻结结算并附 `roundEnd` 事件。此后不再有任何有效帧与得分。
 
 ### 4.2.1 好友房多人平衡调优（`server/src/balance.ts`）
 
-为让更多参与者逐步吃到楼、同时保留末段可追目标，联机权威引擎在**不改协议、移动模型、互吞/复活/倍率/金箱/计分仲裁、不暗塞分/不强制 PvP** 的前提下，只调整了两类规则（对全部席位一致）：
+为让更多参与者逐步吃到楼、同时保留末段可追目标，联机权威引擎在**不改协议、互吞/复活/倍率/金箱/计分仲裁、不暗塞分/不强制 PvP** 的前提下，对全部席位统一调整成长曲线与 AI 参数：
 
 1. **成长曲线**（`balancedGrowthArea(defSize, defKind, currentRadius)`；所有真人/AI 席位同公式）：
-   - **低半径吃小件加成**：`kind ∈ {ped, prop, tree, car}` 且 `r < smallGrowthBoostEndRadius(2.85)` 时，成长乘 `1 + (smallGrowthBoostMax(2.05) - 1) * clamp((2.85 - r)/(2.85 - 0.92), 0, 1)`；在初始半径 0.92 处取峰值 2.05 倍，随半径线性回落到 1，达到 2.85 及以上恢复单机成长（加成有上限，不会超过 2.05 倍）。
-   - **吃楼成长系数**：`kind ∈ {house, building, tall, landmark}` 的成长统一乘 `buildingGrowthFactor = 0.55`（所有建筑类一致，含重建中档楼 `building` 与高塔 `tall`，不随半径变化）；相对单机保留 45% 抑制以避免连续吃楼无限滚大，同时让吞楼成长明显高于旧值 0.16。
-   - **单机同步曲线**：`src/game/sim/constants.ts` 的 `growthArea` 在 `size <= 1.9` 保持原开局小件曲线，`size > 1.9` 改为严格递增（高塔/大楼不再收益递减）；详见 [建筑与高塔成长曲线调整](building-growth.md)。
+   - **低半径吃小件加成**：仅原始小件 `kind ∈ {ped, prop, tree, car}` 且 `defSize <= 1.9`、`r < smallGrowthBoostEndRadius(2.85)` 时，成长乘 `1 + (smallGrowthBoostMax(2.05) - 1) * clamp((2.85 - r)/(2.85 - 0.92), 0, 1)`；在初始半径 0.92 处取峰值 2.05 倍，随半径线性回落到 1，达到 2.85 及以上取消追赶加成（高半径衰减另计）。尺寸 > 1.9 的大件（如池塘 `pond` 2.15）不享受小件追赶。
+   - **吃楼/大件系数**：`kind ∈ {house, building, tall, landmark}` 或 `defSize > 1.9` 的目标统一乘 `buildingGrowthFactor = 0.55`（相对单机保留 45% 抑制，含重建中档楼 `building`、重建高塔 `tall` 与 >1.9 大件，不随半径变化），修复大件误吃小件加成导致的倒挂。
+   - **高半径平滑衰减**：当前半径 `r > 4.35` 时，普通小件、普通建筑/地标及 >1.9 大件的成长再乘 `1 - (1 - 0.10) * smoothstep((r - 4.35)/(5.45 - 4.35))`（`smoothstep(t)=t²(3-2t)`），到 `MAX_RADIUS(5.45)` 降至 0.10 倍；**真正高塔**（`kind === 'tall'` 且 `defSize >= 4.35`，含重建高塔）只乘 0.55，不吃高半径衰减。尺寸 < 4.35 的普通 `tall` 楼仍按普通建筑曲线衰减。
+   - **单机基础曲线**：`src/game/sim/constants.ts` 的 `growthArea` 在 `size <= 1.9` 保持原开局小件曲线，`size > 1.9` 改为严格递增（高塔/大楼不再收益递减）；当前高半径衰减仅在联机生效，详见 [建筑与高塔成长曲线调整](building-growth.md)。
    - **半径封顶**：最终仍 `min(MAX_RADIUS = 5.45, sqrt(r² + …))`；金箱/道具不成长。
-   - 未采用“小住宅延迟再生”方案（没有新增实体/事件、未改动地标/金箱、无重复消失事件风险；客户端显示路径完全沿用既有 `layout.entities`/`active` 差量）。
+   - 重建建筑同样走上述成长公式（中档楼 `building`、高塔 `tall`）。
 2. **AI 决策/移动**（`MP_BALANCE`，对所有 AI 席位包括补位与真人接管统一生效）：
-   - 移动速度：`ai.speed + 0.9 + min(r, 5.45) * 0.28`（原为 `ai.speed + r * 0.28`；仍低于真人基础速度）。
+   - 移动速度：`ai.speed + 1.81`（`aiSpeedBonus=1.81`、`aiRadiusSpeed=0`：固定中等体型加成，不随半径增大加速；受威胁逃跑时再乘 1.13；仍低于真人基础速度）。
    - 思考间隔：`4 + floor(rand*3)` 帧（4~6 帧；原 6~10 帧），更及时切换目标。
    - 追击其他洞的收益权重：×0.22（原 1.0），减少 AI 互相追逐/互吞而忽略发育；互吞规则本身不变。
    - 加速度：42（原 34）。
-   - 调优前后 216 局对照与取舍见 §10.3。
+   - 调优前后 216 局旧参数对照与取舍见 §10.3（历史记录）。
+
+### 4.2.2 多人建筑重建（街区更新）
+
+- **静态定义**：每栋原始普通建筑（`kind ∈ {house, building, tall}`）在 `layout.entities` 末尾附带一个独立 ID 为 `rebuild_<sourceId>` 的替代定义（位于原址 `x/z/rotY`，沿用原地块 `w/d`，不放大），开局 `active=false`；原地图实体、生成指纹、地标、金箱、出生点与开局选择不变。地标（`landmark`）、金箱与空投/货物不重建；只有原楼被真正吞掉后才进入重建流程，未被吞不会生成。属性由 `mapSeed + sourceId` 确定性推导，重建使用独立随机流，不消耗主对局 RNG；同种子可复现，每局/重开重置为全部 inactive。
+- **替代类型**：原 `tall` 楼对应高塔 `variant = renewal_tower`（`kind='tall'`，`size 4.35~5.1`、高 13~16、基础分 760~900）；其余普通楼对应中档楼 `variant = renewal_terrace`（`kind='building'`，`size 2.35~3.35`、高 6~9、基础分 340~480）。重建楼被吞后按普通建筑规则计分、成长、计入 `eaten/buildingsEaten`，并产生普通 `eat` 事件（带 `kind/variant`）；不新增实体 ID 或事件类型。
+- **多人时间窗口与冷却**：窗口从赛程 20%（120 秒局为 24 秒）到结束前 1 秒，每 1 秒检查一批；冷却按地块中心到最近存活洞（含 AI）的距离分级：远处 ≥24 为 4–6 秒、中距 16 至不足 24 为 8–10 秒、近处 <16 不重建（持续推迟到无活洞靠近）。所有活洞仍须满足硬安全距离 `7 + r*1.4 + max(w,d)/2*0.5`；距地块矩形边缘须为活跃行人留 3、行驶车留 2.4、金箱/空投留 1.4、活跃拾取点留 0.9，且原址无活动静物重叠(0.1)；同批及已激活重建楼中心间距 ≥14。冷却按地块确定性计算，并在原楼或上一轮重建楼被吞的时刻重新开始。
+- **动态上限与批次**：同时活跃重建楼上限 `4..18`（基础 `seats*2`，2/4/8 席为 4/8/16；按实际清空次数 `consumedTotal` 每 `max(4,seats)` 次 +1、最多 +3，故 2/4/8 席最高 7/11/18）；每批激活上限由 `max(2, ceil(seats*0.75))` 加消耗加成（最多 +2）得出，跨席位数范围为 2..8。高塔仅在至少一个存活洞能吃它（`size <= r * EAT_RATIO`，即 `r >= size`）时允许激活，同时活跃高塔最多占上限 35%（至少 1 座）、每批最多 2 座；场上无高塔且存在合法就绪高塔时优先占第一个名额。每批候选以种子 Fisher–Yates 随机顺序选取并优先远处地块。
+- **有限多轮**：同一地块可重建轮数按席位数封顶：2 人 3 轮、3–4 人 4 轮、5–6 人 5 轮、7–8 人 6 轮。原楼被吞开始第 1 轮；重建楼被吞后同一 `rebuild_<sourceId>` ID 再次进入冷却，冷却后仍可在原址重新激活，直至耗尽；每轮被吞都重新计分/成长，耗尽后该地块永久为空地。`getRebuildStats()` 仅诊断用，不进入协议。
+- **快照与差量**：激活和吞食重建楼都通过既有 `entities` 差量表达（`active:true, respawnAt:0` / `active:false, respawnAt:0`），无新增消息/事件/协议字段；`full` 携带全部静态重建定义及当前激活状态，重连/`requestFull` 可直接恢复，无需重放历史。
 
 ### 4.3 输入截取与归零
 
@@ -263,7 +274,8 @@ setInterval(() => {
 | 项 | 单机 `src/game/sim` | 好友对战（权威服务端） |
 | --- | --- | --- |
 | 步长/时基 | 60Hz `dt=1/60`，以秒计 | 20Hz `dt=0.05`，全部以帧号计；0..2399 |
-| 城市基础分/连击/成长/倍率 | 单机表 | **复用** `def.score`、`comboMultiplier`、`growthArea`、`levelForRadius`、`MAX_RADIUS`；倍率调用 `scoreMultiplier(combo, doubleActive, false)` 并封顶 `MAX_MULTIPLIER=4`；**成长在单机 `growthArea` 上叠加联机 `balancedGrowthArea`：小件低半径最高 ×2.05 线性回落、吃楼 ×0.55、半径仍封顶 5.45** |
+| 城市基础分/连击/成长/倍率 | 单机表 | **复用** `def.score`、`comboMultiplier`、`growthArea`、`levelForRadius`、`MAX_RADIUS`；倍率调用 `scoreMultiplier(combo, doubleActive, false)` 并封顶 `MAX_MULTIPLIER=4`；**成长在单机 `growthArea` 上叠加联机 `balancedGrowthArea`：仅 ≤1.9 小件低半径最高 ×2.05 线性回落、建筑/地标及 >1.9 大件 ×0.55、r>4.35 普通对象平滑衰减至 ×0.10、真正高塔（tall 且 size≥4.35）仅 ×0.55 不衰减，半径仍封顶 5.45** |
+| 玩家移速 | 与联机一致（`MOVE_MODEL` 与单机常量对齐）：目标满速 `(11.2 - 0.38 * clamp(r,1.05,5.45)) * (boost ? 1.62 : 1)`，加速 62 / 减速 50 | 同左（小洞更快、大洞稍慢；加速道具倍率 1.62），服务端与客户端预演共用 |
 | 互吞门槛 | `1.16` 倍，`d <= r + 0.3r` | `1.25` 倍，`d <= r`（中心进入洞口） |
 | 吞对手奖励 | 按分数百分比 + 成长，被吞扣 20% | 固定 `+260`，不成长、不受连击/双倍影响；被吞者**保留积分** |
 | 被吞复活 | 2.4s/5s，半径系数 0.68/0.74 | 统一 60 帧（3s），系数 0.85，最低初始半径 `NET_START_RADIUS`（= 0.92） |
@@ -273,9 +285,10 @@ setInterval(() => {
 | 道具时长/生效 | 秒，立即 | 帧：magnet 180 / boost 110 / double 220；帧 T 拾取从 T+1 生效，最后有效帧 T+N |
 | 互吞裁决 | 按配对距离 | 按帧初半径降序逐组处理；同目标先比半径大、再比中心距离近、最后按开局抽定的固定席位号；城市/金箱/普通道具仍只按距离与席位 |
 | 玩家间碰撞 | 有分离推挤 | 无分离推挤，可交错通过 |
+| 普通建筑重建 | 普通房屋/楼房/高塔被吞后原址重建一次（窗口 35%–85%、每 2 秒检查、冷却 12 秒、每批最多 2/同时最多 3、间距 ≥14；真正高塔需可吞；重建楼被吞后不再重建；地标/金箱/空投不重建） | 按 §4.2.2：窗口 20%–结束前 1 秒、每 1 秒检查、远处 4–6 秒/中距 8–10 秒/近处推迟、动态上限 4–18 与每批 2–8、单地块 3–6 轮、同 ID 复用、独立种子与 full/delta 恢复 |
 | 小物回补/补给 | 仅被吞普通低分小 prop 延迟后按街区/局部枯竭分批分散回补原 ID/原位，避让存活洞与玩家、分区间隔与整局上限、独立随机流；大件/水景/特殊物不重刷 | 权威补给只滚动回收原布局中的低分普通小 prop（排除特殊/非 prop），冷却固定 6 秒，按分区枯竭与相对目标小批量补回原位；避让驻点/活洞可吞与磁铁范围，独立确定性随机流，活跃目标/每波上限/总预算按席位数与池规模缩放并仍随版本试调（`server/src/supply.ts`） |
 | 复活选点 | 安全/威胁随机加权，同等安全时附近可吞资源加成 | 确定性安全档（最近威胁距离容差 2 格）内 3r 全部可吞非金箱总分 → 可吞小物数量 → 可吞小物分值 → 威胁距离 → 候选 id |
-| AI 随机/移动 | 单机 AI 启发式；速度约 6.0~6.35+0.28r | 由对局种子驱动的确定性随机（同种子同输入结果一致）；联机 AI 速度 `ai.speed+0.9+0.28r`、思考 4~6 帧、追击权重 ×0.22、加速度 42（`server/src/balance.ts`） |
+| AI 随机/移动 | 单机 AI 启发式；基础速度 + 固定中等体型加成（约 +0.91），不随半径增大；受威胁逃跑 ×1.13 | 由对局种子驱动的确定性随机（同种子同输入结果一致）；联机 AI 速度 `ai.speed+1.81`（固定加成、不随半径变化），受威胁逃跑 ×1.13，思考 4~6 帧、追击权重 ×0.22、加速度 42（`server/src/balance.ts`） |
 | 行人/车辆 | 按布局 `PED_ROUTE_PLAN` / 实际路线人数的行人行为状态机 + 10 行驶车 + 15 路边静止车/餐车 | **同语义**：黑洞可自由穿过任意不可吞场景物（原体型门槛仍生效）；行人 walk/react/flee/calm、独立绕障不瞬移；行驶车沿闭环路线在路端掉头、静止车不动可被大洞吞；权威状态随 full 下发，偶数帧差量更新 |
 
 ---
@@ -294,7 +307,7 @@ interface FullSnapshot {
   seats: MatchSeatInfo[];       // 固定席位顺序（0..N-1），重连不改
   layout: RoundLayout;          // 完整地图定义（见下）
   holes: NetHoleState[];        // 全部席位完整当前态
-  entities: NetEntityState[];   // 全部实体当前态（含非活跃的静态被吃物与未激活金箱）
+  entities: NetEntityState[];   // 全部实体当前态（含非活跃的静态被吃物、未激活金箱与未激活重建定义）
   pickups: NetPickupState[];    // 全部道具
   goldPreview: GoldCratePosition[] | null;
   goldActive: boolean;
@@ -304,7 +317,7 @@ interface FullSnapshot {
 }
 ```
 
-- **完整地图**：`layout = { version, seed, mapVersion, mapSeed, blockThemes, bounds, entities: EntityDef[], pickups: PickupDef[], routes: RouteDef[], respawnPoints, initialSpawns, goldSpawns }`。`EntityDef/PickupDef/RouteDef` 复用单机 `src/game/sim/types.ts` 的形状与字段语义（渲染层无需重建数据）。
+- **完整地图**：`layout = { version, seed, mapVersion, mapSeed, blockThemes, bounds, entities: EntityDef[], pickups: PickupDef[], routes: RouteDef[], respawnPoints, initialSpawns, goldSpawns }`。`EntityDef/PickupDef/RouteDef` 复用单机 `src/game/sim/types.ts` 的形状与字段语义（渲染层无需重建数据）。完整地图的 `entities` 在原始生成实体末尾附带每栋原始普通楼一个 `rebuild_<sourceId>` 静态定义（`variant = renewal_terrace/renewal_tower`，位于原址并沿用原地块 `w/d`，初始 `active=false`，见 §4.2.2），不改变原地图指纹、地标、金箱与出生点。
   - 每房布局直接调用单机按种子地图生成 API `src/game/sim/mapgen.ts::generateMap(seed)`，并把结果深拷贝为独立 `RoundLayout`（无第二套地图生成器，也不修改 `src` 或生成器缓存）。当前为地图生成 v3（`mapVersion = 3`）：可玩区域为 154×132 矩形（`x∈[-78,76]`、`z∈[-66,66]`，城墙在边界外约 1.12 单位连续围合、墙外为水），包含城市街区、主题区、可进入的外圈公园与东侧步道/海滩；四周有效边界以 `full.layout.bounds` 为准；`version = "bh-mapgen-<mapVersion>"`、`mapSeed = seed`、`blockThemes` 为 A1..D4 的主题映射。
   - **固定骨架与随机范围**：海岸线、道路网、A1..D4 共 16 街区、固定行人/车道路线网、外圈公园地基/步道、外圈 26 棵可吞树、固定公园池塘 `park_pond`、街灯、海岸棕榈、中央开局锥桶与地标 ID（摩天轮/灯塔锚点固定，蛋糕钟楼随甜点街区中心）不随种子变化；按种子变化的是街区模板/主题、楼群规格/配色/店名、街区随机树木、楼间长椅与花盆、街边小物与停放车、8 个道具的类型与点位、金箱点位，以及新增区域物件布局/配色（含南侧水景花园按种子放置的池塘/喷泉）等。
   - **可吞水景与 9 类新物件**：`pond`、`fountain`、`market_stall`、`fruit_crate`、`picnic_basket`、`beach_ball`、`skateboard`、`mailbox`、`ice_cart` 均为 `kind:'prop'` 实体，可被足够大的洞吞食（沿用统一体型门槛；池塘/喷泉也遵循同一门槛而非静态装饰，含固定 `park_pond` 与南侧水景花园按种子放置的水景）；新增区域与物件使用独立 `zoneRng`，保留既有核心城市的种子随机序列。
@@ -340,7 +353,7 @@ interface DeltaMessage {
 ```
 
 - **洞**：`holes` 每帧包含全部 2–8 席的**动态字段**（`id, x,z,vx,vz,r, score, alive, respawnAt, shieldUntil, combo, comboUntil, magnetUntil, boostUntil, doubleUntil, aiControlled, level, eaten, buildingsEaten, opponentsEaten, goldCrates`）；`seat/name/isHuman/colorA/B/C` 等静态身份只在 `full.seats`/`full.holes` 中提供。`applyDelta` 负责合并。
-- **静物不重复全量**：静态实体、全部实体定义、路线定义、道具定义只在 `full.layout` 中发送。差量里 `entities` 只含变化项（例如建筑/静止车被吃 `active:false`，静态 `respawnAt=0`；低分普通小 prop 由权威补给写入/清零计划 `respawnAt` 并原位回归）；全部活跃行人/行驶车（行人数量按布局 `PED_ROUTE_PLAN` / 实际路线人数，另有 10 行驶车）的位置/朝向/行人状态在偶数帧（tick 为偶数，10Hz）随差量下发，可在 50ms 内插值。行人条目含 `vx,vz,pedMode,reactUntil,alertX,alertZ,threatHoleId,fleeDirX,fleeDirZ,avoidSide`（JSON 有限数，`threatHoleId` 可为 `null`），`applyDelta` 会合并这些字段；静止车无 `pedMode/vx/vz`。奇数帧通常只有 `holes`、`events`、`acks` 等（约 2.6KB；偶数帧约 9.2KB，为旧版实测）。`applyDelta` 合并实体时，`active:true` 且未给 `respawnAt` 会把 `respawnAt` 归 0。
+- **静物不重复全量**：静态实体、全部实体定义、路线定义、道具定义只在 `full.layout` 中发送。差量里 `entities` 只含变化项（例如建筑/静止车被吃 `active:false`，静态 `respawnAt=0`；普通楼重建激活/重建楼被吞也以既有实体变化项写入 `active:true/false`、`respawnAt=0`，见 §4.2.2；低分普通小 prop 由权威补给写入/清零计划 `respawnAt` 并原位回归）；全部活跃行人/行驶车（行人数量按布局 `PED_ROUTE_PLAN` / 实际路线人数，另有 10 行驶车）的位置/朝向/行人状态在偶数帧（tick 为偶数，10Hz）随差量下发，可在 50ms 内插值。行人条目含 `vx,vz,pedMode,reactUntil,alertX,alertZ,threatHoleId,fleeDirX,fleeDirZ,avoidSide`（JSON 有限数，`threatHoleId` 可为 `null`），`applyDelta` 会合并这些字段；静止车无 `pedMode/vx/vz`。奇数帧通常只有 `holes`、`events`、`acks` 等（约 2.6KB；偶数帧约 9.2KB，为旧版实测）。`applyDelta` 合并实体时，`active:true` 且未给 `respawnAt` 会把 `respawnAt` 归 0。
 - **基线规则**：`delta.baseTick` 必须等于客户端当前 `tick`；否则 `applyDelta` 返回 `BASE_MISMATCH`，客户端应发送 `requestFull`。旧局（`roomId/matchId` 不同）返回 `MATCH_MISMATCH` 丢弃；`tick <= 当前 tick` 返回 `STALE_DELTA` 丢弃；事件 `id <= lastEventId` 被过滤，不重复触发画面/音效。WS 是可靠有序传输；服务端不会对某连接回滚或补发已跳过的帧。
 - **数值精度**：内部模拟为双精度；输出到快照前位置/速度/路线距离量化到 3 位小数、半径/朝向 4 位小数，保证 JSON 体积与跨端一致。所有输出数值均为有限数，**不出现 `Infinity/NaN`**。
 
@@ -348,7 +361,7 @@ interface DeltaMessage {
 
 | 单机类型 | 网络对应 | 差异 |
 | --- | --- | --- |
-| `EntityDef` / `PickupDef` / `RouteDef` / `MapLayout` | `RoundLayout` 中同名字段 + `mapVersion/mapSeed/blockThemes` | 直接复用生成器 `generateMap(seed)` 的实体/道具/路线；过滤单机金箱与 `cargo/drop`，金箱 def 改为联机 3 个 `gold_01..03`（`score=520`、`solidR=0`） |
+| `EntityDef` / `PickupDef` / `RouteDef` / `MapLayout` | `RoundLayout` 中同名字段 + `mapVersion/mapSeed/blockThemes` | 直接复用生成器 `generateMap(seed)` 的实体/道具/路线；过滤单机金箱与 `cargo/drop`，金箱 def 改为联机 3 个 `gold_01..03`（`score=520`、`solidR=0`）；另追加每栋普通楼的静态重建定义 `rebuild_<sourceId>`（`renewal_terrace`/`renewal_tower`，初始 inactive，见 §4.2.2） |
 | `HoleState` | `NetHoleState` | 复用 `id,name,colorA/B/C,x,z,vx,vz,r,score,alive,level,combo,comboUntil,magnetUntil,boostUntil,doubleUntil,shieldUntil,respawnAt`；时间字段单位改为帧；新增 `seat,isHuman,aiControlled,eaten,buildingsEaten,opponentsEaten,goldCrates`；移除内嵌 `ai`（AI 由服务端持有）；`until` 字段为 exclusive，`comboUntil` 为 inclusive；`respawnAt=0` 表示无计划（替代 `Infinity`） |
 | `EntityState` | `NetEntityState` | 复用 `id,active,x,z,rotY,respawnAt,dist`，并新增行人可选状态 `vx,vz,pedMode,reactUntil,alertX,alertZ,threatHoleId,fleeDirX,fleeDirZ,avoidSide`（仅活跃行人输出；`alertX/alertZ` 无威胁时默认为自身位置）；`respawnAt=0` 表示无计划/不再出现（低分小 prop 由补给管理计划回归帧）；移除 `grabbed/bumpAt/dir`（网络磁力不拖拽实体） |
 | `PickupState` | `NetPickupState` | 相同字段 `id,active,respawnAt`（帧） |
@@ -378,9 +391,9 @@ interface DeltaMessage {
 ## 7. 连接生命周期、重连与清理
 
 ### 7.1 大厅与倒计时
-- 建房/入房默认仅昵称；六位码唯一；大厅容量 8 名真人（AI 不计入真人门槛，补位后总席位 8）。`createRoom/joinRoom` 可带 `capabilities: ['lobbyReconnect']`；服务端在 `welcome.capabilities` 回显。未声明能力的旧客户端保持原行为：大厅/倒计时掉线立即清出席位。
-- 声明能力的客户端在大厅/**倒计时**阶段掉线：保留成员席位/名字/颜色，`roomState.members[].online=false`（LobbyUI 显示等待重连），清除该成员准备状态。倒计时中掉线还会取消倒计时回大厅并清除所有真人准备。**房主保留席位与原房主权限 3 分钟**（即使只有房主，朋友仍可用原房间码加入等待）；普通成员保留 30 秒短时重连。窗口内凭 `(roomId, playerId, reconnectToken)` 发送 `reconnect`（省略 `matchId`）恢复原席位：同凭据新连接替换旧连接（旧连接 `4001 replaced`），不新增席位。超时后清扫器移除席位并释放颜色：房主超时后按加入顺序转交给在线真人；无真人则删除房间。房主或成员主动 `leave`（含未绑定连接携带凭据的放弃重连）立即移除席位/失效凭据并转交或删房。
-- 开局门槛：至少 2 名在线真人（AI 不算）；所有在线真人准备；仅房主可 `start`；修改 `aiFill` 会重置所有准备状态。满足后进入 3 秒倒计时并锁席（倒计时起新真人不能加入：`ROOM_STARTED`）。离线保留席位不拖住开局：房主开局时只校验在线真人并在锁席前释放离线席位。旧客户端/未声明能力席位无重连，旧 `reconnect` 仍返回 `NOT_RECONNECTABLE`。
+- 建房/入房默认仅昵称；六位码唯一；大厅容量 8 名真人（AI 不计入真人门槛，补位后总席位 8）；同房昵称唯一（重名 `joinRoom` 返回 `NAME_TAKEN`，跨房可同名，AI 补位名避让真人）。`createRoom/joinRoom` 可带 `capabilities: ['lobbyReconnect']`；服务端在 `welcome.capabilities` 回显。未声明能力的旧客户端保持原行为：大厅/倒计时掉线立即清出席位。仅大厅阶段允许当前房主通过 `transferHost` 转让房主；成功只换 `hostId` 并广播 `roomState`，保留准备状态、`aiFill`、邀请链接/房间码与所有成员重连身份（详见 §3）。
+- 声明能力的客户端在大厅/**倒计时**阶段掉线：保留成员席位/名字/颜色，`roomState.members[].online=false`（LobbyUI 显示等待重连），清除该成员准备状态。倒计时中掉线还会取消倒计时回大厅并清除所有真人准备。**房主保留席位与原房主权限 3 分钟**（即使只有房主，朋友仍可用原房间码加入等待）；普通成员保留 30 秒短时重连。窗口内凭 `(roomId, playerId, reconnectToken)` 发送 `reconnect`（省略 `matchId`）恢复原席位：同凭据新连接替换旧连接（旧连接 `4001 replaced`），不新增席位。超时后（加入/重连检查或清扫器）移除席位并释放颜色和昵称：房主超时后按加入顺序转交给在线真人；无真人则删除房间。加入/重连前先按当前时间清理已到期的开局前掉线席（无需等待下一次定时清扫），因此到期昵称可立即再用，已回收空房的加入/重连返回 `ROOM_NOT_FOUND`。房主或成员主动 `leave`（含未绑定连接携带凭据的放弃重连）立即移除席位/失效凭据并转交或删房。
+- 开局门槛：至少 2 名在线真人（AI 不算）；所有在线真人准备；仅房主可 `start`；修改 `aiFill` 会重置所有准备状态。满足后进入 3 秒倒计时并锁席（倒计时起新真人不能加入：`ROOM_STARTED`）。离线保留席位不拖住开局：房主开局时只校验在线真人并在锁席前释放离线席位。旧客户端/未声明能力席位无重连，旧 `reconnect` 仍返回 `NOT_RECONNECTABLE`。大厅离线席被开局清理后，持无 `matchId` 大厅凭据重连已 playing/ended 的房间同样返回带 `requestType:'reconnect'` 的 `NOT_RECONNECTABLE` 终态与中文原因（`对局已开始/已结束，原大厅席位已释放，请重新加入`），避免客户端卡在重试。
 
 ### 7.2 对局中掉线、重连与 AI 接管
 - 服务端在检测到连接关闭后的**下一帧** D 判定断线：该角色立即停止移动/输入清零、原地停留并可被吞；席位保留，凭据 15 秒（300 帧）内有效。房主权限即时转给最早加入的在线真人（全员离线则 `hostId=null`）；对局中不广播任何掉线/重连/房主变更，避免泄露重连状态。
@@ -388,11 +401,14 @@ interface DeltaMessage {
   - `R <= D+299`：恢复控制权；**重连帧 R 方向归零、不采纳任何输入**，帧末收到 `full`（`tick=R`），从 **R+1** 帧起接受新移动。
   - `R >= D+300`：帧初先由 AI 永久接管（保留原分数与体型，`aiControlled=true`，本局不再交还）；随后到达的重连请求只绑定为观战连接：返回 `full`（`you.spectator=true`），后续输入被忽略。
   - 旧连接（含在线被替换的情况）立即解绑并关闭（close code `4001`）；其排队输入全部丢弃；新连接从 `seq` 基线 0 重新计数（`full.you.lastProcessedSeq=0`，`acks[playerId]=0`）。新连接在重连请求之后、全量到达之前流水线发送的输入会保留到 R+1 帧按局 ID/序号过滤。
-  - 重连报错（`STALE_MATCH`/`INVALID_TOKEN`）立即返回，不进帧队列、不改变状态。
-- **主动退出**：`leave` 在对局中于下一帧初处理，直接交给 AI（`aiControlled=true`，保留原分数/体型，本局不再交还），从房间真人列表移除、凭据失效；若因此无人则立即回收房间。连接收到 `left` 后可继续用于创建/加入新房间。
+  - 重连终态拒绝（`STALE_MATCH`/`INVALID_TOKEN`/`NOT_RECONNECTABLE` 等）立即返回并带 `requestType:'reconnect'` 归因，不进帧队列、不改变状态；临时 `BUSY` 不带该字段以允许重试。对局中/结算阶段缺失或空 `matchId` 只可能来自已释放的大厅凭据，返回终态 `NOT_RECONNECTABLE`（`requestType:'reconnect'`）及中文原因，客户端应立即清除凭据并停止重试。
+- **主动退出**：`leave` 在对局中于下一帧初处理，直接交给 AI（`aiControlled=true`，保留原分数/体型，本局不再交还），从房间真人列表移除、凭据失效；若因此无人则立即回收房间。连接收到 `left` 后可继续用于创建/加入新房间。同一连接在帧间流水线发送有效 `reconnect` 紧接带凭据 `leave` 时，按受理顺序先重连后离房，`leave` 正常生效；被新连接接管的旧连接迟到 `leave` 仍由连接代次拒绝，不影响新页面控制。
 - **全员离线**：只要还有真人席位处于“离线但未接管且窗口未过期”状态，房间继续推进并保留；全部窗口过期（最后一席到 D+300 帧初接管）后立即回收房间、停止模拟。
 - **结算后**：`ended` 阶段重连（凭据有效且 `matchId` 等于本局）立即返回终局 `full`（只展示最终成绩）。全员离线后保留 15 秒（墙钟，由清扫器检查）等待重连查看成绩，之后回收；在线房间终局保留上限 `ENDED_TTL_MS`（默认 10 分钟）；大厅空闲超过 `LOBBY_IDLE_TTL_MS`（默认 30 分钟）回收。服务重启导致内存房间丢失时，客户端收到 `ROOM_NOT_FOUND`/连接关闭，应提示房间已结束并回大厅重建。
 - **旧局隔离**：所有对局消息必须匹配当前 `roomId` 与 `matchId`。旧局输入直接丢弃；旧局 `reconnect`/`requestFull`/`rematch`/`leave` 返回 `STALE_MATCH` 或无副作用；旧局 `getResult` 仍可取回冻结结果（若在最近 4 局内）。不同房间拥有独立 `Match`、布局、种子、计时器与结算，互不影响。
+
+### 7.3 对局记录持久化
+- 多人对局默认启用精简平衡记录并持久化到服务端本地磁盘（生产默认 `~/.black-hole-game/balance-records`，容器部署为 `/data/balance-records`；`BALANCE_RECORD_DIR=off` 可关闭）；房间状态本身仍只在进程内存。记录写入失败不影响对局进行，目录/权限/格式/保留与备份见 [部署指南](deploy.md)。
 
 ---
 
@@ -401,10 +417,10 @@ interface DeltaMessage {
 - 连接级：WS `maxPayloadBytes = 8192`（超限由 ws 以 1009 关闭）；二进制/非法 JSON 忽略；消息令牌桶 100 容量、30 条/秒；输入令牌桶 24 容量、20 条/秒；每连接待处理输入队列上限 32（丢最旧）；每帧每连接只取最高有效序号。
 - 输入校验：`seq` 为 1..2^31-1 整数；`moveX/moveZ` 必须为有限数值，归一化后限制为单位向量（移动幅度不超速）；`NaN/Infinity` 无法通过 JSON，但 `null`/字符串/非有限值均被拒绝且不推进序号。
 - 连接/房间上限：`MAX_CONNECTIONS=1000`（升级时 503）、`MAX_ROOMS=200`（`ROOM_LIMIT`）；每房最多 8 真人/8 席位。
-- 慢客户端背压：发送缓冲 > 256KB 时跳过该连接差量并标记待全量；缓冲回落到阈值内后先发当前 `full` 再恢复差量（保证基线连续）；> 2MB 直接 `terminate()` 断开，由正常掉线规则处理。每帧出站序列化只做一次（全房共享同一差量 JSON）。
+- 慢客户端背压：逐连接按 `ws.bufferedAmount` 判断；缓冲 > 256KB（软阈值）时跳过该连接差量并标记待全量，`> 2MB`（硬阈值）直接 `terminate()` 断开，由正常掉线规则处理。跳帧后需排空到低水位（软阈值一半）再补发一次当前最新 `full`，随后恢复正常差量（保证基线连续）；`requestFull` 在对局中受同一低水位约束并合并待补全请求，不叠发多份 `full`；结算后（`ended`）没有游戏帧兜底，`requestFull`/重连校验凭据后立即返回终局 `full`（硬阈值仍不绕过）。针对刚发出的大 `full` 本身超过软阈值的情况，给予有界排空宽限：仅在该连接缓冲不超过「发送后缓冲 + min(64KB, 软阈值/4)」且未超 3 秒、未出现新的跳帧期间允许继续发差量排空；宽限到期、积压再增或缓冲排空到软阈值下方安全线即清除，持续过慢仍持续受软阈值跳过/硬阈值断开约束，宽限绝不越过硬阈值。小游戏暂停/恢复的 `full`/party 清理同用该背压决策（跳过时同时标记待全量与待 party 清理）；每帧出站序列化只做一次（全房共享同一差量 JSON）。
 - 心跳：生产默认每 15 秒 WS ping，未收到 pong 的连接下一轮被 `terminate()`；客户端无特殊处理（浏览器自动回 pong）。`HEARTBEAT_INTERVAL_MS=0` 可关闭（测试用）。
 - 隐私：`reconnectToken` 仅出现在发给本人的 `welcome`/`full`；`roomState`/`delta`/`result`/`error` 与日志不包含 token、重连截止帧或重连事件（大厅/倒计时 `roomState` 仅含 `online` 在线标志，供成员列表显示等待重连）；服务端日志只有启动/关闭信息。`roomState` 仅在大厅/倒计时/开局瞬间广播；对局中房主变化不广播。
-- 无登录/注册/验证码；昵称仅用于展示。公网部署必须在反向代理终止 TLS 使用 `wss://`（见 [deploy.md](deploy.md)）。
+- 无登录/注册/验证码；昵称仅用于展示与房内查重，不作为身份凭据。公网部署必须在反向代理终止 TLS 使用 `wss://`（见 [deploy.md](deploy.md)）。
 
 ---
 
@@ -413,20 +429,23 @@ interface DeltaMessage {
 | 文件 | 职责 |
 | --- | --- |
 | `shared/protocol.ts` | 唯一跨端契约：消息/状态/事件/结算类型、常量、共享移动模型、`createViewFromFull`/`applyDelta`/`parseServerMessage` |
-| `server/src/match.ts` | 与传输无关的权威帧引擎：移动/AI/边界钳制与场景物穿越/行人 walk-react-flee-calm 与独立绕障/行驶车与静止车/互吞逐半径组/复活与资源选点/权威小物补给/城市/金箱/道具/事件/冻结结算、控制状态机（掉线/接管/重连） |
+| `server/src/match.ts` | 与传输无关的权威帧引擎：移动/AI/边界钳制与场景物穿越/行人 walk-react-flee-calm 与独立绕障/行驶车与静止车/互吞逐半径组/复活与资源选点/权威小物补给/建筑重建（调用 `RebuildingSystem`）/城市/金箱/道具/事件/冻结结算、控制状态机（掉线/接管/重连） |
+| `server/src/balance.ts` | 联机成长曲线（小件低半径追赶、建筑/大件 ×0.55、高半径平滑衰减、真正高塔例外）与 AI 速度/思考/追击/加速度参数 |
+| `src/game/sim/rebuilding.ts` | 普通楼原址静态重建定义、单机/多人窗口与冷却/上限/塔楼门槛、独立确定性随机流；由 `Match` 与 `Simulation` 共用 |
+| `server/src/balanceRecord.ts` / `server/src/balanceStore.ts` | 多人对局精简平衡记录采集与默认本地持久化（gzip JSON、私有目录、失败告警不阻塞对局）；目录/环境变量/备份见 [部署指南](deploy.md) |
 | `server/src/supply.ts` | 联机权威小物补给：仅原布局低分普通 prop 池，按分区枯竭与席位数缩放滚动补回原位，避开驻点/活洞可吞范围/磁铁范围，独立确定性随机流 |
-| `server/src/layout.ts` | 每房独立布局 `buildRoundLayout(seed)`：调用单机 `generateMap(seed)`，过滤单机金箱/末段货物、生成联机 3 金箱、选取 8 个无碰撞且附近有食物的出生点、克隆主题/重生池 |
+| `server/src/layout.ts` | 每房独立布局 `buildRoundLayout(seed)`：调用单机 `generateMap(seed)`，过滤单机金箱/末段货物、生成联机 3 金箱、选取 8 个无碰撞且附近有食物的出生点、克隆主题/重生池、追加 inactive 重建定义 |
 | `server/src/server.ts` | 房间/大厅/倒计时/帧调度（单调时钟 + 有界追帧）、WS 协议处理、输入截帧、重连/房主/清理、同源 HTTP/健康检查、慢客户端背压、心跳 |
 | `server/src/clock.ts` / `config.ts` / `static.ts` / `index.ts` | 可注入时钟（测试 `ManualClock`）、环境配置、静态文件、生产入口 |
 | `server/test/*` | 规则级、20 项验收、真实 WS 集成、性能与出站量脚本 |
 
-单实例内存房间足够 NAS/好友房场景；若要水平扩展多副本，需要外部房间路由/粘滞会话与状态迁移（当前未实现，见 deploy 文档）。
+单实例内存房间足够 NAS/好友房场景；房间状态仍只保存在进程内存，多人对局精简平衡记录默认持久化到本地磁盘（见 [部署指南](deploy.md)）。若要水平扩展多副本，需要外部房间路由/粘滞会话与状态迁移（当前未实现，见 deploy 文档）。
 
 ---
 
 ## 10. 验收测试逐项核对（20/20 通过）
 
-> 以下验收、基准与实测记录基于旧版地图/选点/补给规则（如 `bh-mapgen-2`），保持原样；本批 v3 变更未重跑这些测试，不代表新版本实测通过。
+> 以下验收、基准与实测记录基于旧版地图/选点/补给及旧版联机规则（如 `bh-mapgen-2`、当时同房同名允许、旧移速/成长参数、无多人建筑重建等），保持原样；本批变更未重跑这些测试，不代表新版本实测通过，其中同名加入等旧行为已不再适用。
 
 复测命令（Node 22）：
 
@@ -470,7 +489,7 @@ npm run test:perf        # 满房耗时与出站量
 额外覆盖（非 20 项编号内）：**开局前大厅/倒计时保席**（旧客户端无能力字段保持掉线即释放；新客户端 `lobbyReconnect`：房主独自建房断网保留席位与原房主权限 3 分钟、朋友离线期间原链接加入等待、房主重连保留身份/好友列表/房主并可正常开局、普通成员 30 秒重连与超时清理、离线成员不拖住开局、倒计时掉线取消并保席、新连接 4001 替换旧连接不重复席位、非法/跨房凭据拒绝、主动离房与未绑定凭据 leave 立即释放并转交/删房）；仅昵称/中文/去空白/同名/颜色冲突自动分配；同名两人独立控制；刷新只凭 token 恢复原席位（错误 token/他人 token/仅昵称/playerId 不能挤掉在线玩家，多次重连）；主动退出交 AI 与凭据失效；满 8 真人 WS 整局从建房到结算→重连→重复 `getResult`→原房再来一局（新局 ID/种子/地图几何，状态清空）；输入最高序号/重复丢弃/限流/队列上限/幅度归一化/T+5 归零/`requestFull` 恢复基线；房间回收（大厅空、对局全员离线窗口过期、终局 15 秒）；慢客户端背压决策；HTTP 同源/healthz/静态/`/ws` 426/超大包关闭；对局中越权与旧局消息幂等安全；**E4 对 R2 双端全部原始消息（不预过滤）校验 roomId/matchId/事件编号与帧一致/无提前 result**。
 本轮新增回归：`generateMap` 同种子相同、不同种子几何/主题/金箱不同、跨房对象隔离、再开局换几何；过滤单机 8 金箱/末段 `cargo/drop` 并保留联机 3 金箱；**12 个指定种子（11,23,37,53,71,89,107,131,151,173,197,223）+ 100 个额外种子（1000..1099）** 的真实 `Match` 初始权威位置独立断言（不调用被测食物统计/选择算法）：行人按路线起点而非 (0,0)、8 格内≥3 可吞（实测全部≥3，硬性最低 2）、14 格≥6、静态食物 8 格≥2/14 格≥4（不靠动态/道具）、8 点无碰撞且两两间距≥7.9、前两席公平分散、候选池≥8；真实生成地图 29 行人正常行走不瞬移/不穿楼车、10 行驶车沿车道移动与端点回绕、16 静止车不动；行人 `walk→react→flee→calm→walk` 全流程与绕障；行人被吞 4–7 秒回路线起点再生；静止车仅大洞可吞且不再生；行驶车被吞 12–18 秒后同 ID 从路线起点再生并可再争抢；真实 WS 对局中行人逃离状态经 `full` 完整恢复、后续偶数帧差量收敛；`full→delta` 合并行人状态字段。所有 WS 测试均显式等待各自连接上的 roomState/full/result，不依赖其他连接的广播先到。
 
-### 10.1 实际运行记录（2026-12-16，本机 Node v22.20.0，最新一轮）
+### 10.1 实际运行记录（2026-12-16，旧版规则留存；本机 Node v22.20.0）
 
 - `npm run typecheck`：通过（排除另一任务的 `test/mp-balance.ts`；其自行以 `node --import tsx` 运行）。
 - `npm test`：`tests 61 / pass 61 / fail 0`，约 8.3–8.7 秒（测试文件并发执行）；`test:rules` 26/26、`test:acceptance`（acceptance 12 + rules 26）38/38、`test:integration` 14/14、`test:dynamics` 9/9；完整套件连续重复运行通过（8.28s / 8.73s）。`npm run typecheck` 通过。
@@ -503,20 +522,20 @@ npm run test:perf        # 满房耗时与出站量
 - 客户端模块已由前端同事放在 `client/` 并直接 import `shared/protocol.ts`；本轮服务端协议变更均为**向后兼容的新增可选项**：`RoundLayout.mapVersion/mapSeed/blockThemes`、`NetEntityState` 行人字段。`client/net/worldView.ts::layoutIdentity` 已兼容数值 `mapVersion`/`mapSeed`（优先读取数值字段，`version` 字符串保留用于展示）。
 - 客户端目前只消费实体的 `x/z/rotY/dist/active` 做插值；若需要行人受惊/逃离动画，可额外读取 `pedMode/vx/vz/reactUntil/alertX/alertZ/fleeDirX/fleeDirZ/avoidSide`（full 与偶数帧差量均提供，字段语义与单机 `EntityState` 一致）。
 - 根 `vite.config.ts` 已配置 `/ws` 代理；生产由服务端 8080 同源提供 `dist` 与 `/ws`（`npm run build` 后）。
-- 客户端必须使用 `full.you.playerId` 作为本地洞 ID（不是昵称/席位号/写死的 `'player'`）；同名玩家靠颜色/席位/playerId 区分。
+- 客户端必须使用 `full.you.playerId` 作为本地洞 ID（不是昵称/席位号/写死的 `'player'`）；同房真人昵称唯一（AI 补位名避让真人），仍不应以昵称作为身份键。
 - 差量 `holes` 仅动态字段；渲染层需以 `full.holes` 为基础按 id 合并（`applyDelta` 已处理）。偶数帧才带活跃行人/行驶车（10Hz），洞状态每帧 20Hz；静止车/建筑/树木/道具等静态实体只在变化时出现。
 - 重连后 `acks[自己]` 重置为 0，客户端输入序号可从 1 重新开始（或按 `full.you.lastProcessedSeq+1`，服务端两种都接受）；移动预测需丢弃旧未确认输入并整体替换为 `full`。重连全量包含行人的全部行为状态，不会重放过去事件。
 - 结算后 `rematch` 回大厅会广播 `roomState (phase='lobby')`，所有在线客户端应一起切回大厅；离线玩家在 `rematch` 时被移出房间；下一局 `matchId/seed/mapSeed/几何/主题/金箱落点` 全部更新。
 - 对局中房主变更不广播；`full.you.hostId` 仅在重连全量里给到本人，大厅 `roomState` 才展示房主徽标。
 - 服务端每房直接调用 `generateMap(seed)`（不缓存跨房共享对象），开局/再来一局时同步构建布局约几十毫秒；若未来生成器更重，可在保持每房深拷贝的前提下按 seed 缓存只读模板。
-- 暂无持久化/跨实例房间、观战者列表、聊天、登录；AI 接管/补位行为为确定性模型（与单机 AI 启发式对齐）。`server/test/mp-balance.ts` 属于平衡评估任务，本轮未改动。
+- 房间状态仍只在内存，暂无跨实例房间、观战者列表、聊天、登录；多人对局精简平衡记录默认持久化到本地磁盘（可用 `BALANCE_RECORD_DIR=off` 关闭），目录/权限/格式/保留/备份与容量说明见 [部署指南](deploy.md)。AI 接管/补位行为为确定性模型（与单机 AI 启发式对齐）。`server/test/mp-balance.ts` 属于平衡评估任务，本轮未改动。
 
 
 ---
 
 ## 10.3 好友房平衡调优对照（固定快照 216 局，历史记录：上一轮 `buildingGrowthFactor=0.16`）
 
-> 本节是上一轮（0.16 系数）的历史对照记录，保留原数据；当前参数已调整为 `buildingGrowthFactor = 0.55` 且单机后期曲线改为严格递增，当前实测见 [建筑与高塔成长曲线调整](building-growth.md)。
+> 本节是上一轮（0.16 系数）的历史对照记录，保留原数据，不代表当前规则；当前参数与成长曲线已调整（`buildingGrowthFactor = 0.55`、高半径衰减与真正高塔例外、AI 速度固定加成等，见 §4.2.1 与 [建筑与高塔成长曲线调整](building-growth.md)）。
 
 按“相同地图/常量/布局快照，仅替换 `match.ts`（并新增 `balance.ts`）”的严格对照：
 

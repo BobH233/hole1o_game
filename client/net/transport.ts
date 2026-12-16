@@ -225,11 +225,18 @@ export class WsTransport {
    * If the previous socket has already been silent longer than the heartbeat timeout
    * while timers were paused (mobile background / fake-alive connection), keep the old
    * baseline so the next tick() immediately aborts and triggers a fresh reconnect.
+   * Before the first pong, openedAt is the silence baseline (including openedAt === 0).
    */
   resumeHeartbeat(nowMs: number): void {
     const lastPong = this.clock.lastPongAtMs;
-    if (lastPong !== -Infinity && nowMs - lastPong > this.opts.heartbeatTimeoutMs) {
-      this.timeoutBaselineAt = lastPong;
+    const baselineAt =
+      lastPong !== -Infinity
+        ? lastPong
+        : this.openedAt >= 0
+          ? this.openedAt
+          : null;
+    if (baselineAt !== null && nowMs - baselineAt > this.opts.heartbeatTimeoutMs) {
+      this.timeoutBaselineAt = baselineAt;
     } else {
       this.timeoutBaselineAt = nowMs;
     }

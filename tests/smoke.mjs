@@ -22,6 +22,41 @@ function fmt(n) {
   return Math.round(n).toLocaleString('en-US');
 }
 
+// Real renderer keeps never-activated rebuild_* definitions unmodelled; every other definition
+// (including ordinary hidden/inactive ones) must have exactly one view.
+function auditEntityViews(defs, viewIds) {
+  const expected = [];
+  const skippedInactiveRebuild = [];
+  const hiddenOrdinary = [];
+  for (const d of defs) {
+    const rebuild = d.id.startsWith('rebuild_');
+    const active = Boolean(d.active);
+    if (rebuild && !active) skippedInactiveRebuild.push(d.id);
+    else expected.push(d.id);
+    if (!rebuild && !active) hiddenOrdinary.push(d.id);
+  }
+  expected.sort();
+  skippedInactiveRebuild.sort();
+  hiddenOrdinary.sort();
+  const actual = viewIds.slice().sort();
+  const expectedSet = new Set(expected);
+  const actualSet = new Set(actual);
+  return {
+    expectedCount: expected.length,
+    actualCount: actual.length,
+    expected,
+    actual,
+    skippedInactiveRebuild,
+    hiddenOrdinaryCount: hiddenOrdinary.length,
+    missing: expected.filter((id) => !actualSet.has(id)),
+    extra: actual.filter((id) => !expectedSet.has(id)),
+    skippedWithViews: skippedInactiveRebuild.filter((id) => actualSet.has(id)),
+    hiddenOrdinaryMissing: hiddenOrdinary.filter((id) => !actualSet.has(id)),
+    uniqueActual: actualSet.size === actual.length,
+    exact: actual.length === expected.length && actual.every((id, i) => id === expected[i]),
+  };
+}
+
 async function waitFor(page, fn, arg, timeout = 5000) {
   await page.waitForFunction(fn, arg, { timeout });
 }
@@ -345,6 +380,7 @@ async function desktopFlow() {
         holes: g.sim.state.holes.map((h) => h.id),
         pickups: Object.keys(g.sim.state.pickups).sort(),
       },
+      defs: g.sim.layout.entities.map((d) => ({ id: d.id, active: Boolean(g.sim.state.entities[d.id]?.active) })),
       viewIds: g.renderer.getViewIds().slice().sort(),
       menuSeed: g.sim.layout.mapSeed,
       menuFp: g.debug.mapInfo().fingerprint,
@@ -361,10 +397,30 @@ async function desktopFlow() {
   ok(boot.canvas.x === 0 && boot.canvas.y === 0 && boot.canvas.w === 1440 && boot.canvas.h === 900, 'canvas fills the viewport');
   ok(boot.scrollW <= boot.innerW && boot.startBtn.w >= 180 && boot.startBtn.bottom < 900, 'menu has no overflow and CTA fits');
   ok(boot.zcoolLoaded && boot.fredokaLoaded, 'local display fonts are loaded');
-  ok(boot.ids.entities.length > 200 && boot.ids.entities.length === boot.viewIds.length, 'every eatable definition has a render view', {
-    entities: boot.ids.entities.length,
-    views: boot.viewIds.length,
-  });
+  const bootAudit = auditEntityViews(boot.defs, boot.viewIds);
+  ok(
+    boot.ids.entities.length > 200 &&
+      bootAudit.exact &&
+      bootAudit.uniqueActual &&
+      bootAudit.missing.length === 0 &&
+      bootAudit.extra.length === 0 &&
+      bootAudit.skippedInactiveRebuild.length > 0 &&
+      bootAudit.skippedWithViews.length === 0 &&
+      bootAudit.hiddenOrdinaryMissing.length === 0 &&
+      bootAudit.expectedCount + bootAudit.skippedInactiveRebuild.length === boot.ids.entities.length,
+    'opening skips only never-activated rebuild definitions and gives every other (including hidden) entity exactly one view',
+    {
+      entities: boot.ids.entities.length,
+      views: boot.viewIds.length,
+      expectedViews: bootAudit.expectedCount,
+      skippedInactiveRebuild: bootAudit.skippedInactiveRebuild.length,
+      hiddenOrdinary: bootAudit.hiddenOrdinaryCount,
+      missing: bootAudit.missing,
+      extra: bootAudit.extra,
+      skippedWithViews: bootAudit.skippedWithViews,
+      hiddenOrdinaryMissing: bootAudit.hiddenOrdinaryMissing,
+    },
+  );
   ok(new Set(boot.ids.entities).size === boot.ids.entities.length, 'eatable IDs are unique and stable');
   ok(boot.ids.holes.join(',') === 'player,ai_pink,ai_mint,ai_grape', 'hole IDs are stable', boot.ids.holes);
   ok(boot.ids.pickups.join(',') === 'pickup_0,pickup_1,pickup_2,pickup_3,pickup_4,pickup_5,pickup_6,pickup_7', 'pickup pad IDs are stable');
@@ -411,6 +467,7 @@ async function desktopFlow() {
       noObjective: q('#hud-objective').classList.contains('is-hidden'),
       activeEntities: Object.values(g.sim.state.entities).filter((e) => e.active).length,
       ids: Object.keys(g.sim.state.entities).sort(),
+      defs: g.sim.layout.entities.map((d) => ({ id: d.id, active: Boolean(g.sim.state.entities[d.id]?.active) })),
       viewIds: g.renderer.getViewIds().slice().sort(),
       seed: g.sim.layout.mapSeed,
       fp: g.debug.mapInfo().fingerprint,
@@ -425,7 +482,29 @@ async function desktopFlow() {
   ok(Math.abs(started.x) < 2 && Math.abs(started.z) < 2, 'player spawns at the central crossing');
   ok(started.level.includes('Lv.1') && started.next.includes('下一阶'), 'growth HUD shows level and next tier');
   ok(started.lbRows === 4 && started.meRows === 1 && started.noObjective, 'leaderboard has 4 stable holes and race hides landmark objective');
-  ok(JSON.stringify(started.viewIds) === JSON.stringify(started.ids), 'every entity of the freshly generated round has exactly one render view', { entities: started.ids.length, views: started.viewIds.length });
+  const startedAudit = auditEntityViews(started.defs, started.viewIds);
+  ok(
+    startedAudit.exact &&
+      startedAudit.uniqueActual &&
+      startedAudit.missing.length === 0 &&
+      startedAudit.extra.length === 0 &&
+      startedAudit.skippedInactiveRebuild.length > 0 &&
+      startedAudit.skippedWithViews.length === 0 &&
+      startedAudit.hiddenOrdinaryMissing.length === 0 &&
+      startedAudit.expectedCount + startedAudit.skippedInactiveRebuild.length === started.ids.length,
+    'freshly generated round models every entity except never-activated rebuild definitions',
+    {
+      entities: started.ids.length,
+      views: started.viewIds.length,
+      expectedViews: startedAudit.expectedCount,
+      skippedInactiveRebuild: startedAudit.skippedInactiveRebuild.length,
+      hiddenOrdinary: startedAudit.hiddenOrdinaryCount,
+      missing: startedAudit.missing,
+      extra: startedAudit.extra,
+      skippedWithViews: startedAudit.skippedWithViews,
+      hiddenOrdinaryMissing: startedAudit.hiddenOrdinaryMissing,
+    },
+  );
   ok(started.activeEntities >= 200, 'city starts populated', started.activeEntities);
   const seedProof = await page.evaluate(({ menuSeed, menuFp, roundSeed, roundFp }) => {
     const g = window.__game;
@@ -435,11 +514,12 @@ async function desktopFlow() {
       const ids = L.entityIds.slice().sort();
       const pickups = L.pickups.map((p) => p.id).sort();
       const p = g.sim.state.holes.find((h) => h.isHuman);
+      const defs = L.entities.map((d) => ({ id: d.id, active: Boolean(g.sim.state.entities[d.id]?.active) }));
       return {
-        seed: L.mapSeed, fp: g.debug.mapInfo().fingerprint, ids, views: a.viewIds,
-        viewsMatch: JSON.stringify(a.viewIds) === JSON.stringify(ids),
+        seed: L.mapSeed, fp: g.debug.mapInfo().fingerprint, ids, views: a.viewIds, defs,
         pickupsMatch: JSON.stringify(a.pickupIds) === JSON.stringify(pickups),
-        children: a.objectsChildren, expectChildren: L.entities.length + L.pickups.length + 1,
+        pickupCount: L.pickups.length,
+        children: a.objectsChildren,
         playerStart: [p.x, p.z], themes: JSON.stringify(L.blockThemes),
       };
     };
@@ -454,7 +534,20 @@ async function desktopFlow() {
   ok(seedProof.a.fp === seedProof.c.fp && JSON.stringify(seedProof.a.ids) === JSON.stringify(seedProof.c.ids) && JSON.stringify(seedProof.a.themes) === JSON.stringify(seedProof.c.themes) && seedProof.a.playerStart.join(',') === '0,0', 'same map seed reproduces the same building/theme layout and stable entity IDs', { seed: seedProof.a.seed, entities: seedProof.a.ids.length });
   ok(seedProof.a.fp !== seedProof.b.fp && seedProof.a.themes !== seedProof.b.themes || seedProof.a.fp !== seedProof.b.fp, 'different map seeds generate different city layouts', { a: seedProof.a.fp, b: seedProof.b.fp });
   ok(seedProof.roundSeed !== seedProof.menuSeed && seedProof.roundFp !== seedProof.menuFp, 'menu preview and started round use different layouts (fresh city on start)');
-  ok(seedProof.a.viewsMatch && seedProof.a.pickupsMatch && seedProof.a.children === seedProof.a.expectChildren && seedProof.c.viewsMatch, 'renderer views and scene children follow the active layout after seeded reloads', seedProof.a);
+  for (const snap of [seedProof.a, seedProof.b, seedProof.c]) {
+    snap.viewAudit = auditEntityViews(snap.defs, snap.views);
+    snap.viewsMatch =
+      snap.viewAudit.exact &&
+      snap.viewAudit.uniqueActual &&
+      snap.viewAudit.missing.length === 0 &&
+      snap.viewAudit.extra.length === 0 &&
+      snap.viewAudit.skippedInactiveRebuild.length > 0 &&
+      snap.viewAudit.skippedWithViews.length === 0 &&
+      snap.viewAudit.hiddenOrdinaryMissing.length === 0 &&
+      snap.viewAudit.expectedCount + snap.viewAudit.skippedInactiveRebuild.length === snap.ids.length;
+    snap.expectChildren = snap.viewAudit.expectedCount + snap.pickupCount + 1;
+  }
+  ok(seedProof.a.viewsMatch && seedProof.a.pickupsMatch && seedProof.a.children === seedProof.a.expectChildren && seedProof.c.viewsMatch && seedProof.b.viewsMatch, 'renderer views and scene children follow the active layout after seeded reloads', { entities: seedProof.a.ids.length, expectedViews: seedProof.a.viewAudit.expectedCount, skipped: seedProof.a.viewAudit.skippedInactiveRebuild.length, children: seedProof.a.children, expectChildren: seedProof.a.expectChildren, missing: seedProof.a.viewAudit.missing, extra: seedProof.a.viewAudit.extra });
   await page.waitForTimeout(350);
 
   // ---- keyboard movement (screen-relative) + release-to-stop ---------------

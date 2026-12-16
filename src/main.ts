@@ -35,6 +35,7 @@ import {
   validateMap,
 } from './game/sim/mapgen';
 import { Simulation, type RoundOptions } from './game/sim/simulation';
+import { withoutRebuildDefs } from './game/sim/rebuilding';
 import type { EntityDef, GameMode, HoleState, MapLayout, PickupType, SimEvent, SimState } from './game/sim/types';
 import { GameRenderer, type RenderQuality } from './game/render/renderer';
 import { preloadCanvasFonts } from './game/render/textures';
@@ -1238,16 +1239,17 @@ async function boot(): Promise<void> {
       return { routes: sim.layout.routes, blocks: BLOCKS, pickups: sim.layout.pickups, parkedIds: sim.layout.parkedIds };
     },
     validateLayout(): string[] {
-      return validateMap(sim.layout);
+      return validateMap(withoutRebuildDefs(sim.layout));
     },
     mapInfo() {
-      const summary = summarizeMap(sim.layout);
+      const baseLayout = withoutRebuildDefs(sim.layout);
+      const summary = summarizeMap(baseLayout);
       return {
-        mapSeed: sim.layout.mapSeed,
-        mapVersion: sim.layout.version,
-        fallback: sim.layout.fallback,
-        attempts: sim.layout.attempts,
-        fingerprint: layoutFingerprint(sim.layout),
+        mapSeed: baseLayout.mapSeed,
+        mapVersion: baseLayout.version,
+        fallback: baseLayout.fallback,
+        attempts: baseLayout.attempts,
+        fingerprint: layoutFingerprint(baseLayout),
         summary,
       };
     },

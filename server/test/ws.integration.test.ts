@@ -1,4 +1,4 @@
-// 真实 WebSocket 集成测试：仅昵称/同名/刷新恢复、8 真人整局、重连安全、输入限流、清理、HTTP 同源。
+// 真实 WebSocket 集成测试：仅昵称/防重名/刷新恢复、8 真人整局、重连安全、输入限流、清理、HTTP 同源。
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -90,7 +90,7 @@ async function sendExpectError(
   return m as Extract<ServerMessage, { type: 'error' }>;
 }
 
-test('仅昵称建房/入房：中文保留、去首尾空白、拒绝空值、同名允许、颜色冲突自动分配、房间码归一化', async () => {
+test('仅昵称建房/入房：中文保留、去首尾空白、拒绝空值、重名返回 NAME_TAKEN 后异名可入、颜色冲突自动分配、房间码归一化', async () => {
   const h = await createHarness();
   try {
     const host = await h.connect();
@@ -107,19 +107,25 @@ test('仅昵称建房/入房：中文保留、去首尾空白、拒绝空值、�
     assert.equal(host.roomState!.members[0].name, '小明');
     assert.equal(host.roomState!.members[0].color, PLAYER_COLORS[0].id);
 
-    // 同名（仅昵称）加入：独立 playerId、自动分配空闲颜色
+    // 房间内禁止重名：同名加入（含首尾空白）返回 NAME_TAKEN，不产生席位/不绑定连接
     const b = await h.connect();
     await sendExpectError(b, { type: 'joinRoom', code, name: '  ' }, 'INVALID_NAME');
+    const dup = await sendExpectError(b, { type: 'joinRoom', code, name: ' 小明 ' }, 'NAME_TAKEN');
+    assert.equal(dup.message, '昵称已被占用，请换一个');
+    assert.equal(dup.roomId, code);
+    assert.equal(b.welcome, null, '重名被拒的连接不获得席位');
+    assert.equal(h.server.getRoom(code)!.humans.length, 1, '重名被拒后不产生席位');
+    // 异名重试（仅昵称）加入：独立 playerId、自动分配空闲颜色，小写/空白房间码归一化
     const bp = b.waitFor((m) => m.type === 'welcome');
-    b.send({ type: 'joinRoom', code: `  ${code.toLowerCase()}  `, name: '小明' }); // 小写/空白房间码归一化
+    b.send({ type: 'joinRoom', code: `  ${code.toLowerCase()}  `, name: '小华' });
     await bp;
     await host.waitFor((m) => m.type === 'roomState' && m.members.length === 2);
     await b.waitFor((m) => m.type === 'roomState' && m.roomId === code && m.members.length === 2);
     assert.notEqual(b.playerId, host.playerId);
     assert.equal(b.roomState!.members.length, 2);
-    assert.equal(b.roomState!.members.find((m) => m.playerId === b.playerId)!.name, '小明');
+    assert.equal(b.roomState!.members.find((m) => m.playerId === b.playerId)!.name, '小华');
     assert.equal(b.roomState!.members.find((m) => m.playerId === b.playerId)!.color, b.roomState!.members[1].color);
-    assert.equal(b.roomState!.members[1].name, '小明');
+    assert.equal(b.roomState!.members[1].name, '小华');
     assert.notEqual(b.roomState!.members[1].color, host.roomState!.members[0].color, '颜色冲突分配空闲色');
 
     // 第 3 人指定已被占用的 pink → 分配空闲色；第 4 人请求空闲色则按其请求
@@ -141,17 +147,18 @@ test('仅昵称建房/入房：中文保留、去首尾空白、拒绝空值、�
     assert.notEqual(members[2].color, PLAYER_COLORS[0].id);
     assert.equal(members[3].color, PLAYER_COLORS[4].id);
     assert.equal(members[2].name, '小红');
-    // 同名玩家身份独立
+    // 各玩家身份独立
     assert.equal(new Set(members.map((m) => m.playerId)).size, 4);
+    assert.equal(new Set(members.map((m) => m.name)).size, 4);
   } finally {
     await h.close();
   }
 });
 
-test('同名加入的两人独立控制：本地 ID 不同，各自输入只移动自己的洞', async () => {
+test('异名加入的两人独立控制：本地 ID 不同，各自输入只移动自己的洞', async () => {
   const h = await createHarness();
   try {
-    const [a, b] = await openRoom(h, [{ name: '同名玩家' }, { name: '同名玩家' }]);
+    const [a, b] = await openRoom(h, [{ name: '独立甲' }, { name: '独立乙' }]);
     await readyAll(h, [a, b]);
     await startToFull(h, a, [a, b]);
     const room = h.server.getRoom(a.roomId!)!;
@@ -161,9 +168,13 @@ test('同名加入的两人独立控制：本地 ID 不同，各自输入只移�
     assert.equal(a.full!.you.playerId, a.playerId);
     assert.equal(b.full!.you.playerId, b.playerId);
     assert.notEqual(a.full!.you.playerId, b.full!.you.playerId, '各自视角本地 ID 不同');
-    assert.equal(a.full!.seats.filter((s) => s.name === '同名玩家').length, 2);
     const seatA = match.seats.find((s) => s.playerId === a.playerId)!;
     const seatB = match.seats.find((s) => s.playerId === b.playerId)!;
+    assert.equal(seatA.name, '独立甲');
+    assert.equal(seatB.name, '独立乙');
+    assert.notEqual(seatA.name, seatB.name, '两名玩家昵称不同');
+    assert.equal(a.full!.seats.filter((s) => s.name === '独立甲').length, 1);
+    assert.equal(a.full!.seats.filter((s) => s.name === '独立乙').length, 1);
     // 空旷道路上控制
     const pA = { x: 0, z: 30 };
     const pB = { x: -36, z: 0 };
@@ -194,10 +205,10 @@ test('同名加入的两人独立控制：本地 ID 不同，各自输入只移�
   }
 });
 
-test('刷新恢复原席位：只能凭临时凭据重连；错误凭据/按昵称或 playerId 不能挤掉在线玩家；可多次重连', async () => {
+test('刷新恢复原席位：只能凭临时凭据重连；错误凭据/按昵称或 playerId 不能挤掉在线玩家；对局中同名不能抢席；可多次重连', async () => {
   const h = await createHarness();
   try {
-    const [a, b] = await openRoom(h, [{ name: '同名玩家' }, { name: '同名玩家' }]);
+    const [a, b] = await openRoom(h, [{ name: '重连甲' }, { name: '重连乙' }]);
     await readyAll(h, [a, b]);
     await startToFull(h, a, [a, b]);
     const room = h.server.getRoom(a.roomId!)!;
@@ -226,12 +237,12 @@ test('刷新恢复原席位：只能凭临时凭据重连；错误凭据/按昵�
     );
     await sendExpectError(
       attacker,
-      { type: 'joinRoom', code: a.roomId!, name: '同名玩家' },
+      { type: 'joinRoom', code: a.roomId!, name: '重连甲' },
       'ROOM_STARTED',
     );
     await sendExpectError(
       attacker,
-      { type: 'joinRoom', code: a.roomId!, name: '同名玩家', reconnectToken: a.token! } as unknown as Parameters<TestClient['send']>[0],
+      { type: 'joinRoom', code: a.roomId!, name: '重连甲', reconnectToken: a.token! } as unknown as Parameters<TestClient['send']>[0],
       'ROOM_STARTED',
     );
     // 现有在线玩家未被挤掉，仍可操作
@@ -280,7 +291,11 @@ test('刷新恢复原席位：只能凭临时凭据重连；错误凭据/按昵�
     assert.equal(full3.matchId, matchId);
     assert.equal(full3.you.lastProcessedSeq, 0);
     await a2.waitClose(2000);
-    assert.equal(room.humans.filter((x) => x.name === '同名玩家').length, 2);
+    assert.equal(room.humans.length, 2);
+    assert.equal(room.humans.filter((x) => x.name === '重连甲').length, 1);
+    assert.equal(room.humans.filter((x) => x.name === '重连乙').length, 1);
+    assert.equal(room.humans.find((x) => x.playerId === a.playerId)!.name, '重连甲', '多次重连后保留原昵称');
+    assert.equal(room.humans.find((x) => x.playerId === b.playerId)!.name, '重连乙');
     assert.equal(match.seats.length, 2);
 
     // 4) 大厅阶段掉线席位已释放，不能凭旧 token 重连，只能重新加入
@@ -606,12 +621,108 @@ test('leave/重连接管竞态：旧连接迟到 leave 不误伤接管后的新�
   }
 });
 
+test('同连接帧间流水线 reconnect+带凭据 leave：下一帧按先重连后离房生效，socket 保持打开或立即关闭均释放席位交给 AI', async () => {
+  for (const closeImmediately of [false, true]) {
+    const h = await createHarness();
+    try {
+      const [a, b] = await openRoom(h, [{ name: 'A' }, { name: 'B' }]);
+      await readyAll(h, [a, b]);
+      await startToFull(h, a, [a, b]);
+      const room = h.server.getRoom(a.roomId!)!;
+      const matchId = a.full!.matchId;
+      await advanceDrained(h, 2);
+      const seatB = room.match!.seats.find((s) => s.playerId === b.playerId)!;
+      const memberB = room.humans.find((m) => m.playerId === b.playerId)!;
+      place(room.match!, seatB.index, 0, 30, { r: 1.2, score: 140 });
+
+      const b2 = await h.connect();
+      const leftP = closeImmediately ? null : b2.waitFor((m) => m.type === 'left' && m.roomId === room.code);
+      b2.send({ type: 'reconnect', roomId: room.code, matchId, playerId: b.playerId!, reconnectToken: b.token! });
+      b2.send({ type: 'leave', roomId: room.code, matchId, playerId: b.playerId!, reconnectToken: b.token! });
+      if (closeImmediately) b2.ws.close();
+      await waitUntil(() => room.frameControls.some((c) => c.kind === 'leave'));
+      if (closeImmediately) {
+        await b2.waitClose(2000);
+        await waitUntil(() => memberB.conn === null);
+      }
+      await advanceDrained(h, 1);
+      if (leftP) await leftP;
+      await flush();
+      assert.equal(room.humans.some((m) => m.playerId === b.playerId), false, `同连接 leave 生效（close=${closeImmediately}）`);
+      assert.equal(room.match!.seats[seatB.index].aiControlled, true, `主动离房直接交给 AI（close=${closeImmediately}）`);
+      assert.equal(room.match!.seats[seatB.index].score, 140);
+      if (closeImmediately) assert.equal(memberB.conn, null);
+      assert.equal(room.match!.seats[seatB.index].offline, false);
+
+      // 退出者凭据失效，不能重连。
+      const stale = await h.connect();
+      await sendExpectError(
+        stale,
+        { type: 'reconnect', roomId: room.code, matchId, playerId: b.playerId!, reconnectToken: b.token! },
+        'INVALID_TOKEN',
+      );
+    } finally {
+      await h.close();
+    }
+  }
+});
+
+test('旧连接 leave 在 socket 保持打开或立即关闭时均不破坏新页面接管；同连接正常重连仍可接管', async () => {
+  for (const closeOldImmediately of [false, true]) {
+    const h = await createHarness();
+    try {
+      const [a, b] = await openRoom(h, [{ name: 'A' }, { name: 'B' }]);
+      await readyAll(h, [a, b]);
+      await startToFull(h, a, [a, b]);
+      const room = h.server.getRoom(a.roomId!)!;
+      const matchId = a.full!.matchId;
+      await advanceDrained(h, 2);
+      const seatB = room.match!.seats.find((s) => s.playerId === b.playerId)!;
+      place(room.match!, seatB.index, 0, 30, { r: 1.1, score: 90 });
+
+      const b2 = await h.connect();
+      const fullP = b2.waitFor((m) => m.type === 'full' && m.matchId === matchId);
+      b2.send({ type: 'reconnect', roomId: room.code, matchId, playerId: b.playerId!, reconnectToken: b.token! });
+      await waitUntil(() => room.frameControls.some((c) => c.kind === 'reconnect'));
+      // 旧连接在新页面重连已排队后发送 leave；可选择立即关闭或保持 socket 打开。
+      b.send({ type: 'leave', roomId: room.code, matchId });
+      if (closeOldImmediately) b.ws.close();
+      await waitUntil(() => room.frameControls.some((c) => c.kind === 'leave'));
+      if (closeOldImmediately) await b.waitClose(2000);
+
+      await advanceDrained(h, 1);
+      const full = (await fullP) as FullSnapshot;
+      await flush();
+      assert.equal(full.you.playerId, b.playerId);
+      assert.equal(full.you.spectator, false, `新页面恢复控制（closeOld=${closeOldImmediately}）`);
+      assert.equal(room.match!.seats[seatB.index].aiControlled, false, `旧 leave 不得交给 AI（closeOld=${closeOldImmediately}）`);
+      assert.equal(room.match!.seats[seatB.index].offline, false);
+      assert.equal(room.humans.some((m) => m.playerId === b.playerId), true);
+      if (closeOldImmediately) {
+        assert.equal(b.closed, true);
+      } else {
+        await b.waitClose(2000);
+        assert.equal(b.closeCode, 4001, '保持打开的旧连接被 4001 replaced 关闭');
+      }
+      // 接管后的新连接继续控制席位。
+      b2.send({ type: 'input', roomId: room.code, matchId, seq: 1, moveX: 1, moveZ: 0 });
+      await flush(4);
+      await advanceDrained(h, 1);
+      assert.equal(room.acks[b.playerId!], 1, '接管后的新连接继续控制席位');
+      assert.equal(room.match!.seats[seatB.index].aiControlled, false);
+    } finally {
+      await h.close();
+    }
+  }
+});
+
 test('满 8 名真人 WS 整局：真实连接从建房到结算、重连、重复结算幂等、原房再来一局（新局 ID/种子）', async () => {
   const h = await createHarness();
   try {
-    const players = Array.from({ length: 8 }, (_, i) => ({ name: i < 4 ? '同名玩家' : `玩家${i + 1}` }));
+    const players = Array.from({ length: 8 }, (_, i) => ({ name: `玩家${i + 1}` }));
     const clients = await openRoom(h, players);
     assert.equal(new Set(clients.map((c) => c.playerId)).size, 8, '8 个独立 playerId');
+    assert.equal(new Set(players.map((p) => p.name)).size, 8, '8 名真人昵称互不相同');
     const room = h.server.getRoom(clients[0].roomId!)!;
     const code = room.code;
     await readyAll(h, clients);
@@ -727,7 +838,7 @@ test('满 8 名真人 WS 整局：真实连接从建房到结算、重连、重�
     assert.equal(full2.lastEventId, 0);
     assert.ok(full2.holes.every((x) => x.score === 0 && x.alive && x.respawnAt === 0));
     assert.ok(full2.pickups.every((p) => p.active));
-    assert.ok(full2.entities.every((e) => e.id.startsWith('gold_') ? !e.active : e.active));
+    assert.ok(full2.entities.every((e) => e.id.startsWith('gold_') || e.id.startsWith('rebuild_') ? !e.active : e.active));
     assert.equal(full2.seats.length, 8);
     // 旧 M1 结算仍可幂等取回
     const old = newC.waitForNew((m) => m.type === 'result' && m.matchId === m1);
@@ -780,7 +891,7 @@ test('输入处理：同帧最高序号、重复序号丢弃、限流与队列�
     assert.equal(match.seats[seatA.index].vz, 0);
 
     // 幅度归一化：超大输入仍按单位向量限速
-    const maxSpeed = 8.8 + 0.42 * 1.05; // 腿速按 MIN_RADIUS=1.05 起算，无 boost
+    const maxSpeed = 11.2 - 0.38 * 1.05; // 腿速按 MIN_RADIUS=1.05 起算，无 boost
     a.send({ type: 'input', roomId: a.roomId!, matchId, seq: 4, moveX: 999, moveZ: 0 });
     await flush(5);
     await advanceDrained(h, 1);

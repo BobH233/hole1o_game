@@ -18,7 +18,8 @@ FROM node:22-alpine AS runtime
 ENV NODE_ENV=production \
     PORT=8080 \
     HOST=0.0.0.0 \
-    DIST_DIR=/app/dist
+    DIST_DIR=/app/dist \
+    BALANCE_RECORD_DIR=/data/balance-records
 WORKDIR /app/server
 COPY server/package.json server/package-lock.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
@@ -32,7 +33,11 @@ COPY src/game/sim /app/src/game/sim
 # TS 在工作线程中被按 CJS 解析（mapgen.ts require('./constants') 失败）。
 COPY package.json /app/package.json
 COPY --from=web /app/dist /app/dist
-RUN chown -R node:node /app
+# 命名卷挂载点预先建在镜像内并归属 node 非 root 用户，全新卷初始化后即可写入。
+RUN chown -R node:node /app \
+    && mkdir -p /data/balance-records \
+    && chown node:node /data/balance-records \
+    && chmod 700 /data/balance-records
 USER node
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \

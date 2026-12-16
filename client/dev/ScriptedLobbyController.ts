@@ -10,6 +10,7 @@ import {
   canHostStart,
   colorOption,
   createInitialLobbyState,
+  isHostTransferCandidate,
   loadProfile,
   sanitizeRoomCode,
   saveProfile,
@@ -166,6 +167,33 @@ export class ScriptedLobbyController implements LobbyController {
               makeMember({ playerId: `p${i + 2}`, name: e.name, colorId: e.colorId, ready: i < 5 }),
             ),
             makeMember({ playerId: 'ai_1', name: '桃桃', colorId: 'coral', isAi: true, ready: true }),
+          ],
+        };
+        break;
+      }
+      case 'lobby-transfer': {
+        const profile: PlayerProfile = { name: '小桃', colorId: 'pink' };
+        this.state = { ...createInitialLobbyState(profile), phase: 'lobby', connection: 'connected', rttMs: 48 };
+        this.state.room = {
+          roomId: 'fixture-room-6',
+          code: 'K7M2QX',
+          phase: 'lobby',
+          hostId: 'p1',
+          aiFill: true,
+          maxPlayers: MAX_SEATS,
+          roundId: null,
+          roundNumber: 1,
+          countdownEndsAt: null,
+          countdownSeconds: null,
+          members: [
+            makeMember({ playerId: 'p1', name: '小桃', colorId: 'pink', isHost: true, isSelf: true, ready: true }),
+            makeMember({ playerId: 'p2', name: '阿澈', colorId: 'mint', ready: true }),
+            makeMember({ playerId: 'p3', name: '星河旅人超长名字', colorId: 'grape', ready: true }),
+            makeMember({ playerId: 'p4', name: '掉线的朋友', colorId: 'sun', ready: false, online: false }),
+            makeMember({ playerId: 'p5', name: '薄荷汽水', colorId: 'sky', ready: true }),
+            makeMember({ playerId: 'p6', name: '布丁', colorId: 'coral', ready: true }),
+            makeMember({ playerId: 'p7', name: '小满', colorId: 'lime', ready: false }),
+            makeMember({ playerId: 'ai_1', name: '桃桃', colorId: 'rose', isAi: true, ready: true }),
           ],
         };
         break;
@@ -374,6 +402,92 @@ export class ScriptedLobbyController implements LobbyController {
       { aiFill: enabled },
     );
     this.emit();
+  }
+
+  openHostTransfer(): void {
+    const room = this.state.room;
+    const self = room?.members.find((m) => m.isSelf);
+    if (!room || room.phase !== 'lobby' || self?.isAi || room.hostId !== self?.playerId) return;
+    if (!room.members.some(isHostTransferCandidate)) {
+      this.state = { ...this.state, transferHostOpen: false, transferHostTargetId: null, transferHostSubmitting: false };
+      this.emit();
+      return;
+    }
+    this.state = {
+      ...this.state,
+      transferHostOpen: true,
+      transferHostTargetId: null,
+      transferHostSubmitting: false,
+      error: null,
+    };
+    this.emit();
+  }
+
+  selectHostTransferTarget(playerId: string): void {
+    const room = this.state.room;
+    const self = room?.members.find((m) => m.isSelf);
+    if (!room || room.phase !== 'lobby' || !this.state.transferHostOpen || this.state.transferHostSubmitting) return;
+    if (!self || self.isAi || room.hostId !== self.playerId) return;
+    const target = room.members.find((m) => m.playerId === playerId);
+    if (!target || !isHostTransferCandidate(target)) return;
+    this.state = { ...this.state, transferHostTargetId: playerId, error: null };
+    this.emit();
+  }
+
+  cancelHostTransfer(): void {
+    if (this.state.transferHostSubmitting) return;
+    if (!this.state.transferHostOpen && this.state.transferHostTargetId === null) return;
+    this.state = {
+      ...this.state,
+      transferHostOpen: false,
+      transferHostTargetId: null,
+      transferHostSubmitting: false,
+      error: null,
+    };
+    this.emit();
+  }
+
+  confirmHostTransfer(): void {
+    const room = this.state.room;
+    const self = room?.members.find((m) => m.isSelf);
+    if (!room || room.phase !== 'lobby' || !self || self.isAi || room.hostId !== self.playerId) return;
+    if (!this.state.transferHostOpen || this.state.transferHostSubmitting) return;
+    const target = room.members.find((m) => m.playerId === this.state.transferHostTargetId);
+    if (!target || !isHostTransferCandidate(target)) {
+      this.state = { ...this.state, transferHostTargetId: null, transferHostSubmitting: false };
+      this.emit();
+      return;
+    }
+    this.state = { ...this.state, transferHostSubmitting: true, error: null };
+    this.emit();
+    this.later(180, () => {
+      const current = this.state.room;
+      const currentSelf = current?.members.find((m) => m.isSelf);
+      const currentTarget = current?.members.find((m) => m.playerId === target.playerId);
+      if (!current || !currentSelf || current.hostId !== currentSelf.playerId || !currentTarget || !isHostTransferCandidate(currentTarget)) {
+        this.state = {
+          ...this.state,
+          transferHostTargetId: null,
+          transferHostSubmitting: false,
+          error: '转让目标已失效，请重新选择',
+        };
+        this.emit();
+        return;
+      }
+      this.state = {
+        ...this.state,
+        transferHostOpen: false,
+        transferHostTargetId: null,
+        transferHostSubmitting: false,
+        notice: `已将房主转让给 ${currentTarget.name}`,
+        room: {
+          ...current,
+          hostId: currentTarget.playerId,
+          members: current.members.map((m) => ({ ...m, isHost: m.playerId === currentTarget.playerId })),
+        },
+      };
+      this.emit();
+    });
   }
 
   startGame(): void {

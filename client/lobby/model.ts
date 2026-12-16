@@ -247,6 +247,12 @@ export interface LobbyViewState {
   reconnectDeadlineAt: number | null;
   /** Total reconnect window for the current seat (15 s in-game, 3 min host lobby / short member lobby); null otherwise. */
   reconnectWindowMs?: number | null;
+  /** True while the current online lobby host is choosing a successor. */
+  transferHostOpen: boolean;
+  /** Chosen successor awaiting explicit confirmation; cleared when that seat is no longer eligible. */
+  transferHostTargetId: string | null;
+  /** Transfer request is in flight (waiting for server broadcast or error); blocks duplicate submits. */
+  transferHostSubmitting: boolean;
 }
 
 export function createInitialLobbyState(profile: PlayerProfile): LobbyViewState {
@@ -263,7 +269,15 @@ export function createInitialLobbyState(profile: PlayerProfile): LobbyViewState 
     reconnectAttempt: 0,
     reconnectDeadlineAt: null,
     reconnectWindowMs: null,
+    transferHostOpen: false,
+    transferHostTargetId: null,
+    transferHostSubmitting: false,
   };
+}
+
+/** A teammate eligible to receive host: another online human seat (never self, offline or AI). */
+export function isHostTransferCandidate(member: MemberView): boolean {
+  return !member.isSelf && !member.isAi && !member.aiTakeover && member.online;
 }
 
 /** Computes competition ranks with ties sharing the same rank. */

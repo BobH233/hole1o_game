@@ -106,7 +106,7 @@ try {
     }
     const srvProc = spawnProc(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
       cwd: path.join(ROOT, 'server'),
-      env: { ...process.env, PORT: String(SERVER_PORT), HOST: '127.0.0.1' },
+      env: { ...process.env, PORT: String(SERVER_PORT), HOST: '127.0.0.1', BALANCE_RECORD_DIR: 'off' },
     });
     await waitUntil(async () => {
       if (srvProc.exitCode !== null) throw new Error(`temporary server exited early (${srvProc.exitCode}):\n${srvProc.getLog()}`);
@@ -299,7 +299,7 @@ try {
       lbMini: q('.lb-mini b')?.textContent ?? '',
       lbRows: [...document.querySelectorAll('#lb-rows .lb-row')].map((r) => ({
         rank: r.dataset.rank ?? '', hole: r.dataset.hole ?? '', rankText: r.querySelector('.lb-rank')?.textContent ?? '',
-        name: r.querySelector('.lb-name')?.textContent ?? '', hasInjectedBold: !!r.querySelector('.lb-name b'),
+        name: r.querySelector('.lb-name')?.textContent ?? '', hasInjectedBold: !!r.querySelector('.lb-name b'), hasInjectedElement: Boolean(r.querySelector('.lb-name b, .lb-name i')) || (r.querySelector('.lb-name')?.childElementCount ?? 0) > 0,
         score: r.querySelector('.lb-score')?.textContent ?? '', me: r.classList.contains('is-me'),
       })),
       badges: [...document.querySelectorAll('.event-badge')].map((e) => e.innerText.replace(/\s+/g, ' ')),
@@ -410,7 +410,7 @@ try {
   await shot(A, '01-main-menu-online-entry.png');
 
   // =========================================================================
-  console.log('\n[E2] host creates room from main menu; mobile invitation link joins; same-name text & AI fill toggle');
+  console.log('\n[E2] host creates room from main menu; mobile invitation link joins; tagged literal nicknames & AI fill toggle');
   await A.page.click('#btn-online');
   await waitUntil(() => A.page.evaluate(() => window.__game.online.getViewState().phase === 'entry' && Boolean(document.querySelector('.mp-entry'))), 'host entry form', 4000, 50);
   const connEntry = await recordBaseline();
@@ -436,7 +436,7 @@ try {
   ok(inviteForm.code === roomCode && inviteForm.title?.includes('加入好友') && inviteForm.joinVisible && !inviteForm.createVisible, 'invite link opens the join form with the room code prefilled', inviteForm);
   await shot(B, '03-invite-mobile.png');
   ok((await A.page.evaluate(() => window.__game.online.getViewState().profile.name)) === '<b>星河</b>', 'host profile keeps the raw nickname string');
-  await B.page.fill('[data-field="name"]', '<b>星河</b>');
+  await B.page.fill('[data-field="name"]', '<i>月牙</i>');
   await clickAction(B, 'join');
   await waitPhase(B, 'lobby');
   const lobbyBoth = await Promise.all([A, B].map((c) => c.page.evaluate(() => {
@@ -445,13 +445,15 @@ try {
   })));
   ok(lobbyBoth[0].code === roomCode && lobbyBoth[1].code === roomCode && lobbyBoth[0].members.length === 2 && lobbyBoth[1].members.length === 2, 'both browsers are in the same two-human room', lobbyBoth);
   ok(lobbyBoth[0].hostId === lobbyBoth[0].selfId && lobbyBoth[1].hostId === lobbyBoth[0].selfId && lobbyBoth[0].selfId !== lobbyBoth[1].selfId, 'host role and distinct player ids are consistent on both clients');
-  ok(lobbyBoth[0].members.every((m) => m.name === '<b>星河</b>') && lobbyBoth[1].members.every((m) => m.name === '<b>星河</b>'), 'both seats intentionally share the exact same nickname (with angle brackets)', lobbyBoth.map((l) => l.members));
+  const expectedNames = ['<b>星河</b>', '<i>月牙</i>'];
+  ok(lobbyBoth.every((l) => l.members.length === 2 && expectedNames.every((n) => l.members.filter((m) => m.name === n).length === 1)), 'both seats keep their distinct tagged nicknames literally (with angle brackets)', lobbyBoth.map((l) => l.members));
   const selfRows = await Promise.all([A, B].map((c) => c.page.evaluate(() => {
     const rows = [...document.querySelectorAll('.mp-lobby .mp-member.is-self')];
-    return { count: rows.length, id: rows[0]?.dataset.member ?? null, pid: window.__game.online.getViewState().room?.members.find((m) => m.isSelf)?.playerId ?? null, nameShown: rows[0]?.querySelector('.mp-member-name-text')?.textContent ?? null, injected: Boolean(rows[0]?.querySelector('.mp-member-name-text b')) };
+    const nameEl = rows[0]?.querySelector('.mp-member-name-text');
+    return { count: rows.length, id: rows[0]?.dataset.member ?? null, pid: window.__game.online.getViewState().room?.members.find((m) => m.isSelf)?.playerId ?? null, nameShown: nameEl?.textContent ?? null, injected: Boolean(rows[0]?.querySelector('.mp-member-name-text b, .mp-member-name-text i')) || (nameEl?.childElementCount ?? 0) > 0 };
   })));
-  ok(selfRows.every((r) => r.count === 1 && r.id === r.pid && r.nameShown === '<b>星河</b>' && !r.injected), 'same-nickname seats: each client marks its own seat is-self by playerId and renders the name literally', selfRows);
-  ok(selfRows[0].id === lobbyBoth[0].selfId && selfRows[1].id === lobbyBoth[1].selfId && selfRows[0].id !== selfRows[1].id, 'self seat ids differ even though the display names are identical', selfRows.map((r) => r.id));
+  ok(selfRows.every((r, i) => r.count === 1 && r.id === r.pid && r.nameShown === expectedNames[i] && !r.injected), 'distinct tagged-nickname seats: each client marks its own seat is-self by playerId and renders its own name literally', selfRows);
+  ok(selfRows[0].id === lobbyBoth[0].selfId && selfRows[1].id === lobbyBoth[1].selfId && selfRows[0].id !== selfRows[1].id && selfRows[0].nameShown !== selfRows[1].nameShown, 'each self seat id matches its own playerId, differs from the other player and keeps its distinct literal name', selfRows.map((r) => ({ id: r.id, name: r.nameShown })));
   await clickAction(A, 'toggle-ai');
   await waitUntil(() => A.page.evaluate(() => window.__game.online.getViewState().room?.aiFill === true && Boolean(document.querySelector('.mp-seat-ai'))), 'AI fill on', 3000, 50);
   ok((await A.page.locator('.mp-seat-ai').innerText()).includes('8'), 'host AI-fill toggle previews filling up to 8 seats');
@@ -491,10 +493,90 @@ try {
   ok(a0.selfId === infoA0.selfId && b0.selfId === infoB0.selfId && a0.selfId !== b0.selfId && a0.selfId !== 'player' && b0.selfId !== 'player', 'each client resolves its own local hole id from the server (never the literal player)', { a: a0.selfId, b: b0.selfId });
   ok(a0.self.seat !== b0.self.seat && a0.holes.length === 2 && b0.holes.length === 2 && a0.holes.every((h) => b0.holes.some((o) => o.id === h.id && o.seat === h.seat && o.name === h.name && o.score === h.score)), 'both clients agree on 2 seats, names, seats and scores');
   ok(a0.self.x === b0.holes.find((h) => h.id === a0.selfId).x && a0.self.z === b0.holes.find((h) => h.id === a0.selfId).z, 'remote client receives the same authoritative position for the other player');
-  const mapA = await A.page.evaluate(() => ({ seed: window.__game.debug.onlineInfo().mapSeed, version: window.__game.debug.onlineInfo().mapVersion, layout: window.__game.debug.onlineRenderLayoutSeed(), audit: window.__game.renderer.getDebugAudit(), layoutCount: window.__game.online.getAuthoritativeView().layout.entities.length }));
-  const mapB = await B.page.evaluate(() => ({ seed: window.__game.debug.onlineInfo().mapSeed, version: window.__game.debug.onlineInfo().mapVersion, layout: window.__game.debug.onlineRenderLayoutSeed(), audit: window.__game.renderer.getDebugAudit() }));
+  const sampleOnlineMap = (client) => client.page.evaluate(() => {
+    const v = window.__game.online.getAuthoritativeView();
+    const audit = window.__game.renderer.getDebugAudit();
+    const defs = v.layout.entities.map((d) => ({ id: d.id, active: Boolean(v.entities[d.id]?.active) }));
+    const expected = [];
+    const skippedInactiveRebuild = [];
+    const hiddenOrdinary = [];
+    for (const d of defs) {
+      const rebuild = d.id.startsWith('rebuild_');
+      if (rebuild && !d.active) skippedInactiveRebuild.push(d.id);
+      else expected.push(d.id);
+      if (!rebuild && !d.active) hiddenOrdinary.push(d.id);
+    }
+    expected.sort();
+    skippedInactiveRebuild.sort();
+    hiddenOrdinary.sort();
+    const actual = audit.viewIds.slice().sort();
+    const expectedSet = new Set(expected);
+    const actualSet = new Set(actual);
+    return {
+      seed: window.__game.debug.onlineInfo().mapSeed,
+      version: window.__game.debug.onlineInfo().mapVersion,
+      layout: window.__game.debug.onlineRenderLayoutSeed(),
+      audit,
+      layoutCount: v.layout.entities.length,
+      entityStateCount: Object.keys(v.entities).length,
+      viewAudit: {
+        expectedCount: expected.length,
+        actualCount: actual.length,
+        expected,
+        actual,
+        skippedInactiveRebuild,
+        hiddenOrdinaryCount: hiddenOrdinary.length,
+        missing: expected.filter((id) => !actualSet.has(id)),
+        extra: actual.filter((id) => !expectedSet.has(id)),
+        skippedWithViews: skippedInactiveRebuild.filter((id) => actualSet.has(id)),
+        hiddenOrdinaryMissing: hiddenOrdinary.filter((id) => !actualSet.has(id)),
+        uniqueActual: actualSet.size === actual.length,
+        exact: actual.length === expected.length && actual.every((id, i) => id === expected[i]),
+      },
+    };
+  });
+  const mapA = await sampleOnlineMap(A);
+  const mapB = await sampleOnlineMap(B);
   ok(mapA.seed === mapB.seed && mapA.seed > 0 && mapA.version === 3 && mapB.version === 3, 'both renderers use the same server map seed + mapVersion v3', { seed: mapA.seed, a: mapA.version, b: mapB.version });
-  ok(mapA.layout.entities === mapA.layoutCount && mapA.audit.viewIds.length === mapA.layoutCount && mapB.audit.viewIds.length === mapA.layoutCount, 'online renderer built exactly one view per server layout entity', { server: mapA.layoutCount, viewsA: mapA.audit.viewIds.length, viewsB: mapB.audit.viewIds.length });
+  const mapExact = (m) =>
+    m.layout.entities === m.layoutCount &&
+    m.viewAudit.exact &&
+    m.viewAudit.uniqueActual &&
+    m.viewAudit.missing.length === 0 &&
+    m.viewAudit.extra.length === 0 &&
+    m.viewAudit.skippedInactiveRebuild.length > 0 &&
+    m.viewAudit.skippedWithViews.length === 0 &&
+    m.viewAudit.hiddenOrdinaryMissing.length === 0 &&
+    m.viewAudit.expectedCount + m.viewAudit.skippedInactiveRebuild.length === m.layoutCount &&
+    !m.audit.viewIds.some((id) => m.viewAudit.skippedInactiveRebuild.includes(id));
+  ok(
+    mapExact(mapA) &&
+      mapExact(mapB) &&
+      JSON.stringify(mapA.viewAudit.expected) === JSON.stringify(mapB.viewAudit.expected) &&
+      JSON.stringify(mapA.viewAudit.actual) === JSON.stringify(mapB.viewAudit.actual) &&
+      JSON.stringify(mapA.viewAudit.skippedInactiveRebuild) === JSON.stringify(mapB.viewAudit.skippedInactiveRebuild) &&
+      mapA.audit.objectsChildren === mapA.viewAudit.expectedCount + mapA.audit.pickupIds.length + 1 &&
+      mapB.audit.objectsChildren === mapB.viewAudit.expectedCount + mapB.audit.pickupIds.length + 1 &&
+      mapA.audit.objectsChildren === mapB.audit.objectsChildren &&
+      JSON.stringify(mapA.audit.pickupIds) === JSON.stringify(mapB.audit.pickupIds),
+    'online renderers on both clients skip only inactive rebuild definitions, model every ordinary (including hidden) entity exactly once and keep matching object counts',
+    {
+      server: mapA.layoutCount,
+      expectedViews: mapA.viewAudit.expectedCount,
+      viewsA: mapA.viewAudit.actualCount,
+      viewsB: mapB.viewAudit.actualCount,
+      skippedInactiveRebuild: mapA.viewAudit.skippedInactiveRebuild.length,
+      hiddenOrdinary: mapA.viewAudit.hiddenOrdinaryCount,
+      childrenA: mapA.audit.objectsChildren,
+      childrenB: mapB.audit.objectsChildren,
+      missingA: mapA.viewAudit.missing,
+      extraA: mapA.viewAudit.extra,
+      skippedWithViewsA: mapA.viewAudit.skippedWithViews,
+      missingB: mapB.viewAudit.missing,
+      extraB: mapB.viewAudit.extra,
+      skippedWithViewsB: mapB.viewAudit.skippedWithViews,
+    },
+  );
   ok(JSON.stringify(mapA.layout.goldIds) === JSON.stringify(['gold_01', 'gold_02', 'gold_03']) && mapA.audit.viewIds.includes('gold_01') && mapA.audit.viewIds.includes('gold_02') && mapA.audit.viewIds.includes('gold_03') && !mapA.audit.viewIds.some((id) => id.startsWith('cargo_') || id.startsWith('drop_')), 'online scene uses the server 3-gold set and contains no single-player cargo/drop entities');
   ok(mapA.audit.lateMarkers === 0 && mapB.audit.lateMarkers === 0, 'single-player late-drop cargo markers are not created in online rounds');
   ok(hudA0.bestLabel === '房间' && hudA0.best === roomCode && hudB0.bestLabel === '房间' && hudB0.best === roomCode, 'online score card shows the room code instead of local best records on both clients', { a: [hudA0.bestLabel, hudA0.best], b: [hudB0.bestLabel, hudB0.best] });
@@ -505,7 +587,10 @@ try {
   const seatOrder = a0.holes.slice().sort((x, y) => x.seat - y.seat).map((h) => h.id);
   ok(hudA0.lbRows.map((r) => r.hole).join(',') === seatOrder.join(',') && hudB0.lbRows.map((r) => r.hole).join(',') === seatOrder.join(','), 'tie ordering follows the server seat order on both clients (not local-first)', { seatOrder, a: hudA0.lbRows.map((r) => r.hole), b: hudB0.lbRows.map((r) => r.hole) });
   ok(hudA0.lbRows.find((r) => r.me)?.hole === a0.selfId && hudB0.lbRows.find((r) => r.me)?.hole === b0.selfId, 'each client highlights only its own row in the leaderboard');
-  ok(hudA0.lbRows.some((r) => r.name.includes('<b>星河</b>') && !r.hasInjectedBold) && hudB0.lbRows.some((r) => r.name.includes('<b>星河</b>') && !r.hasInjectedBold), 'nicknames stay plain text in both leaderboards (no <b> element injected)', { a: hudA0.lbRows, b: hudB0.lbRows });
+  const literalLeaderboard = (rows) => rows.filter((r) => !r.hasInjectedBold && !r.hasInjectedElement).map((r) => r.name);
+  const lbNamesA0 = literalLeaderboard(hudA0.lbRows);
+  const lbNamesB0 = literalLeaderboard(hudB0.lbRows);
+  ok(lbNamesA0.some((n) => n.includes('<b>星河</b>')) && lbNamesA0.some((n) => n.includes('<i>月牙</i>')) && lbNamesB0.some((n) => n.includes('<b>星河</b>')) && lbNamesB0.some((n) => n.includes('<i>月牙</i>')), 'both tagged nicknames stay plain text in both leaderboards (no <b>/<i> element injected)', { a: hudA0.lbRows, b: hudB0.lbRows });
   await installBot(A);
   await installBot(B);
   await A.page.waitForTimeout(450);
@@ -587,7 +672,7 @@ try {
   const reviveSnapshot = await info(B);
   ok(reviveSnapshot.matchId === a0.matchId && reviveSnapshot.selfId === b0.selfId && reviveSnapshot.selfSeat === b0.self.seat, 'refresh during death reconnects to the same match/seat/player identity', reviveSnapshot);
   const respawnUi = await hud(B);
-  ok(respawnUi.respawnVisible && respawnUi.respawnText.includes('重生') && !respawnUi.respawnText.includes('吞掉') && !respawnUi.respawnHasPenalty && !respawnUi.respawnText.includes('星河'), 'refresh/full reconnect during death rebuilds a neutral respawn countdown (no invented killer or penalty)', respawnUi.respawnText);
+  ok(respawnUi.respawnVisible && respawnUi.respawnText.includes('重生') && !respawnUi.respawnText.includes('吞掉') && !respawnUi.respawnHasPenalty && !respawnUi.respawnText.includes('星河') && !respawnUi.respawnText.includes('月牙'), 'refresh/full reconnect during death rebuilds a neutral respawn countdown (no invented killer or penalty)', respawnUi.respawnText);
   await shot(B, '07-online-guest-respawn-neutral.png');
   const respawnedGuest = await waitUntil(async () => {
     const a = await auth(B);
@@ -953,11 +1038,14 @@ try {
   const rowsB = resB.result?.rows ?? [];
   const publicRows = (rows) => rows.map(({ isSelf, ...rest }) => rest);
   ok(rowsA.length === 2 && rowsB.length === 2 && JSON.stringify(publicRows(rowsA)) === JSON.stringify(publicRows(rowsB)), 'both clients receive the identical final ranking rows (rank/id/name/score/buildings/opponents/champion/tie; only the perspective flag isSelf differs)', { a: rowsA, b: rowsB });
-  ok(rowsA.filter((r) => r.isSelf).length === 1 && rowsB.filter((r) => r.isSelf).length === 1 && rowsA.find((r) => r.isSelf).id === a0.selfId && rowsB.find((r) => r.isSelf).id === b0.selfId, 'each client row marks its own player as isSelf by id (same-named players stay distinguishable)', { aSelf: rowsA.filter((r) => r.isSelf), bSelf: rowsB.filter((r) => r.isSelf) });
+  const selfRowA = rowsA.find((r) => r.isSelf);
+  const selfRowB = rowsB.find((r) => r.isSelf);
+  ok(rowsA.filter((r) => r.isSelf).length === 1 && rowsB.filter((r) => r.isSelf).length === 1 && selfRowA?.id === a0.selfId && selfRowB?.id === b0.selfId && selfRowA?.name === '<b>星河</b>' && selfRowB?.name === '<i>月牙</i>' && selfRowA?.name !== selfRowB?.name, 'each client row marks its own player as isSelf by id and keeps its distinct tagged nickname', { aSelf: selfRowA, bSelf: selfRowB });
   ok(resA.result.roundId === resB.result.roundId && resA.result.roundId === a0.matchId && resA.result.championCount === resB.result.championCount, 'result belongs to the same match and agrees on champion count');
   ok(resHudA.resultVisible && resHudB.resultVisible && resHudA.resultRows.length === 2 && resHudB.resultRows.length === 2 && resHudA.resultTitle && resHudB.resultTitle, 'LobbyUI result panel renders on both desktop and mobile', { a: resHudA.resultTitle, b: resHudB.resultTitle });
   ok(resHudA.resultRows.filter((r) => r.self).length === 1 && resHudB.resultRows.filter((r) => r.self).length === 1 && resHudA.resultRows.find((r) => r.self).hole === a0.selfId && resHudB.resultRows.find((r) => r.self).hole === b0.selfId, 'each result panel highlights its own player row');
   ok(resHudA.resultRows.every((r) => rowsA.some((x) => x.id === r.hole && String(x.rank) === r.rank && x.isChampion === r.champion)) && resHudB.resultRows.every((r) => rowsB.some((x) => x.id === r.hole && String(x.rank) === r.rank && x.isChampion === r.champion)), 'DOM result rows match the authoritative ranking & champion flags', { aDom: resHudA.resultRows, aRows: rowsA, bDom: resHudB.resultRows, bRows: rowsB });
+  ok(resHudA.resultRows.some((r) => r.text.includes('<b>星河</b>')) && resHudA.resultRows.some((r) => r.text.includes('<i>月牙</i>')) && resHudB.resultRows.some((r) => r.text.includes('<b>星河</b>')) && resHudB.resultRows.some((r) => r.text.includes('<i>月牙</i>')), 'both tagged nicknames stay literal plain text in both settlement result panels', { a: resHudA.resultRows, b: resHudB.resultRows });
   ok(resHudA.hudHidden && resHudB.hudHidden && !resHudA.singleResultVisible && !resHudB.singleResultVisible, 'online result hides the live HUD and never shows the single-player result panel');
   const resultInputA = await inputState(A);
   const resultInputB = await inputState(B);
@@ -1337,7 +1425,7 @@ function installBotInPage(pointerType) {
               continue;
             }
           } else if (phase === 'creep') {
-            const vmax = 8.8 + 0.42 * Math.min(5.45, Math.max(1.05, h.r));
+            const vmax = 11.2 - 0.38 * Math.min(5.45, Math.max(1.05, h.r));
             const stopEst = (vForward * vForward) / (2 * DECEL) + vForward * CREEP_LATENCY_S;
             if (routeDist <= stopEst + 0.056) {
               phase = 'wait';

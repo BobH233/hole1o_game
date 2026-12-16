@@ -402,6 +402,8 @@
   font-size: 13px;
   font-weight: 700;
   text-align: center;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* --- entry --------------------------------------------------------------- */
@@ -1020,9 +1022,268 @@
   margin-top: 0;
 }
 
+.mp-transfer-open {
+  align-self: stretch;
+  width: 100%;
+  color: #2a355c;
+  font-family: var(--mp-body);
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 0;
+  padding: 8px 14px;
+  gap: 6px;
+}
+
+.mp-transfer-open svg {
+  width: 17px;
+  height: 17px;
+}
+
 .mp-side .mp-btn-leave {
   align-self: center;
   margin-top: -2px;
+}
+
+/* --- host transfer dialog ------------------------------------------------- */
+
+.mp-transfer-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: calc(12px + env(safe-area-inset-top, 0px)) calc(12px + env(safe-area-inset-right, 0px))
+    calc(12px + env(safe-area-inset-bottom, 0px)) calc(12px + env(safe-area-inset-left, 0px));
+}
+
+.mp-transfer-scrim {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle at 50% 44%, rgba(24, 32, 66, 0.28), rgba(14, 21, 48, 0.64));
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
+}
+
+.mp-transfer {
+  position: relative;
+  z-index: 1;
+  width: min(430px, 100%);
+  max-height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+  padding: 16px 16px 14px;
+  border-radius: 24px;
+  background: linear-gradient(180deg, #fffdf7 0%, #fff1dc 100%);
+  border: 3px solid #fff;
+  box-shadow: 0 8px 0 rgba(18, 26, 58, 0.25), 0 20px 44px rgba(10, 16, 42, 0.3);
+  animation: mp-pop 0.28s cubic-bezier(0.2, 1.35, 0.4, 1);
+}
+
+.mp-transfer::-webkit-scrollbar {
+  display: none;
+}
+
+.mp-transfer-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.mp-transfer-title {
+  margin: 0;
+  font-family: var(--mp-display);
+  font-weight: 400;
+  font-size: 30px;
+  line-height: 1.05;
+  letter-spacing: 0.02em;
+  color: #1d264e;
+}
+
+.mp-transfer-close {
+  appearance: none;
+  -webkit-appearance: none;
+  border: 0;
+  width: 34px;
+  height: 34px;
+  margin-top: 2px;
+  padding: 0 0 2px;
+  border-radius: 50%;
+  background: rgba(27, 36, 71, 0.08);
+  color: #2a355c;
+  font-size: 22px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  flex: none;
+  touch-action: manipulation;
+}
+
+.mp-transfer-close:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.mp-transfer-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+  margin-top: 10px;
+  max-height: min(252px, 38vh);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 2px;
+  scrollbar-width: thin;
+}
+
+.mp-transfer-option {
+  appearance: none;
+  -webkit-appearance: none;
+  border: 2px solid #fff;
+  background: #fffdf8;
+  border-radius: 14px;
+  box-shadow: 0 2px 0 rgba(27, 36, 71, 0.08);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 8px;
+  cursor: pointer;
+  text-align: left;
+  touch-action: manipulation;
+  transition: border-color 0.14s ease, background 0.14s ease, transform 0.14s ease;
+}
+
+.mp-transfer-option:not(:disabled):hover {
+  transform: translateY(-1px);
+  border-color: #ffe07a;
+}
+
+.mp-transfer-option.is-selected {
+  border-color: #ffc83d;
+  background: linear-gradient(180deg, #fffbe8, #fff1c7);
+  box-shadow: 0 0 0 2px rgba(255, 200, 61, 0.28), 0 2px 0 rgba(27, 36, 71, 0.08);
+}
+
+.mp-transfer-option:disabled {
+  cursor: default;
+  opacity: 0.72;
+}
+
+.mp-transfer-option-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.mp-transfer-option-name {
+  min-width: 0;
+  font-size: 14.5px;
+  font-weight: 800;
+  line-height: 1.2;
+  color: #1d264e;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.mp-transfer-option-meta {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #6a7592;
+  white-space: nowrap;
+}
+
+.mp-transfer-option-check {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  color: #fff;
+  background: rgba(27, 36, 71, 0.08);
+}
+
+.mp-transfer-option.is-selected .mp-transfer-option-check {
+  background: linear-gradient(180deg, #6ee9f5, #1fc3d6);
+}
+
+.mp-transfer-option-check svg {
+  width: 12px;
+  height: 12px;
+}
+
+.mp-transfer-empty {
+  padding: 16px 10px;
+  border-radius: 14px;
+  background: rgba(27, 36, 71, 0.06);
+  color: #55618a;
+  font-size: 13.5px;
+  font-weight: 700;
+  text-align: center;
+}
+
+.mp-transfer-confirm {
+  margin-top: 10px;
+  padding: 10px 11px 11px;
+  border-radius: 16px;
+  background: linear-gradient(180deg, #fffbe8, #fff1c9);
+  border: 2px solid #ffe07a;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7);
+}
+
+.mp-transfer-confirm-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: #7a5200;
+}
+
+.mp-transfer-confirm-target {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 5px;
+  min-width: 0;
+}
+
+.mp-transfer-confirm-name {
+  min-width: 0;
+  font-size: 18px;
+  font-weight: 800;
+  line-height: 1.2;
+  color: #1d264e;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.mp-transfer-confirm-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 9px;
+  flex-wrap: wrap;
+}
+
+.mp-transfer-confirm-actions .mp-btn {
+  flex: 1 1 120px;
+  min-width: 0;
+  padding-left: 12px;
+  padding-right: 12px;
+}
+
+.mp-transfer-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 10px;
+}
+
+.mp-transfer .mp-error {
+  margin-top: 8px;
 }
 
 .mp-room-foot {
@@ -1531,6 +1792,29 @@
     gap: 8px;
   }
 
+  .mp-transfer-open {
+    font-size: 14px;
+    padding: 7px 12px;
+  }
+
+  .mp-transfer-layer {
+    padding: calc(10px + env(safe-area-inset-top, 0px)) calc(10px + env(safe-area-inset-right, 0px))
+      calc(10px + env(safe-area-inset-bottom, 0px)) calc(10px + env(safe-area-inset-left, 0px));
+  }
+
+  .mp-transfer {
+    padding: 14px 12px 12px;
+    border-radius: 22px;
+  }
+
+  .mp-transfer-title {
+    font-size: 26px;
+  }
+
+  .mp-transfer-list {
+    max-height: min(240px, 34vh);
+  }
+
   .mp-side .mp-btn-leave {
     display: none;
   }
@@ -1652,6 +1936,19 @@
   .mp-entry {
     padding-left: 11px;
     padding-right: 11px;
+  }
+
+  .mp-transfer-list {
+    grid-template-columns: 1fr;
+    max-height: min(230px, 32vh);
+  }
+
+  .mp-transfer-option {
+    padding: 5px 8px;
+  }
+
+  .mp-transfer-confirm-name {
+    font-size: 16.5px;
   }
 
   .mp-color {
@@ -1918,6 +2215,94 @@
   .mp-actions .mp-btn-start {
     padding: 9px 14px;
     font-size: 18px;
+  }
+
+  .mp-actions .mp-transfer-open {
+    padding: 5px 10px;
+    font-size: 12.5px;
+    gap: 5px;
+  }
+
+  .mp-actions .mp-transfer-open svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  .mp-transfer-layer {
+    padding: calc(6px + env(safe-area-inset-top, 0px)) calc(12px + env(safe-area-inset-right, 0px))
+      calc(6px + env(safe-area-inset-bottom, 0px)) calc(12px + env(safe-area-inset-left, 0px));
+  }
+
+  .mp-transfer {
+    width: min(560px, 100%);
+    padding: 10px 12px 9px;
+    border-radius: 20px;
+  }
+
+  .mp-transfer-title {
+    font-size: 22px;
+  }
+
+  .mp-transfer-list {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 5px;
+    margin-top: 6px;
+    max-height: min(150px, 32vh);
+  }
+
+  .mp-transfer-option {
+    padding: 4px 7px;
+    border-radius: 11px;
+    gap: 6px;
+  }
+
+  .mp-transfer-option .mp-hole {
+    width: 26px;
+    height: 26px;
+  }
+
+  .mp-transfer-option-name {
+    font-size: 12.5px;
+  }
+
+  .mp-transfer-option-meta {
+    font-size: 10.5px;
+  }
+
+  .mp-transfer-confirm {
+    margin-top: 6px;
+    padding: 6px 9px 7px;
+    border-radius: 12px;
+  }
+
+  .mp-transfer-confirm-target {
+    margin-top: 3px;
+  }
+
+  .mp-transfer-confirm-name {
+    font-size: 15.5px;
+  }
+
+  .mp-transfer-confirm-actions {
+    margin-top: 6px;
+    gap: 6px;
+  }
+
+  .mp-transfer-confirm-actions .mp-btn,
+  .mp-transfer-actions .mp-btn {
+    padding: 5px 12px;
+    font-size: 14.5px;
+  }
+
+  .mp-transfer-actions {
+    margin-top: 6px;
+  }
+
+  .mp-transfer .mp-error {
+    margin-top: 4px;
+    min-height: 18px;
+    padding: 1px 10px;
+    font-size: 11.5px;
   }
 
   .mp-side .mp-btn-leave {

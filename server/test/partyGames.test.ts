@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { GAME_IDS, type GameId, type PartyPlayer, type PartyResult } from '../../shared/party';
+import { MAX_RADIUS } from '../../src/game/sim/constants';
 import { PartyRound, minPlayers, partyRadius } from '../src/partyGames';
 
 function rng(seed: number): () => number {
@@ -914,8 +915,9 @@ test('partyRadius uses standard/light denominators, clamps, and leaves zero tran
   assert.equal(partyRadius('G02', 2, -50), 2 * (1 - 0.02 * 0.5));
   assert.equal(partyRadius('G02', 2, -100), 2 * 0.98);
   assert.equal(partyRadius('G02', 2, -999), 2 * 0.98);
-  // 上下限
+  // 上下限（上限与共享 MAX_RADIUS 保持一致）
   assert.equal(partyRadius('G02', 5.4, 260), 5.45);
+  assert.equal(partyRadius('G02', MAX_RADIUS - 0.05, 260), MAX_RADIUS);
   assert.equal(partyRadius('G02', 0.93, -100), 0.92);
   // 轻档：G01/G07/G09 上限 130/50
   for (const game of ['G01', 'G07', 'G09'] as GameId[]) {

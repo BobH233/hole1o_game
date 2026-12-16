@@ -1,4 +1,5 @@
 import { PLAY_BOUNDS, pointInBlock } from './layout';
+import { isSmallDecorVariant } from './smallProps';
 import type { EntityDef, MapLayout, SimState } from './types';
 
 // ---------------------------------------------------------------------------
@@ -52,7 +53,8 @@ export function isRenewableProp(def: EntityDef): boolean {
     !def.routeId &&
     def.size <= RENEWAL_ELIGIBLE_MAX_SIZE + 1e-9 &&
     def.score <= RENEWAL_ELIGIBLE_MAX_SCORE &&
-    !NON_RENEWABLE_VARIANT.test(def.variant)
+    !NON_RENEWABLE_VARIANT.test(def.variant) &&
+    !isSmallDecorVariant(def.variant)
   );
 }
 

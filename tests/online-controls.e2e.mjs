@@ -77,7 +77,7 @@ try {
   }
   const srvProc = spawnProc(process.execPath, ['--import', 'tsx', 'src/index.ts'], {
     cwd: path.join(ROOT, 'server'),
-    env: { ...process.env, PORT: String(SERVER_PORT), HOST: '127.0.0.1' },
+    env: { ...process.env, PORT: String(SERVER_PORT), HOST: '127.0.0.1', BALANCE_RECORD_DIR: 'off' },
   });
   await waitUntil(async () => {
     if (srvProc.exitCode !== null) throw new Error(`temporary server exited early (${srvProc.exitCode}):\n${srvProc.getLog()}`);

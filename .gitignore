@@ -19,3 +19,6 @@ tests/*-report.json
 tests/online-client-weak-report.json
 tests/balance-report.json
 tests/.tmp/
+# local multiplayer balance records (default lives in ~/.black-hole-game/balance-records)
+.black-hole-game/
+balance-records/

@@ -12,6 +12,7 @@ import {
   type EntityDef,
   type RoundLayout,
 } from '../../shared/protocol';
+import { isSmallDecorVariant } from '../../src/game/sim/smallProps';
 
 export const SUPPLY_MAX_PROP_SIZE = 0.92 + 1e-9;
 /** 低分上限：正常小杂物 <=30；排除任何低体量但高分的异常道具（<=40 仍保留全部现有小杂物）。 */
@@ -46,9 +47,9 @@ function clampSeats(seats: number): number {
   return Math.min(MAX_MATCH_SEATS, Math.max(MIN_ROOM_HUMANS, n));
 }
 
-/** 小杂物几何判定：kind=prop 且 size<=0.92（不含路线动态物）。 */
+/** 小杂物几何判定：kind=prop 且 size<=0.92（不含路线动态物与微型静态氛围小物）。 */
 export function isSmallPropDef(def: EntityDef): boolean {
-  return def.kind === 'prop' && !def.routeId && def.size <= SUPPLY_MAX_PROP_SIZE;
+  return def.kind === 'prop' && !def.routeId && def.size <= SUPPLY_MAX_PROP_SIZE && !isSmallDecorVariant(def.variant);
 }
 
 /** 严格低分小杂物判定：kind=prop 且 size<=0.92 且 score<=40（排除 cart/sandcastle/建筑/金箱/地标等）。 */

@@ -1,4 +1,6 @@
 import './partyGameUI.css';
+import { sanitizeDiceValues } from './partyDice';
+import { DiceScene, type G01SyncOptions, type G01Target } from './partyDiceView';
 import type {
   GameId,
   PartyAction,
@@ -111,16 +113,32 @@ function dieFace(value: number): number {
   return clamp(Math.round(value), 1, 6);
 }
 
-function dieFrom(id: string, index: number, step: number): number {
-  const h = hashString(`${id}|${index}|${step}`);
-  return 1 + (h % 6);
-}
-
 function createDie(className: string): HTMLDivElement {
   const die = el('div', className);
   for (let i = 0; i < 7; i++) die.appendChild(el('span', 'pg-pip'));
   die.dataset.face = '1';
   return die;
+}
+
+function resolveG01Target(game: PartyGame, selfId: string): G01Target | null {
+  const results = Array.isArray(game.results) ? game.results : [];
+  if (results.length === 0) return null;
+  const players = Array.isArray(game.players) ? game.players : [];
+  const nameOf = (playerId: string): string => {
+    const found = players.find((p) => p.playerId === playerId);
+    return found ? found.name || found.playerId : playerId;
+  };
+  const rolled = results.filter((r) => sanitizeDiceValues(r.dice) !== null);
+  if (rolled.length === 0) return null;
+  const selfResult = selfId ? rolled.find((r) => r.playerId === selfId) : undefined;
+  if (selfResult) {
+    const dice = sanitizeDiceValues(selfResult.dice)!;
+    return { playerId: selfResult.playerId, name: nameOf(selfResult.playerId), dice, isSelf: true };
+  }
+  // 观战或无本人成绩时明确跟随一名玩家（优先胜者，其次首位有效成绩）。
+  const followed = rolled.find((r) => r.won) ?? rolled[0];
+  const dice = sanitizeDiceValues(followed.dice)!;
+  return { playerId: followed.playerId, name: nameOf(followed.playerId), dice, isSelf: false };
 }
 
 function choiceFallback(game: PartyGame): PartyChoice[] {
@@ -346,12 +364,14 @@ export class PartyGameUI {
   private pendingAt = 0;
   private pendingChoice = '';
   private renderedKey = '';
+  private renderedPhase: Phase | '' = '';
 
   private clockTextEl: HTMLSpanElement | null = null;
   private clockFillEl: HTMLElement | null = null;
   private statusEl: HTMLDivElement | null = null;
   private choiceButtons = new Map<string, HTMLButtonElement>();
-  private g01Dice: HTMLDivElement[] = [];
+  private g01Scene: DiceScene | null = null;
+  private g01SceneGameId = '';
   private g07BoxEls: Array<{ el: HTMLDivElement; origin: number }> = [];
   private g12ExitNodes = new Map<number, SVGElement>();
   private g05ForGame = '';
@@ -411,6 +431,8 @@ export class PartyGameUI {
       this.pendingChoice = '';
       this.g05Memory = null;
       this.renderedKey = '';
+      this.renderedPhase = '';
+      this.disposeG01Scene();
       this.currentGameId = game.id;
     }
     if (this.g05ForGame !== game.id) {
@@ -435,9 +457,20 @@ export class PartyGameUI {
       this.pendingChoice = '';
     }
     const pending = this.pendingGameId === game.id ? this.pendingChoice : '';
-    const key = createRenderKey(game, phase, locked, pending);
+    // G01 results arrive while the dice are still physically settling. Keep the
+    // stage layout and hide every result/reveal until the scene reports settled.
+    let displayPhase: Phase = phase;
+    if (game.game === 'G01' && phase === 'results') {
+      const settled = Boolean(
+        this.g01Scene &&
+          this.g01SceneGameId === game.id &&
+          this.g01Scene.getSnapshot().state === 'settled',
+      );
+      if (!settled) displayPhase = 'closed';
+    }
+    const key = createRenderKey(game, displayPhase, locked, pending);
     if (key !== this.renderedKey) {
-      this.render(game, phase, locked, pending);
+      this.render(game, displayPhase, locked, pending);
       this.renderedKey = key;
       try {
         this.panel.focus({ preventScroll: true });
@@ -445,16 +478,18 @@ export class PartyGameUI {
         this.panel.focus();
       }
     }
-    this.tickDynamic(game, phase, t);
+    this.tickDynamic(game, phase, t, locked, pending);
   }
 
   private collapse(): void {
+    this.disposeG01Scene();
     const wasVisible = this.visible;
     this.visible = false;
     this.currentGame = null;
     this.currentGameId = '';
     this.currentSelfId = '';
     this.renderedKey = '';
+    this.renderedPhase = '';
     this.pendingGameId = '';
     this.pendingChoice = '';
     this.g05Memory = null;
@@ -463,7 +498,6 @@ export class PartyGameUI {
     this.clockFillEl = null;
     this.statusEl = null;
     this.choiceButtons.clear();
-    this.g01Dice = [];
     this.g07BoxEls = [];
     this.g12ExitNodes.clear();
 
@@ -497,17 +531,29 @@ export class PartyGameUI {
     const players = Array.isArray(game.players) ? game.players : [];
     const panel = this.panel;
 
+    const g01Active = game.game === 'G01'
+      && phase !== 'cancelled'
+      && (phase === 'rolling' || phase === 'closed' || phase === 'results');
+    if (g01Active) this.ensureG01Scene(game, phase === 'results' ? 'showcase' : 'stage');
+    else this.disposeG01Scene();
+
     panel.replaceChildren();
     panel.dataset.game = game.game;
     panel.dataset.phase = phase;
     if (participant) panel.removeAttribute('data-spectator');
     else panel.dataset.spectator = 'true';
+    if (game.game === 'G01' && phase === 'results') {
+      const target = resolveG01Target(game, this.currentSelfId);
+      if (target && !target.isSelf) panel.dataset.follow = target.playerId;
+      else delete panel.dataset.follow;
+    } else {
+      delete panel.dataset.follow;
+    }
 
     this.clockTextEl = null;
     this.clockFillEl = null;
     this.statusEl = null;
     this.choiceButtons.clear();
-    this.g01Dice = [];
     this.g07BoxEls = [];
     this.g12ExitNodes.clear();
 
@@ -582,6 +628,7 @@ export class PartyGameUI {
     panel.append(foot);
 
     this.applyChoiceStates(game, phase, locked, pending, participant);
+    this.renderedPhase = phase;
   }
 
   // -------------------------------------------------------------------------
@@ -651,26 +698,31 @@ export class PartyGameUI {
   // Per-game stage builders
   // -------------------------------------------------------------------------
 
-  private buildG01(game: PartyGame, phase: Phase): HTMLElement {
-    const wrap = el('div', 'pg-dice-scene');
-    const row = el('div', 'pg-dice-row');
-    if (phase === 'rolling') {
-      for (let i = 0; i < 3; i++) {
-        const die = createDie('pg-die');
-        die.setAttribute('aria-hidden', 'true');
-        row.append(die);
-        this.g01Dice.push(die);
-      }
-      wrap.append(row, el('div', 'pg-dice-note', '摇骰中…'));
-    } else {
-      for (let i = 0; i < 3; i++) {
-        const die = el('div', 'pg-die is-waiting', '?');
-        die.setAttribute('aria-hidden', 'true');
-        row.append(die);
-      }
-      wrap.append(row, el('div', 'pg-dice-note', '即将揭晓'));
+  private buildG01(_game: PartyGame, _phase: Phase): HTMLElement {
+    if (this.g01Scene) return this.g01Scene.root;
+    return el('div', 'pg-dice-scene');
+  }
+
+  private ensureG01Scene(game: PartyGame, mode: 'stage' | 'showcase'): void {
+    if (!this.g01Scene || this.g01SceneGameId !== game.id) {
+      this.disposeG01Scene();
+      this.g01Scene = new DiceScene();
+      this.g01SceneGameId = game.id;
     }
-    return wrap;
+    this.g01Scene.setMode(mode);
+  }
+
+  private disposeG01Scene(): void {
+    if (this.g01Scene) {
+      this.g01Scene.destroy();
+      this.g01Scene = null;
+    }
+    this.g01SceneGameId = '';
+  }
+
+  /** 供浏览器测试读取 G01 三维骰子场景状态。 */
+  getG01Snapshot() {
+    return this.g01Scene ? this.g01Scene.getSnapshot() : null;
   }
 
   private buildG02(game: PartyGame): HTMLElement {
@@ -995,6 +1047,11 @@ export class PartyGameUI {
 
   private buildResults(game: PartyGame): HTMLElement {
     const wrap = el('div', 'pg-results-wrap');
+    if (game.game === 'G01' && this.g01Scene) {
+      const showcase = el('div', 'pg-dice-showcase');
+      showcase.append(this.g01Scene.root);
+      wrap.append(showcase);
+    }
     if (game.game === 'G08') {
       const summary = this.buildG08Summary(game);
       if (summary) wrap.append(summary);
@@ -1170,7 +1227,13 @@ export class PartyGameUI {
     participant: boolean,
   ): string {
     if (phase === 'cancelled') return '本局已取消，分数不变';
-    if (phase === 'results') return '本局结束';
+    if (phase === 'results') {
+      if (game.game === 'G01') {
+        const target = resolveG01Target(game, this.currentSelfId);
+        if (target && !target.isSelf) return `观战中 · 跟随 ${target.name}`;
+      }
+      return '本局结束';
+    }
     if (!participant) return phase === 'open' ? '观战中 · 等待其他玩家选择' : '观战中';
     const selected = locked || pending;
     if (selected) {
@@ -1188,35 +1251,68 @@ export class PartyGameUI {
     return '';
   }
 
-  private tickDynamic(game: PartyGame, phase: Phase, nowMs: number): void {
+  private tickDynamic(game: PartyGame, phase: Phase, nowMs: number, locked: string, pending: string): void {
+    // G01 三维骰子：滚动/收势/停稳全部由服务器时钟驱动的确定性轨迹绘制。
+    // 先同步骰子场景，等真实停稳后再一次性切换到揭晓界面。
+    if (game.game === 'G01' && this.g01Scene) {
+      if (phase === 'rolling' || phase === 'closed' || phase === 'results') {
+        const syncOptions: G01SyncOptions = {
+          gameId: game.id,
+          startMs: game.startMs,
+          deadlineMs: game.deadlineMs,
+          closeMs: game.closeMs,
+          phase: phase === 'results' ? 'results' : phase === 'closed' ? 'closed' : 'rolling',
+          nowMs,
+          target: phase === 'results' ? resolveG01Target(game, this.currentSelfId) : null,
+        };
+        this.g01Scene.sync(syncOptions);
+        const sceneState = this.g01Scene.getSnapshot().state;
+        if (phase === 'results') {
+          if (this.renderedPhase !== 'results' && sceneState === 'settled') {
+            this.render(game, 'results', locked, pending);
+            this.renderedKey = createRenderKey(game, 'results', locked, pending);
+            // The results layout uses the compact showcase tray; repaint the settled
+            // frame at its new dimensions so the final faces stay crisp.
+            this.g01Scene.sync(syncOptions);
+          } else if (this.renderedPhase === 'results' && sceneState !== 'settled') {
+            // 换观战目标等触发重新收势时，旧结果必须先收起，等新目标骰子停稳后再揭晓。
+            this.render(game, 'closed', locked, pending);
+            this.renderedKey = createRenderKey(game, 'closed', locked, pending);
+            this.g01Scene.sync(syncOptions);
+          }
+        }
+      }
+    }
+
+    const viewPhase = this.renderedPhase || phase;
     // Clock text + progress bar (all timing derives from the server clock).
     let clockText = '';
     let progress = 1;
-    if (phase === 'rolling') {
+    if (viewPhase === 'rolling') {
       const rollEnd = game.deadlineMs > game.startMs ? Math.min(game.startMs + 1500, game.deadlineMs) : game.startMs + 1500;
       const span = Math.max(1, rollEnd - game.startMs);
       progress = clamp((nowMs - game.startMs) / span, 0, 1);
       clockText = '摇骰中';
-    } else if (phase === 'pre') {
+    } else if (viewPhase === 'pre') {
       const remToOpen = Math.max(0, game.openMs - nowMs);
       const remaining = Math.ceil(remToOpen / 100) / 10;
       clockText = `准备 ${remaining.toFixed(1)} 秒`;
       const span = Math.max(1, game.openMs - game.startMs);
       progress = clamp((nowMs - game.startMs) / span, 0, 1);
-    } else if (phase === 'open') {
+    } else if (viewPhase === 'open') {
       const remMs = Math.max(0, game.deadlineMs - nowMs);
       const remaining = Math.ceil(remMs / 100) / 10;
       clockText = `剩余 ${remaining.toFixed(1)} 秒`;
       const span = Math.max(1, game.deadlineMs - game.openMs);
       progress = clamp(remMs / span, 0, 1);
-    } else if (phase === 'closed') {
+    } else if (viewPhase === 'closed') {
       clockText = game.game === 'G01' ? '即将揭晓' : '等待揭晓';
       progress = 0;
-    } else if (phase === 'results') {
+    } else if (viewPhase === 'results') {
       clockText = '结果揭晓';
       const span = Math.max(1, game.closeMs - game.deadlineMs || 2000);
       progress = clamp((game.closeMs - nowMs) / span, 0, 1);
-    } else if (phase === 'cancelled') {
+    } else if (viewPhase === 'cancelled') {
       clockText = '本局取消';
       progress = 0;
     }
@@ -1225,16 +1321,6 @@ export class PartyGameUI {
     }
     if (this.clockFillEl) {
       this.clockFillEl.style.transform = `scaleX(${clamp(progress, 0, 1).toFixed(3)})`;
-    }
-
-    // G01 server-synchronised dice tumble (faces deterministic from game id + clock step).
-    if (game.game === 'G01' && phase === 'rolling' && this.g01Dice.length > 0) {
-      const step = Math.max(0, Math.floor((nowMs - game.startMs) / 85));
-      for (let i = 0; i < this.g01Dice.length; i++) {
-        const die = this.g01Dice[i];
-        const face = String(dieFrom(game.id, i, step));
-        if (die.dataset.face !== face) die.dataset.face = face;
-      }
     }
 
     // G07 box track animation (pure function of server time, reconnect-safe).

@@ -60,6 +60,20 @@ import {
   type NewPropVariant,
   type ZoneRect,
 } from './zones';
+import {
+  BEACH_DECOR,
+  BOARDWALK_POSTS,
+  PIER_BOLLARDS,
+  PIER_POSTS,
+  SMALL_DECOR_META,
+  STARFISH,
+  candyStoneSpecs,
+  grassDaisySpecs,
+  isSmallDecorVariant,
+  parkFlowerSpecs,
+  umbrellaCompanionSpecs,
+  type SmallDecorSpec,
+} from './smallProps';
 import type {
   EntityDef,
   HoleDef,
@@ -1700,6 +1714,109 @@ function buildMap(mapSeed: number, attempt: number): MapLayout {
     });
   });
 
+  // ---- 13b. Small independent scenery props --------------------------------
+  // Every physically separate small object that used to be merged into base
+  // world meshes or the umbrella model is appended here as its own swallowable
+  // prop with original coordinates/rotation/height. This section draws no RNG
+  // and does not reorder existing entities, so existing seeds stay stable.
+  const smallDecorClear = (
+    x: number,
+    z: number,
+    meta: { size: number; solidR: number },
+    ignorePropId?: string,
+  ): boolean => {
+    const r = meta.solidR;
+    const margin = 0.25;
+    const insideBounds =
+      x >= PLAY_BOUNDS.minX + margin &&
+      x <= PLAY_BOUNDS.maxX - margin &&
+      z >= PLAY_BOUNDS.minZ + margin &&
+      z <= PLAY_BOUNDS.maxZ - margin;
+    if (!insideBounds) return false;
+    if (minPedRouteDist(x, z) < 0.23 + r + 0.1) return false;
+    if (Math.hypot(x - PARK_HUB.x, z - PARK_HUB.z) < PARK_HUB.r + 0.8 + r) return false;
+    if (Math.hypot(x - PARK_POND.x, z - PARK_POND.z) < PARK_POND.r + 0.35 + r) return false;
+    if (x > PARK_PATH.x - PARK_PATH.halfW - r - 0.15 && x < PARK_PATH.x + PARK_PATH.halfW + r + 0.15 && z > PARK_PATH.z0 - r && z < PARK_PATH.z1 + r) return false;
+    if (!newLaneClear(x, z, r)) return false;
+    for (const b of buildingRects) if (pointRectDist(x, z, b.rect) < r + 0.05) return false;
+    for (const pr of takenParkedRects) if (pointRectDist(x, z, pr) < r + 0.12) return false;
+    for (const p of placedProps) {
+      if (p.id === ignorePropId) continue;
+      if (Math.hypot(x - p.x, z - p.z) < p.r + r + 0.02) return false;
+    }
+    for (const t of treeDefsSpecs) if (Math.hypot(t.x - x, t.z - z) < 0.34 + r + 0.05) return false;
+    for (const t of COAST_PALMS) if (Math.hypot(t.x - x, t.z - z) < 0.55 + r) return false;
+    for (const p of pickupDefs) if (Math.hypot(p.x - x, p.z - z) < r + 1.15) return false;
+    for (const g of goldSpots) if (Math.hypot(g.x - x, g.z - z) < r + 1.2) return false;
+    const spawnNeed = 0.92 + meta.size * 0.28 + 0.75;
+    for (const s of SPAWN_RESERVED_POINTS) if (Math.hypot(s.x - x, s.z - z) < spawnNeed) return false;
+    for (const ld of lateDrops) {
+      if (Math.hypot(ld.x - x, ld.z - z) < (ld.kind === 'cargo' ? 2.9 : 0.75) + r) return false;
+    }
+    if (Math.hypot(x - TRUCK_POS.x, z - TRUCK_POS.z) < r + 2.0) return false;
+    for (const lm of defs) {
+      if (lm.kind !== 'landmark') continue;
+      const lr = lm.variant === 'landmark_ferris' ? 3.6 : lm.variant === 'landmark_cupcake' ? 3.2 : 3.15;
+      if (Math.hypot(x - lm.x, z - lm.z) < lr + r + 0.05) return false;
+    }
+    return true;
+  };
+  const pushSmallDecor = (s: SmallDecorSpec): void => {
+    const meta = SMALL_DECOR_META[s.variant];
+    const id = nextId(`prop_${s.variant}`);
+    defs.push({
+      id,
+      kind: 'prop',
+      variant: s.variant,
+      x: s.x,
+      z: s.z,
+      rotY: s.rotY,
+      size: meta.size,
+      score: meta.score,
+      solidR: meta.solidR,
+      baseY: surfaceY(s.x, s.z),
+      color: s.color,
+      color2: s.color2,
+      accent: s.accent,
+    });
+    placedProps.push({ x: s.x, z: s.z, r: meta.solidR, id });
+  };
+  const addSmallDecorIfClear = (s: SmallDecorSpec, ignorePropId?: string): boolean => {
+    const meta = SMALL_DECOR_META[s.variant];
+    if (!smallDecorClear(s.x, s.z, meta, ignorePropId)) return false;
+    pushSmallDecor(s);
+    return true;
+  };
+
+  // Umbrella companions: towel + cooler keep their exact old local offsets and
+  // rotations around each umbrella while becoming separate entities.
+  for (const umbrella of defs.filter((d) => d.kind === 'prop' && d.variant === 'umbrella')) {
+    for (const companion of umbrellaCompanionSpecs({
+      x: umbrella.x,
+      z: umbrella.z,
+      rotY: umbrella.rotY,
+      color: umbrella.color,
+      color2: umbrella.color2,
+    })) {
+      addSmallDecorIfClear(companion, umbrella.id);
+    }
+  }
+  for (const s of BOARDWALK_POSTS) addSmallDecorIfClear(s);
+  for (const s of PIER_BOLLARDS) addSmallDecorIfClear(s);
+  for (const s of PIER_POSTS) addSmallDecorIfClear(s);
+  for (const s of BEACH_DECOR) addSmallDecorIfClear(s);
+  for (const s of STARFISH) addSmallDecorIfClear(s);
+  for (const s of parkFlowerSpecs()) addSmallDecorIfClear(s);
+  for (const b of BLOCKS) {
+    if (themes[b.id] !== 'grass') continue;
+    for (const s of grassDaisySpecs(b)) addSmallDecorIfClear(s);
+  }
+  for (const b of BLOCKS) {
+    if (themes[b.id] !== 'sweet') continue;
+    const center = blockCenter(b);
+    for (const s of candyStoneSpecs(center)) addSmallDecorIfClear(s);
+  }
+
   // ---- 14. Hole defs + assertions on counts ---------------------------------
   const holes: HoleDef[] = HOLE_DEFS.map((h, i) => ({
     ...h,
@@ -2140,9 +2257,22 @@ export function validateMap(layout: MapLayout): string[] {
     if (d.routeId) issues.push(`${d.id} road-end planter must be static`);
   }
   const outerProps = defs.filter(
-    (d) => d.kind === 'prop' && d.variant !== 'planter_long' && (d.x < -58 || Math.abs(d.z) > 48),
+    (d) => d.kind === 'prop' && d.variant !== 'planter_long' && !isSmallDecorVariant(d.variant) && (d.x < -58 || Math.abs(d.z) > 48),
   );
   if (outerProps.length < 30) issues.push(`too few outer park props (${outerProps.length})`);
+  // Small independent scenery props: each must carry its own metadata and stay static.
+  for (const d of defs) {
+    if (d.kind !== 'prop' || !isSmallDecorVariant(d.variant)) continue;
+    const meta = SMALL_DECOR_META[d.variant as keyof typeof SMALL_DECOR_META];
+    if (!meta || d.size !== meta.size || d.score !== meta.score || d.solidR !== meta.solidR) {
+      issues.push(`${d.id} small decor stats mismatch`);
+    }
+    if (d.routeId) issues.push(`${d.id} small decor must be static`);
+    if (d.x < PLAY_BOUNDS.minX || d.x > PLAY_BOUNDS.maxX || d.z < PLAY_BOUNDS.minZ || d.z > PLAY_BOUNDS.maxZ) {
+      issues.push(`${d.id} small decor outside bounds`);
+    }
+    if (Math.abs(d.baseY - surfaceY(d.x, d.z)) > 1e-6) issues.push(`${d.id} small decor baseY mismatch`);
+  }
 
   // ---- park pond + expanded-map themed props --------------------------------
   const parkPonds = defs.filter((d) => d.id === 'park_pond');
@@ -2212,8 +2342,11 @@ export function validateMap(layout: MapLayout): string[] {
       d.kind !== 'landmark' &&
       d.size <= START_RADIUS + 1e-9,
   ).length;
-  if (openingEdibleStatic < 275 || openingEdibleStatic > 350) {
-    issues.push(`opening edible static count ${openingEdibleStatic} outside 275..350`);
+  // Independent small scenery props (shells, daisies, posts, companions, …) are now
+  // real swallowable entities, so the upper density bound covers them while the
+  // lower resource floor stays unchanged.
+  if (openingEdibleStatic < 275 || openingEdibleStatic > 520) {
+    issues.push(`opening edible static count ${openingEdibleStatic} outside 275..520`);
   }
 
   // ---- sanity on counts -----------------------------------------------------

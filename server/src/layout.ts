@@ -12,6 +12,7 @@ import type { EntityDef, EntityKind, PickupDef, RouteDef, Vec2 } from '../../sha
 import type { RoundLayout, GoldSpawnDef, RespawnPointDef, Bounds } from '../../shared/protocol';
 import { PLAY_BOUNDS, surfaceY } from '../../src/game/sim/layout';
 import { generateMap } from '../../src/game/sim/mapgen';
+import { createRebuildDefs } from '../../src/game/sim/rebuilding';
 import type { MapLayout } from '../../src/game/sim/types';
 import { EAT_RATIO, NET_START_RADIUS } from '../../shared/protocol';
 
@@ -566,5 +567,8 @@ export function buildRoundLayout(seed: number): RoundLayout {
   for (const p of map.playerSpawns) rawPoints.push({ x: p.x, z: p.z });
   for (const p of map.aiSpawns) rawPoints.push({ x: p.x, z: p.z });
   const initialSpawns = chooseInitialSpawns(preview, rawPoints, mapSeed);
-  return { ...preview, initialSpawns };
+  // Inactive rebuild definitions are appended only after spawn selection / gold choice,
+  // so the original opening (and map generator output/fingerprint) stays byte-identical.
+  const rebuildDefs = createRebuildDefs(entities, mapSeed);
+  return { ...preview, initialSpawns, entities: [...entities, ...rebuildDefs] };
 }

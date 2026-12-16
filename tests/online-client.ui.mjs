@@ -241,7 +241,7 @@ async function freshInviteFlow() {
   ok(joined.code === 'K7M2QX', 'joining via invite enters the target room', joined);
   ok(joined.rows.length === 3, 'room list renders server members', joined.rows);
   const sameName = joined.rows.filter((r) => r.name === '星河旅人');
-  ok(sameName.length === 2 && sameName[0].id !== sameName[1].id, 'two different players can share the same nickname', joined.rows);
+  ok(sameName.length === 2 && sameName[0].id !== sameName[1].id, '旧服同名快照兼容：两个不同身份的同名成员按身份区分展示', joined.rows);
   ok(sameName.filter((r) => r.meTag).length === 1 && joined.rows.find((r) => r.self)?.name === '星河旅人', 'only the local player carries the 你 tag', joined.rows);
   ok(joined.rows[0].hostTag && joined.rows[0].self === false, 'self is not forced to be host or first seat');
   ok(joined.aiDisabled === true && joined.hasStart === false, 'guest cannot toggle AI fill or start the match');

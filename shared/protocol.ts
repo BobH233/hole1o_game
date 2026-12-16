@@ -108,10 +108,10 @@ export interface Bounds {
   maxZ: number;
 }
 
-/** 共享移动模型常量，与 src/game/sim/constants.ts 当前单机数值对齐。 */
+/** 共享移动模型常量，与 src/game/sim/constants.ts 当前单机数值对齐；radiusSpeed 为负：小洞更快、大洞稍慢。 */
 export const MOVE_MODEL = {
-  baseSpeed: 8.8,
-  radiusSpeed: 0.42,
+  baseSpeed: 11.2,
+  radiusSpeed: -0.38,
   accel: 62,
   decel: 50,
   boostFactor: 1.62,
@@ -597,6 +597,11 @@ export interface SetAiFillMessage {
   roomId: string;
   enabled: boolean;
 }
+export interface TransferHostMessage {
+  type: 'transferHost';
+  roomId: string;
+  targetPlayerId: string;
+}
 export interface StartMessage {
   type: 'start';
   roomId: string;
@@ -660,6 +665,7 @@ export type ClientMessage =
   | JoinRoomMessage
   | ReadyMessage
   | SetAiFillMessage
+  | TransferHostMessage
   | StartMessage
   | LeaveMessage
   | RematchMessage

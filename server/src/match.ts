@@ -16,6 +16,7 @@ import {
   levelForRadius,
   scoreMultiplier,
 } from '../../src/game/sim/constants';
+import { RebuildingSystem, isRebuildDef, type RebuildStats } from '../../src/game/sim/rebuilding';
 import {
   balancedAIAccel,
   balancedAIChaseWeight,
@@ -343,6 +344,7 @@ export class Match {
   private readonly routes: Map<string, RouteInternal> = new Map();
   private readonly goldSpawns: GoldSpawnDef[];
   private readonly supply: SupplyManager;
+  private readonly rebuilding: RebuildingSystem;
   private rngState: number;
   private penaltyEffect: PenaltyEffectRuntime | null = null;
   private penaltyCandies: Candy[] = [];
@@ -418,7 +420,7 @@ export class Match {
       const pose = route ? this.sampleRouteInternal(route, def.startDist ?? 0) : { x: def.x, z: def.z, dx: 0, dz: 1 };
       const st: EntityRuntime = {
         id: def.id,
-        active: def.kind !== 'gold',
+        active: def.kind !== 'gold' && !isRebuildDef(def),
         x: pose.x,
         z: pose.z,
         rotY: def.routeId ? Math.atan2(pose.dx, pose.dz) : def.rotY,
@@ -477,6 +479,10 @@ export class Match {
       return seat;
     });
     this.supply = new SupplyManager(opts.layout, this.seed, this.seats.length, opts.supplyEnabled !== false);
+    this.rebuilding = new RebuildingSystem(opts.layout, this.seed, {
+      mode: 'multiplayer',
+      seatCount: this.seats.length,
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -1257,6 +1263,8 @@ export class Match {
         // 低分小 prop 交给权威补给滚动回收（写入最早可回归帧）；其余静态物仍永久消失。
         st.respawnAt = this.supply.noteEaten(def.id, frame) ?? 0;
       }
+      // 普通原始建筑/重建楼进入本局重建冷却（重建体 ID 仅多人有限后续轮次；单机只记录原楼且每址一次）。
+      this.rebuilding.onBuildingEaten(def.id, frame * DT);
       changedEntities.add(def.id);
 
       const combo = winner.combo > 0 && frame <= winner.comboUntil ? winner.combo + 1 : 1;
@@ -1339,6 +1347,25 @@ export class Match {
         durationFrames,
         until,
       });
+    }
+
+    // 6b. 街区重建：中后段按独立种子分批激活被吞普通楼原址的替代建筑（inactive→active）。
+    const rebuildActs = this.rebuilding.step({
+      now: frame * DT,
+      duration: (LAST_FRAME + 1) * DT,
+      holes: this.seats,
+      entities: this.entities,
+      pickups: this.pickups,
+    });
+    for (const a of rebuildActs) {
+      const st = this.entities[a.id];
+      if (!st) continue;
+      st.active = true;
+      st.x = a.x;
+      st.z = a.z;
+      st.rotY = a.rotY;
+      st.respawnAt = 0;
+      changedEntities.add(a.id);
     }
 
     // 7. 完成本帧
@@ -2471,6 +2498,15 @@ export class Match {
 
   getSupplyStats(): SupplyStats {
     return this.supply.stats(this.entities, this.seats);
+  }
+
+  /** Read-only rebuild statistics for regression / diagnostics. */
+  getRebuildStats(): RebuildStats {
+    return this.rebuilding.stats({
+      now: Math.max(0, this.tick) * DT,
+      duration: (LAST_FRAME + 1) * DT,
+      entities: this.entities,
+    });
   }
 
   buildFull(you: FullYouInfo, acks: Record<string, number>): FullSnapshot {
