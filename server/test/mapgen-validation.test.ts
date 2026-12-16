@@ -14,6 +14,10 @@ import {
   PED_SPAWN_CLEARANCE,
   PED_START_MIN_SPACING,
   PLAY_BOUNDS,
+  ROAD_END_PLANTERS,
+  ROAD_END_PLANTER_SCORE,
+  ROAD_END_PLANTER_SIZE,
+  ROAD_END_PLANTER_SOLID_R,
   playableGroundKind,
   ROUTES,
   sampleRoute,
@@ -27,7 +31,7 @@ import {
   zoneHash,
   zonePointInRect,
 } from '../../src/game/sim/zones';
-import { WORLD_BOUNDS } from '../../src/game/sim/constants';
+import { WORLD_BOUNDS, growthArea } from '../../src/game/sim/constants';
 import {
   FALLBACK_MAP_SEED,
   MAPGEN_VERSION,
@@ -40,6 +44,9 @@ import type { MapLayout } from '../../src/game/sim/types';
 import { DEFAULT_PHYSICS } from '../../client/sync/predict';
 import { buildRoundLayout, collectSpawnCandidates } from '../src/layout';
 import { Match } from '../src/match';
+import { balancedGrowthArea } from '../src/balance';
+import { isLowScorePropDef } from '../src/supply';
+import { isRenewableProp } from '../../src/game/sim/renewal';
 import { place, testSeat } from './helpers';
 
 function withFirstPickup(layout: MapLayout, x: number, z: number): MapLayout {
@@ -643,7 +650,11 @@ test('第二阶段增密：外圈行人/小物真实存在，静物总数与前3
     const outerPeds = layout.entities.filter((d) => d.kind === 'ped' && d.routeId?.startsWith('ped_loop_outer'));
     assert.equal(outerPeds.length, 11);
     const outerProps = layout.entities.filter(
-      (d) => d.kind === 'prop' && !NEW_PROP_VARIANTS.includes(d.variant as never) && (d.x < -58 || Math.abs(d.z) > 48),
+      (d) =>
+        d.kind === 'prop' &&
+        d.variant !== 'planter_long' &&
+        !NEW_PROP_VARIANTS.includes(d.variant as never) &&
+        (d.x < -58 || Math.abs(d.z) > 48),
     );
     assert.equal(outerProps.length, 36, `seed ${seed} 外圈小物数量`);
     assert.deepEqual([...new Set(outerProps.map((d) => d.variant))].sort(), ['bench', 'cone', 'planter', 'trash']);
@@ -906,4 +917,269 @@ test('楼间庭院：真实可吞树木与成对长椅、花盆，单机和好�
       }
     }
   }
+});
+
+
+// ---------------------------------------------------------------------------
+// 路尽头长花箱：每个长箱独立可吞实体（无静态替身 / 单机联机渲染一致）
+// ---------------------------------------------------------------------------
+
+function roadPlanterAt(layout: MapLayout, spec: (typeof ROAD_END_PLANTERS)[number]) {
+  return layout.entities.find(
+    (d) =>
+      d.kind === 'prop' &&
+      d.variant === 'planter_long' &&
+      Math.abs(d.x - spec.x) < 1e-6 &&
+      Math.abs(d.z - spec.z) < 1e-6,
+  );
+}
+
+function roadPlanterApproach(spec: (typeof ROAD_END_PLANTERS)[number], distance: number) {
+  if (!spec.alongX) {
+    // Vertical rows at x=-68.5: approach perpendicular from the playable east side, moving -X.
+    return { x: spec.x + distance, z: spec.z, moveX: -1, moveZ: 0 };
+  }
+  // Horizontal rows at z=±58.5: approach from inside the map, moving toward the row.
+  if (spec.z > 0) return { x: spec.x, z: spec.z - distance, moveX: 0, moveZ: 1 };
+  return { x: spec.x, z: spec.z + distance, moveX: 0, moveZ: -1 };
+}
+
+function planterNeighbors(layout: MapLayout, target: { id: string; x: number; z: number }) {
+  return layout.entities.filter((d) => {
+    if (d.id === target.id || d.kind !== 'prop' || d.variant !== 'planter_long') return false;
+    const sameRow = Math.abs(d.x - target.x) < 1e-6 || Math.abs(d.z - target.z) < 1e-6;
+    return sameRow && Math.hypot(d.x - target.x, d.z - target.z) <= 2.5;
+  });
+}
+
+test('路尽头 30 个长花箱均为独立可吞 prop 实体：原位置/朝向/长度不变，单机与联机布局一致，不进门禁/补给/刷新旧规则', () => {
+  const seed = 0x51a7c0de;
+  const map = generateMap(seed);
+  assert.equal(ROAD_END_PLANTERS.length, 30);
+  assert.equal(ROAD_END_PLANTERS.filter((p) => p.alongX).length, 20);
+  assert.equal(ROAD_END_PLANTERS.filter((p) => !p.alongX).length, 10);
+  const planters = map.entities.filter((d) => d.kind === 'prop' && d.variant === 'planter_long');
+  assert.equal(planters.length, 30, '30 个长箱必须是 30 个独立实体，而不是整排合并');
+  assert.equal(new Set(planters.map((d) => d.id)).size, 30);
+  assert.equal(new Set(planters.map((d) => `${d.x.toFixed(4)},${d.z.toFixed(4)}`)).size, 30);
+  for (const spec of ROAD_END_PLANTERS) {
+    const d = roadPlanterAt(map, spec);
+    assert.ok(d, `缺少 (${spec.x},${spec.z}) 长花箱实体`);
+    assert.equal(d!.kind, 'prop');
+    assert.equal(d!.variant, 'planter_long');
+    assert.equal(d!.routeId, undefined);
+    assert.equal(d!.size, ROAD_END_PLANTER_SIZE);
+    assert.equal(d!.score, ROAD_END_PLANTER_SCORE);
+    assert.equal(d!.solidR, ROAD_END_PLANTER_SOLID_R);
+    assert.ok(Math.abs(d!.rotY - spec.rotY) < 1e-9, `朝向不符 (${spec.x},${spec.z})`);
+    assert.ok(Math.abs((d!.w ?? 0) - spec.length) < 1e-9, `长度不符 (${spec.x},${spec.z})`);
+    assert.ok(Math.abs((d!.d ?? 0) - spec.thickness) < 1e-9, `宽度不符 (${spec.x},${spec.z})`);
+    assert.equal(d!.baseY, surfaceY(spec.x, spec.z));
+    assert.equal(isLowScorePropDef(d!), false, '长花箱不进入联机低分小物滚动补给池');
+    assert.equal(isRenewableProp(d!), false, '长花箱不进入单机低分小物刷新池');
+  }
+  // 相邻长箱不重叠（中心间距 >= 两个 solidR 之和，实际 2.0 / 2.1667）。
+  for (let i = 0; i < planters.length; i++) {
+    for (let j = i + 1; j < planters.length; j++) {
+      const a = planters[i], b = planters[j];
+      const dist = Math.hypot(a.x - b.x, a.z - b.z);
+      assert.ok(dist >= a.solidR + b.solidR, `长花箱重叠 ${a.id}/${b.id} d=${dist}`);
+    }
+  }
+  // 单机与联机（好友房适配）实体相同：不丢、不改尺寸，ID/位置/朝向一致。
+  for (const s of [seed, 4242, 12345]) {
+    const m = generateMap(s);
+    const online = buildRoundLayout(s);
+    assert.deepEqual(validateMap(m), [], `seed ${s} 地图校验应通过`);
+    const local = m.entities.filter((d) => d.variant === 'planter_long');
+    const net = online.entities.filter((d) => d.variant === 'planter_long');
+    assert.equal(local.length, 30);
+    assert.equal(net.length, 30);
+    for (const d of local) {
+      const od = net.find((x) => x.id === d.id);
+      assert.ok(od, `联机布局缺少 ${d.id}`);
+      assert.equal(od!.kind, d.kind);
+      assert.equal(od!.variant, d.variant);
+      assert.equal(od!.x, d.x);
+      assert.equal(od!.z, d.z);
+      assert.equal(od!.rotY, d.rotY);
+      assert.equal(od!.size, d.size);
+      assert.equal(od!.score, d.score);
+      assert.equal(od!.solidR, d.solidR);
+      assert.equal(od!.w, d.w);
+      assert.equal(od!.d, d.d);
+    }
+  }
+  // validateMap 能识别缺失、挪位、错误朝向/尺寸。
+  const target = planters.find((d) => d.x === -68.5 && d.z === -1)!;
+  assert.ok(target);
+  assert.ok(validateMap(mutateEntity(map, target.id, { rotY: 0 })).some((i) => i.includes('rotation mismatch')));
+  assert.ok(validateMap(mutateEntity(map, target.id, { size: 9 })).some((i) => i.includes('stats mismatch')));
+  assert.ok(validateMap(mutateEntity(map, target.id, { x: target.x + 0.5 })).some((i) => i.includes('missing/duplicate')));
+  const missing = { ...map, entities: map.entities.filter((d) => d.id !== target.id) };
+  assert.ok(validateMap(missing).some((i) => i.includes('road-end planter count')));
+});
+
+test('单机真实布局移动输入：逐一可吞全部 30 个路尽头长花箱，吞一留邻，门槛=单箱真实尺寸 1.45', () => {
+  const seed = 0x51a7c0de;
+  const layout = generateMap(seed);
+  const sim = new Simulation('race', 'playing', { mapSeed: seed, rngSeed: 0x2468ace });
+  const player = sim.state.holes.find((h) => h.isHuman)!;
+  for (const h of sim.state.holes) if (h !== player) { h.alive = false; h.respawnAt = 9999; }
+  Object.assign(player, { alive: true, respawnAt: 0, shieldUntil: 1e9, vx: 0, vz: 0, combo: 0, comboUntil: 0, score: 0 });
+  let seq = 0;
+  for (const spec of ROAD_END_PLANTERS) {
+    // Independent trial per box on the same real round/layout: restore all boxes active.
+    for (const d of layout.entities) {
+      if (d.kind === 'prop' && d.variant === 'planter_long') {
+        Object.assign(sim.state.entities[d.id], { active: true, respawnAt: 0 });
+      }
+    }
+    const def = roadPlanterAt(layout, spec);
+    assert.ok(def, `真实布局缺少 (${spec.x},${spec.z})`);
+    const st = sim.state.entities[def!.id];
+    assert.equal(st.active, true);
+    const neighbors = planterNeighbors(layout, def!);
+    const neighborBefore = neighbors.map((d) => ({ id: d.id, x: sim.state.entities[d.id].x, z: sim.state.entities[d.id].z, active: sim.state.entities[d.id].active }));
+    assert.ok(neighbors.length >= 1, `长箱 ${def!.id} 应有同排相邻箱`);
+    const approach = roadPlanterApproach(spec, 2.1);
+    const beforeScore = player.score;
+    const beforeR = 1.45;
+    Object.assign(player, { x: approach.x, z: approach.z, r: beforeR, vx: 0, vz: 0, combo: 0, comboUntil: 0 });
+    let targetEvent: Extract<import('../../src/game/sim/types').SimEvent, { type: 'eat' }> | null = null;
+    const eatenThisMove: string[] = [];
+    for (let i = 0; i < 90 && !targetEvent; i++) {
+      const events = sim.step(1 / 60, { player: { seq: ++seq, moveX: approach.moveX, moveZ: approach.moveZ } });
+      for (const ev of events) {
+        if (ev.type !== 'eat') continue;
+        eatenThisMove.push(ev.entityId);
+        if (ev.entityId === def!.id) targetEvent = ev;
+      }
+    }
+    assert.ok(targetEvent, `移动输入未能吞掉 ${def!.id} (${spec.x},${spec.z})`);
+    assert.deepEqual(eatenThisMove, [def!.id], `吞 ${def!.id} 时不应误吞其他/相邻箱`);
+    assert.equal(targetEvent!.holeId, player.id);
+    assert.equal(targetEvent!.kind, 'prop');
+    assert.equal(targetEvent!.variant, 'planter_long');
+    assert.equal(targetEvent!.size, ROAD_END_PLANTER_SIZE);
+    assert.equal(targetEvent!.basePoints, ROAD_END_PLANTER_SCORE);
+    assert.equal(targetEvent!.points, ROAD_END_PLANTER_SCORE);
+    assert.equal(targetEvent!.multiplier, 1);
+    assert.ok(Math.abs(targetEvent!.x - spec.x) < 1e-6 && Math.abs(targetEvent!.z - spec.z) < 1e-6);
+    assert.equal(st.active, false, '被吞长箱状态应变为 inactive');
+    assert.equal(player.score, beforeScore + targetEvent!.points, '吞食后分数按事件 points 增加');
+    const expectedR = Math.min(5.45, Math.sqrt(beforeR * beforeR + growthArea(ROAD_END_PLANTER_SIZE)));
+    assert.ok(Math.abs(player.r - expectedR) < 1e-6, `半径成长=${player.r} 期望 ${expectedR}`);
+    for (const nb of neighborBefore) {
+      const nst = sim.state.entities[nb.id];
+      assert.equal(nst.active, true, `邻箱 ${nb.id} 必须留存`);
+      assert.equal(nst.x, nb.x);
+      assert.equal(nst.z, nb.z);
+    }
+  }
+  assert.equal(sim.state.holes.filter((h) => h.isHuman).length, 1);
+
+  // 门槛验证：1.45 不可吞，1.5 可吞；阈值处中心落在中间箱也只吞该箱、不吞同排邻箱。
+  const sim2 = new Simulation('race', 'playing', { mapSeed: seed, rngSeed: 0x13579 });
+  const p2 = sim2.state.holes.find((h) => h.isHuman)!;
+  for (const h of sim2.state.holes) if (h !== p2) { h.alive = false; h.respawnAt = 9999; }
+  const middleSpec = ROAD_END_PLANTERS.find((p) => Math.abs(p.x + 68.5) < 1e-6 && Math.abs(p.z + 1) < 1e-6)!;
+  const middleDef = roadPlanterAt(layout, middleSpec)!;
+  const adjacent = planterNeighbors(layout, middleDef);
+  assert.equal(adjacent.length, 2);
+  Object.assign(p2, { alive: true, respawnAt: 0, shieldUntil: 1e9, x: middleSpec.x, z: middleSpec.z, r: 1.4, vx: 0, vz: 0, combo: 0, comboUntil: 0, score: 0 });
+  for (let i = 0; i < 12; i++) {
+    const evs = sim2.step(1 / 60, { player: { seq: ++seq, moveX: 0, moveZ: 0 } });
+    assert.equal(evs.some((e) => e.type === 'eat' && e.entityId === middleDef.id), false, '半径 1.4 < 1.45 不应吞长花箱');
+  }
+  assert.equal(sim2.state.entities[middleDef.id].active, true);
+  p2.r = 1.45;
+  const evAtThreshold = sim2.step(1 / 60, { player: { seq: ++seq, moveX: 0, moveZ: 0 } });
+  const eatAtThreshold = evAtThreshold.filter((e): e is Extract<typeof e, { type: 'eat' }> => e.type === 'eat');
+  assert.deepEqual(eatAtThreshold.map((e) => e.entityId), [middleDef.id], '半径 1.45 时仅吞中间箱');
+  assert.equal(eatAtThreshold[0].points, ROAD_END_PLANTER_SCORE);
+  for (const nb of adjacent) assert.equal(sim2.state.entities[nb.id].active, true, `阈值吞食不得带走邻箱 ${nb.id}`);
+});
+
+test('联机真实布局移动输入：Match 中逐一可吞 30 个长花箱，单箱事件/分数/成长与邻箱留存正常', () => {
+  const seed = 0x51a7c0de;
+  const layout = buildRoundLayout(seed);
+  const m = new Match({
+    roomId: 'TESTRM',
+    matchId: 'm_ROAD_PLANTER',
+    seed,
+    layout,
+    seats: [testSeat('A'), testSeat('B')],
+  });
+  const a = m.seats[0];
+  place(m, 1, 0, -40, { r: 0.92, alive: true, shieldUntil: 1e9, vx: 0, vz: 0 });
+  // 初始全部 30 个长箱处于激活可互动态。
+  for (const spec of ROAD_END_PLANTERS) {
+    const def = roadPlanterAt(layout as unknown as MapLayout, spec);
+    assert.ok(def);
+    assert.equal(m.entities[def!.id]?.active, true);
+  }
+  let frame = 0;
+  let eatenTotal = 0;
+  for (const spec of ROAD_END_PLANTERS) {
+    // Independent trial per box on the same real Match/layout: restore all boxes active.
+    for (const d of layout.entities) {
+      if (d.kind === 'prop' && d.variant === 'planter_long') {
+        const s = m.entities[d.id];
+        s.active = true;
+        s.respawnAt = 0;
+      }
+    }
+    const def = roadPlanterAt(layout as unknown as MapLayout, spec)!;
+    const st = m.entities[def.id];
+    assert.equal(st.active, true);
+    const neighbors = planterNeighbors(layout as unknown as MapLayout, def);
+    const neighborBefore = neighbors.map((d) => ({ id: d.id, x: m.entities[d.id].x, z: m.entities[d.id].z }));
+    const approach = roadPlanterApproach(spec, 2.1);
+    const beforeScore = a.score;
+    const beforeR = 1.45;
+    place(m, 0, approach.x, approach.z, { r: beforeR, alive: true, shieldUntil: 1e9, score: beforeScore, combo: 0, comboUntil: 0, vx: 0, vz: 0 });
+    let targetEvent: Extract<import('../../shared/protocol').NetEvent, { type: 'eat' }> | null = null;
+    const eatenThisMove: string[] = [];
+    for (let i = 0; i < 8 && !targetEvent; i++) {
+      const out = m.stepFrame(frame++, {
+        A: { moveX: approach.moveX, moveZ: approach.moveZ },
+        B: { moveX: 0, moveZ: 0 },
+      });
+      for (const ev of out.events) {
+        if (ev.type !== 'eat') continue;
+        eatenThisMove.push(ev.entityId);
+        if (ev.entityId === def.id) targetEvent = ev;
+      }
+    }
+    assert.ok(targetEvent, `联机移动输入未能吞掉 ${def.id} (${spec.x},${spec.z})`);
+    assert.deepEqual(eatenThisMove, [def.id], `联机吞 ${def.id} 时不应误吞其他/相邻箱`);
+    assert.equal(targetEvent!.holeId, a.playerId);
+    assert.equal(targetEvent!.kind, 'prop');
+    assert.equal(targetEvent!.variant, 'planter_long');
+    assert.equal(targetEvent!.size, ROAD_END_PLANTER_SIZE);
+    assert.equal(targetEvent!.basePoints, ROAD_END_PLANTER_SCORE);
+    assert.equal(targetEvent!.points, ROAD_END_PLANTER_SCORE);
+    assert.equal(targetEvent!.multiplier, 1);
+    assert.ok(Math.abs(targetEvent!.x - spec.x) < 1e-6 && Math.abs(targetEvent!.z - spec.z) < 1e-6);
+    assert.equal(st.active, false);
+    assert.equal(a.score, beforeScore + targetEvent!.points);
+    const expectedR = Math.min(5.45, Math.sqrt(beforeR * beforeR + balancedGrowthArea(ROAD_END_PLANTER_SIZE, 'prop', beforeR)));
+    assert.ok(Math.abs(a.r - expectedR) < 1e-6, `联机半径成长=${a.r} 期望 ${expectedR}`);
+    for (const nb of neighborBefore) {
+      const nst = m.entities[nb.id];
+      assert.equal(nst.active, true, `联机邻箱 ${nb.id} 必须留存`);
+      assert.equal(nst.x, nb.x);
+      assert.equal(nst.z, nb.z);
+    }
+    eatenTotal += 1;
+  }
+  assert.equal(eatenTotal, 30);
+  // 最后一轮吞食后：目标 inactive、同排邻箱仍 active、respawning 仍为 0（不进入滚动补给）。
+  const lastSpec = ROAD_END_PLANTERS[ROAD_END_PLANTERS.length - 1];
+  const lastDef = roadPlanterAt(layout as unknown as MapLayout, lastSpec)!;
+  const lastNeighbors = planterNeighbors(layout as unknown as MapLayout, lastDef);
+  assert.equal(m.entities[lastDef.id].active, false);
+  assert.equal(m.entities[lastDef.id].respawnAt, 0);
+  for (const nb of lastNeighbors) assert.equal(m.entities[nb.id].active, true);
 });

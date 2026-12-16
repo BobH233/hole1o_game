@@ -144,6 +144,54 @@ export const OUTER_PARK_TREES: OuterParkTreeSpec[] = (() => {
   return out;
 })();
 
+export interface RoadEndPlanterSpec {
+  x: number;
+  z: number;
+  rotY: number;
+  alongX: boolean;
+  length: number;
+  thickness: number;
+}
+
+/**
+ * Fixed road-end long flower boxes (30 individual planters).
+ * Positions, lengths and orientations match the old static park-gate rows exactly;
+ * mapgen emits each box as its own swallowable prop and props.ts renders it in place.
+ */
+export const ROAD_END_PLANTERS: readonly RoadEndPlanterSpec[] = (() => {
+  const specs: RoadEndPlanterSpec[] = [];
+  const addRow = (cx: number, cz: number, width: number, alongX: boolean): void => {
+    const n = width >= 7 ? 4 : 3;
+    const spacing = width / n;
+    const length = Math.min(1.85, spacing - 0.22);
+    for (let i = 0; i < n; i++) {
+      const offset = (i - (n - 1) / 2) * spacing;
+      specs.push({
+        x: cx + (alongX ? offset : 0),
+        z: cz + (alongX ? 0 : offset),
+        rotY: alongX ? 0 : Math.PI / 2,
+        alongX,
+        length,
+        thickness: 0.84,
+      });
+    }
+  };
+  for (const [z, width] of [[-26, 6], [0, 8], [26, 6]] as Array<[number, number]>) {
+    addRow(-68.5, z, width, false);
+  }
+  for (const z of [-58.5, 58.5]) {
+    for (const [x, width] of [[-36, 6.5], [0, 8], [36, 6.5]] as Array<[number, number]>) {
+      addRow(x, z, width, true);
+    }
+  }
+  return specs;
+})();
+
+/** Shared gameplay metadata for each road-end long planter (single source for mapgen + validation). */
+export const ROAD_END_PLANTER_SIZE = 1.45;
+export const ROAD_END_PLANTER_SCORE = 120;
+export const ROAD_END_PLANTER_SOLID_R = 0.85;
+
 export const PIER_CENTER = { x: 72, z: 35.2, r: 5.8 };
 
 export const BLOCK_TOP_Y = 0.185;

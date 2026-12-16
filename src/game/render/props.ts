@@ -191,6 +191,24 @@ function buildPlanter(bag: GeoBag, def: EntityDef): void {
   }
 }
 
+function buildPlanterLong(bag: GeoBag, def: EntityDef): void {
+  const len = def.w ?? 1.78;
+  const thick = def.d ?? 0.84;
+  const yOff = def.baseY ?? 0;
+  const baseTop = 0.015 + 0.42;
+  bag.rbox(len, 0.42, thick, 0.12, '#f3d9b8', 0, 0.015 + 0.21 - yOff, 0);
+  bag.box(len * 0.84, 0.05, thick * 0.84, '#b97e52', 0, baseTop + 0.01 - yOff, 0);
+  const n = Math.max(2, Math.round(len / 0.58));
+  const flowerCols = ['#ff8fb1', '#ffe066', '#fff7ec', '#b79cff'];
+  for (let i = 0; i < n; i++) {
+    const t = (i + 0.5) / n - 0.5;
+    const px = t * len;
+    bag.sphere(0.25 + (i % 2) * 0.03, i % 2 === 0 ? '#4fc76a' : '#36bf93', px, baseTop + 0.14 - yOff, 0, { detail: 1, sy: 0.82 });
+    bag.sphere(0.075, flowerCols[i % flowerCols.length], px + 0.14, baseTop + 0.3 - yOff, -0.08, { detail: 0, sy: 0.75 });
+    bag.sphere(0.07, flowerCols[(i + 2) % flowerCols.length], px - 0.13, baseTop + 0.28 - yOff, 0.1, { detail: 0, sy: 0.75 });
+  }
+}
+
 function darkenHex(hex: string, amount: number): string {
   const c = new THREE.Color(hex);
   c.lerp(new THREE.Color('#2a1b2e'), amount);
@@ -332,6 +350,7 @@ export function createPropView(def: EntityDef): EntityView {
       case 'trash': buildTrash(bag, def); break;
       case 'hydrant': buildHydrant(bag, def); break;
       case 'planter': buildPlanter(bag, def); break;
+      case 'planter_long': buildPlanterLong(bag, def); break;
       case 'cone': buildCone(bag, def); break;
       case 'cart': buildCart(bag, def, extras); break;
       case 'umbrella': buildUmbrella(bag, def); break;

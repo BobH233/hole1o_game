@@ -433,8 +433,8 @@ function buildBackdrop(parent: THREE.Group): void {
 
 /**
  * Continuous toy-city low wall exactly on PLAY_BOUNDS (inner face flush with the invisible
- * movement limit), plus the old road-end planter rows at the inner grid edge. One merged
- * mesh keeps the whole boundary to a single draw call.
+ * movement limit). One merged mesh keeps the whole boundary to a single draw call; road-end
+ * long planters are real entities rendered by props.ts, not part of this static mesh.
  */
 function buildOuterParkBoundary(parent: THREE.Group): void {
   const B = PLAY_BOUNDS;
@@ -533,43 +533,6 @@ function buildOuterParkBoundary(parent: THREE.Group): void {
   addPost(eastCx, northCz, 0.68, true);
   addPost(westCx, southCz, 0.68, true);
   addPost(eastCx, southCz, 0.68, true);
-
-  // Old grid road-end flower boxes at x=-68.5 / z=+/-58.5 remain as inner park gates.
-  const flowerCols = ['#ff8fb1', '#ffe066', '#fff7ec', '#b79cff'];
-  const addPlanter = (cx: number, cz: number, alongX: boolean, len: number): void => {
-    const thick = 0.84;
-    const sx = alongX ? len : thick;
-    const sz = alongX ? thick : len;
-    const baseTop = 0.015 + 0.42;
-    bag.rbox(sx, 0.42, sz, 0.12, '#f3d9b8', cx, 0.015 + 0.21, cz);
-    bag.box(sx * 0.84, 0.05, sz * 0.84, '#b97e52', cx, baseTop + 0.01, cz);
-    const n = Math.max(2, Math.round(len / 0.58));
-    for (let i = 0; i < n; i++) {
-      const t = (i + 0.5) / n - 0.5;
-      const px = cx + (alongX ? t * len : 0);
-      const pz = cz + (alongX ? 0 : t * len);
-      bag.sphere(0.25 + (i % 2) * 0.03, i % 2 === 0 ? '#4fc76a' : '#36bf93', px, baseTop + 0.14, pz, { detail: 1, sy: 0.82 });
-      bag.sphere(0.075, flowerCols[i % flowerCols.length], px + 0.14, baseTop + 0.3, pz - 0.08, { detail: 0, sy: 0.75 });
-      bag.sphere(0.07, flowerCols[(i + 2) % flowerCols.length], px - 0.13, baseTop + 0.28, pz + 0.1, { detail: 0, sy: 0.75 });
-    }
-  };
-  const addRoadEndRow = (cx: number, cz: number, width: number, alongX: boolean): void => {
-    const n = width >= 7 ? 4 : 3;
-    const spacing = width / n;
-    const len = Math.min(1.85, spacing - 0.22);
-    for (let i = 0; i < n; i++) {
-      const offset = (i - (n - 1) / 2) * spacing;
-      addPlanter(cx + (alongX ? offset : 0), cz + (alongX ? 0 : offset), alongX, len);
-    }
-  };
-  for (const [z, width] of [[-26, 6], [0, 8], [26, 6]] as Array<[number, number]>) {
-    addRoadEndRow(-68.5, z, width, false);
-  }
-  for (const z of [-58.5, 58.5]) {
-    for (const [x, width] of [[-36, 6.5], [0, 8], [36, 6.5]] as Array<[number, number]>) {
-      addRoadEndRow(x, z, width, true);
-    }
-  }
 
   const boundaryMesh = bag.build(VERTEX_MAT);
   boundaryMesh.name = 'city-boundary-wall';

@@ -29,6 +29,10 @@ import {
   PARK_PATH,
   PARK_POND,
   PED_ROUTE_PLAN,
+  ROAD_END_PLANTERS,
+  ROAD_END_PLANTER_SCORE,
+  ROAD_END_PLANTER_SIZE,
+  ROAD_END_PLANTER_SOLID_R,
   PED_SPAWN_CLEARANCE,
   PED_START_MIN_SPACING,
   PICKUP_IDS,
@@ -1615,6 +1619,29 @@ function buildMap(mapSeed: number, attempt: number): MapLayout {
     }
   }
 
+  // ---- 11c. Road-end long flower boxes --------------------------------------
+  // Each fixed box is its own swallowable prop (never one row entity, never static
+  // backdrop decor). Positions/lengths match the original road-end rows exactly.
+  for (const p of ROAD_END_PLANTERS) {
+    defs.push({
+      id: nextId('prop_planter_long'),
+      kind: 'prop',
+      variant: 'planter_long',
+      x: p.x,
+      z: p.z,
+      rotY: p.rotY,
+      size: ROAD_END_PLANTER_SIZE,
+      score: ROAD_END_PLANTER_SCORE,
+      solidR: ROAD_END_PLANTER_SOLID_R,
+      baseY: surfaceY(p.x, p.z),
+      color: '#f3d9b8',
+      color2: '#59cc72',
+      accent: '#b97e52',
+      w: p.length,
+      d: p.thickness,
+    });
+  }
+
   // ---- 12. Pedestrians --------------------------------------------------------
   let pedCount = 0;
   const chosenPedPoses: Vec2[] = [];
@@ -2089,7 +2116,32 @@ export function validateMap(layout: MapLayout): string[] {
     if (d.size !== 0.3 || d.score !== 8 || d.solidR !== 0.22) issues.push(`${d.id} central cone stats mismatch`);
     if (Math.abs(d.baseY - surfaceY(d.x, d.z)) > 1e-6) issues.push(`${d.id} central cone baseY mismatch`);
   }
-  const outerProps = defs.filter((d) => d.kind === 'prop' && (d.x < -58 || Math.abs(d.z) > 48));
+  const roadPlanters = defs.filter((d) => d.kind === 'prop' && d.variant === 'planter_long');
+  if (roadPlanters.length !== ROAD_END_PLANTERS.length) {
+    issues.push(`road-end planter count ${roadPlanters.length} != ${ROAD_END_PLANTERS.length}`);
+  }
+  for (const spec of ROAD_END_PLANTERS) {
+    const hits = roadPlanters.filter(
+      (d) => Math.abs(d.x - spec.x) < 1e-6 && Math.abs(d.z - spec.z) < 1e-6,
+    );
+    if (hits.length !== 1) {
+      issues.push(`road-end planter missing/duplicate at (${spec.x},${spec.z})`);
+      continue;
+    }
+    const d = hits[0];
+    if (d.size !== ROAD_END_PLANTER_SIZE || d.score !== ROAD_END_PLANTER_SCORE || d.solidR !== ROAD_END_PLANTER_SOLID_R) {
+      issues.push(`${d.id} road-end planter stats mismatch`);
+    }
+    if (Math.abs(d.rotY - spec.rotY) > 1e-6) issues.push(`${d.id} road-end planter rotation mismatch`);
+    if (Math.abs((d.w ?? 0) - spec.length) > 1e-6 || Math.abs((d.d ?? 0) - spec.thickness) > 1e-6) {
+      issues.push(`${d.id} road-end planter dimensions mismatch`);
+    }
+    if (Math.abs(d.baseY - surfaceY(d.x, d.z)) > 1e-6) issues.push(`${d.id} road-end planter baseY mismatch`);
+    if (d.routeId) issues.push(`${d.id} road-end planter must be static`);
+  }
+  const outerProps = defs.filter(
+    (d) => d.kind === 'prop' && d.variant !== 'planter_long' && (d.x < -58 || Math.abs(d.z) > 48),
+  );
   if (outerProps.length < 30) issues.push(`too few outer park props (${outerProps.length})`);
 
   // ---- park pond + expanded-map themed props --------------------------------
