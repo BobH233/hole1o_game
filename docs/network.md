@@ -222,7 +222,7 @@ setInterval(() => {
    - 普通城市实体：可吞条件 `def.size <= r0 * 1.0`；到达条件 `d <= r0 + def.size * 0.28`（中心到洞心距离）；获胜者在合格幸存者中取 `d` 最小，完全等距按席位号（较大但更远的洞不会优先）。
    - 磁力（`f < magnetUntil`）：只对普通小件（`ped/prop/tree/car`）额外允许 `d <= 8.4 + r0 * 2.2` 的收集范围；仍受 `def.size <= r0` 限制；对建筑、玩家、道具、金箱无效。
    - 城市计分：`combo = (连击仍有效 ? combo+1 : 1)`，`comboUntil = f + 60`（inclusive，T 帧吃的连击到 T+60 仍可续）；倍率统一调用单机 `scoreMultiplier(combo, doubleActive, false)`：`comboMultiplier(combo) = min(3, 1+floor(combo/2))`（`COMBO_CAP=3`），再乘双倍 2，并受 `MAX_MULTIPLIER=4` 封顶（**最多 4 倍，不会出现 6 倍**）；`points = def.score * multiplier`；`eaten+1`，建筑类（`house/building/tall/landmark`）另计 `buildingsEaten+1`。
-   - 成长（`server/src/balance.ts::balancedGrowthArea`，对所有席位/角色完全一致，详见 §4.2.1）：以单机 `growthArea(size)`（`size <= 1.9` 为 `0.23*size^1.68`，更大尺寸按单机 `GROWTH_DIMINISH_START/POWER` 递减）为基础；`r = min(MAX_RADIUS(5.45), sqrt(r² + balancedGrowthArea(size, kind, r)))`；升级发 `levelUp`。金箱不成长（固定 520 分），道具不成长。
+   - 成长（`server/src/balance.ts::balancedGrowthArea`，对所有席位/角色完全一致，详见 §4.2.1）：以单机 `growthArea(size)`（`size <= 1.9` 为 `0.23*size^1.68`；更大尺寸按 `GROWTH_DIMINISH_POWER = 0.68` 软化，有效幂 `1.68 - 0.68 = 1.0`，随尺寸严格递增，不再递减）为基础；`r = min(MAX_RADIUS(5.45), sqrt(r² + balancedGrowthArea(size, kind, r)))`；升级发 `levelUp`。金箱不成长（固定 520 分），道具不成长。
    - 金箱（`kind === 'gold'`，`f >= 1800` 且已激活）：任意体型可吞，不设最小体型与大小门槛；到达条件 `d <= r0`；同样最近者胜、等距席位号；固定 `+520` 分（两栋普通住宅基础分），`goldCrates+1`，**不受 double/连击影响、不改变连击、不增加体型**。
    - 每个对象当前这次出现只结算一次，立即 `active=false`；静态实体默认不再出现（`respawnAt=0`）。普通低分小 prop（仅 `kind === 'prop'` 的低分普通小物；水景/摊位/餐车/沙堡/地标/道具/行人/车辆/金箱/末段货物不参与）被吞后写入计划回归帧，由服务端权威补给按分区枯竭程度与相对目标小批量滚动补回原 ID/原位；补给避开出生/复活/拾取/金箱驻点及存活洞的可吞范围与磁铁范围，使用独立确定性随机流、不消耗主 RNG，同一小物被吞后冷却固定 120 帧（6 秒），到期后按分区预算滚动回归；随席位数变化的是目标活跃量、每波上限与整局总预算（具体系数仍在试调，以 `server/src/supply.ts` 为准），不新增实体或协议字段。行人/车辆 `respawnAt = f + (80..140)` / `f + (240..360)`（4–7 / 12–18 秒，种子随机）；再生时回到路线起点位姿（行人重置为 `walk` 并清空威胁记忆/速度方向）；**同一 ID 再次出现后可重新争抢**。
 6. **道具争抢**：存活席位中 `d <= r0 + 1.05` 者最近获胜（等距席位号）；`active=false`，`respawnAt = f + 220`（11 秒）；帧 T 拾取的道具**从 T+1 帧生效**，持续 N 帧时最后有效帧为 `T+N`，即 `until = T+1+N`（exclusive 截止帧），帧 `T+N+1` 开始时到期并发 `powerupEnd`。同类刷新截止帧（覆盖，不叠加）；异类并存。`MAGNET_DURATION=9s(180帧)`、`BOOST_DURATION=5.5s(110帧)`、`DOUBLE_DURATION=11s(220帧)`。本帧拾取的双倍不影响本帧已结算的城市场景（double 在步骤 5 前已捕获）。
@@ -234,8 +234,9 @@ setInterval(() => {
 
 1. **成长曲线**（`balancedGrowthArea(defSize, defKind, currentRadius)`；所有真人/AI 席位同公式）：
    - **低半径吃小件加成**：`kind ∈ {ped, prop, tree, car}` 且 `r < smallGrowthBoostEndRadius(2.85)` 时，成长乘 `1 + (smallGrowthBoostMax(2.05) - 1) * clamp((2.85 - r)/(2.85 - 0.92), 0, 1)`；在初始半径 0.92 处取峰值 2.05 倍，随半径线性回落到 1，达到 2.85 及以上恢复单机成长（加成有上限，不会超过 2.05 倍）。
-   - **吃楼成长抑制**：`kind ∈ {house, building, tall, landmark}` 的成长统一乘 `buildingGrowthFactor = 0.16`（所有建筑类一致，不随半径变化）；抑制吃楼后的连续滚大，使 90 秒后仍保留可争夺建筑。
-   - **半径封顶**：最终仍 `min(MAX_RADIUS = 5.45, sqrt(r² + …))`；金箱/道具不成长；不修改单机 `src/game/sim/constants.ts`。
+   - **吃楼成长系数**：`kind ∈ {house, building, tall, landmark}` 的成长统一乘 `buildingGrowthFactor = 0.55`（所有建筑类一致，含重建中档楼 `building` 与高塔 `tall`，不随半径变化）；相对单机保留 45% 抑制以避免连续吃楼无限滚大，同时让吞楼成长明显高于旧值 0.16。
+   - **单机同步曲线**：`src/game/sim/constants.ts` 的 `growthArea` 在 `size <= 1.9` 保持原开局小件曲线，`size > 1.9` 改为严格递增（高塔/大楼不再收益递减）；详见 [建筑与高塔成长曲线调整](building-growth.md)。
+   - **半径封顶**：最终仍 `min(MAX_RADIUS = 5.45, sqrt(r² + …))`；金箱/道具不成长。
    - 未采用“小住宅延迟再生”方案（没有新增实体/事件、未改动地标/金箱、无重复消失事件风险；客户端显示路径完全沿用既有 `layout.entities`/`active` 差量）。
 2. **AI 决策/移动**（`MP_BALANCE`，对所有 AI 席位包括补位与真人接管统一生效）：
    - 移动速度：`ai.speed + 0.9 + min(r, 5.45) * 0.28`（原为 `ai.speed + r * 0.28`；仍低于真人基础速度）。
@@ -262,7 +263,7 @@ setInterval(() => {
 | 项 | 单机 `src/game/sim` | 好友对战（权威服务端） |
 | --- | --- | --- |
 | 步长/时基 | 60Hz `dt=1/60`，以秒计 | 20Hz `dt=0.05`，全部以帧号计；0..2399 |
-| 城市基础分/连击/成长/倍率 | 单机表 | **复用** `def.score`、`comboMultiplier`、`growthArea`、`levelForRadius`、`MAX_RADIUS`；倍率调用 `scoreMultiplier(combo, doubleActive, false)` 并封顶 `MAX_MULTIPLIER=4`；**成长在单机 `growthArea` 上叠加联机 `balancedGrowthArea`：小件低半径最高 ×2.05 线性回落、吃楼 ×0.16、半径仍封顶 5.45** |
+| 城市基础分/连击/成长/倍率 | 单机表 | **复用** `def.score`、`comboMultiplier`、`growthArea`、`levelForRadius`、`MAX_RADIUS`；倍率调用 `scoreMultiplier(combo, doubleActive, false)` 并封顶 `MAX_MULTIPLIER=4`；**成长在单机 `growthArea` 上叠加联机 `balancedGrowthArea`：小件低半径最高 ×2.05 线性回落、吃楼 ×0.55、半径仍封顶 5.45** |
 | 互吞门槛 | `1.16` 倍，`d <= r + 0.3r` | `1.25` 倍，`d <= r`（中心进入洞口） |
 | 吞对手奖励 | 按分数百分比 + 成长，被吞扣 20% | 固定 `+260`，不成长、不受连击/双倍影响；被吞者**保留积分** |
 | 被吞复活 | 2.4s/5s，半径系数 0.68/0.74 | 统一 60 帧（3s），系数 0.85，最低初始半径 `NET_START_RADIUS`（= 0.92） |
@@ -513,7 +514,9 @@ npm run test:perf        # 满房耗时与出站量
 
 ---
 
-## 10.3 好友房平衡调优对照（固定快照 216 局）
+## 10.3 好友房平衡调优对照（固定快照 216 局，历史记录：上一轮 `buildingGrowthFactor=0.16`）
+
+> 本节是上一轮（0.16 系数）的历史对照记录，保留原数据；当前参数已调整为 `buildingGrowthFactor = 0.55` 且单机后期曲线改为严格递增，当前实测见 [建筑与高塔成长曲线调整](building-growth.md)。
 
 按“相同地图/常量/布局快照，仅替换 `match.ts`（并新增 `balance.ts`）”的严格对照：
 

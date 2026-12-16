@@ -9,8 +9,11 @@ export const MP_BALANCE = {
   /** 低半径吃普通小件的成长加成：r<=初始半径时乘以此值，随半径升高线性回落到 1。 */
   smallGrowthBoostMax: 2.05,
   smallGrowthBoostEndRadius: 2.85,
-  /** 吃楼（house/building/tall/landmark）的成长系数：抑制连续滚大。 */
-  buildingGrowthFactor: 0.16,
+  /**
+   * 吃楼（house/building/tall/landmark，含重建的中档楼 building 与高塔 tall）的成长系数。
+   * 相对单机仍有 45% 抑制以避免连续吃楼无限滚大，但明显高于旧的 0.16，吃楼手感更清晰。
+   */
+  buildingGrowthFactor: 0.55,
   /** AI 移动速度加成（所有 AI 席位一致；仍低于真人速度基线）。 */
   aiSpeedBonus: 0.9,
   aiRadiusSpeed: 0.28,

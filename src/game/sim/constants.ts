@@ -16,13 +16,18 @@ export const MAX_RADIUS = 5.45;
 export const EAT_RATIO = 1.0;
 
 // ---- Growth ---------------------------------------------------------------
-// Small street food keeps its full early payoff. Above GROWTH_DIMINISH_START
-// (buildings, landmarks, freight cargo) growth follows a softer curve so the
-// top tier is reached around the second half of the round instead of snowballing.
+// Small street food (ped/prop/tree/car, size <= 1.9) keeps its full early
+// payoff on the original 1.68 power curve. Larger targets (buildings, landmarks,
+// towers, freight cargo) must stay strictly more valuable as they grow: the
+// softening exponent is 0.68, leaving an effective late exponent of
+// GROWTH_POWER - GROWTH_DIMINISH_POWER = 1.0 (area grows linearly with size).
+// The previous 1.9 softening made the late exponent negative (-0.22), so a
+// tower paid less growth than a small house.
 export const GROWTH_COEF = 0.23;
 export const GROWTH_POWER = 1.68;
 export const GROWTH_DIMINISH_START = 1.9;
-export const GROWTH_DIMINISH_POWER = 1.9;
+export const GROWTH_DIMINISH_POWER = 0.68;
+/** Growth area for a swallowed target; continuous and strictly increasing in size. */
 export function growthArea(size: number): number {
   const base = GROWTH_COEF * Math.pow(size, GROWTH_POWER);
   if (size <= GROWTH_DIMINISH_START) return base;
