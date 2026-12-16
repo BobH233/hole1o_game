@@ -36,7 +36,8 @@ export class AudioEngine {
   private paused = false;
   private bgmStep = 0;
   private nextBgmTime = 0;
-  private lastEatAt = 0;
+  private lastLocalEatAt = 0;
+  private lastRemoteEatAt = 0;
   private bgmGain = 0;
   private bgmRunning = false;
 
@@ -305,14 +306,14 @@ export class AudioEngine {
     if (!this.ctx || this.muted) return;
     const t = this.now();
     if (!isPlayer) {
-      if (t - this.lastEatAt < 0.11) return;
-      this.lastEatAt = t;
+      if (t - this.lastRemoteEatAt < 0.11) return;
+      this.lastRemoteEatAt = t;
       if (size < 0.8) return;
       this.sfxTone(Math.max(70, 190 - size * 18), t, 0.14, 0.028, 'sine', 60);
       return;
     }
-    if (t - this.lastEatAt < 0.028) return;
-    this.lastEatAt = t;
+    if (t - this.lastLocalEatAt < 0.028) return;
+    this.lastLocalEatAt = t;
     const pitchUp = 1 + Math.min(0.35, (combo - 1) * 0.035);
     const base = (360 - Math.min(230, size * 62)) * pitchUp;
     // bubble "bloop"

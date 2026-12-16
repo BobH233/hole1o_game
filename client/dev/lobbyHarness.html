@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%231b2447'/%3E%3Ccircle cx='32' cy='32' r='19' fill='%23090c1d' stroke='%23ff4f93' stroke-width='6'/%3E%3Ccircle cx='38' cy='26' r='5' fill='%2320d7ea'/%3E%3C/svg%3E" />
+    <title>好友对战大厅 · 独立测试入口</title>
+    <style>
+      :root {
+        --font-display: 'ZCOOL KuaiLe', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+        --font-num: 'Fredoka', 'ZCOOL KuaiLe', 'PingFang SC', sans-serif;
+        --font-body: 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+      }
+      html,
+      body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #8fdbe6;
+        font-family: var(--font-body);
+        -webkit-tap-highlight-color: transparent;
+      }
+      #harness {
+        position: fixed;
+        inset: 0;
+        overflow: hidden;
+        background:
+          radial-gradient(60% 55% at 72% 30%, rgba(255, 244, 214, 0.85), rgba(255, 244, 214, 0) 70%),
+          linear-gradient(160deg, #a9e9ef 0%, #8fdbe6 42%, #63c7dc 100%);
+      }
+      /* Decorative toy-town backdrop standing in for the 3D attract scene in this removable harness. */
+      #harness::before {
+        content: '';
+        position: absolute;
+        inset: 0;
+        background:
+          radial-gradient(circle at 18% 78%, #ffd24a 0 14px, transparent 15px),
+          radial-gradient(circle at 26% 70%, #ff6aa5 0 22px, transparent 23px),
+          radial-gradient(circle at 78% 76%, #7f6bff 0 26px, transparent 27px),
+          radial-gradient(circle at 66% 82%, #2fe0b0 0 16px, transparent 17px),
+          repeating-linear-gradient(115deg, rgba(255, 255, 255, 0.12) 0 22px, transparent 22px 86px);
+        opacity: 0.9;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="harness"></div>
+    <script type="module" src="./lobbyHarness.ts"></script>
+  </body>
+</html>

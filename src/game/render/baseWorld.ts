@@ -1,7 +1,8 @@
 import * as THREE from 'three';
 import { GeoBag, VERTEX_MAT } from './geom';
 import { waterFoamTexture, tileTexture, signTexture } from './textures';
-import { BLOCKS, ROADS_X, ROADS_Z, VIEW_WORLD, ENTITY_DEFS, type BlockDef } from '../sim/layout';
+import { BLOCKS, ROADS_X, ROADS_Z, VIEW_WORLD, type BlockDef } from '../sim/layout';
+import type { MapLayout } from '../sim/types';
 
 const WATER_VERT = /* glsl */ `
   uniform float uTime;
@@ -165,9 +166,9 @@ function buildBlockDetails(block: BlockDef, parent: THREE.Group, bag: GeoBag, de
     }
   }
   if (block.theme === 'sweet') {
-    // Sweets plaza: big round carpet + candy pebbles around the cupcake tower
-    const tx = 18.4;
-    const tz = 13.4;
+    // Sweets plaza: big round carpet + candy pebbles around the block centre (cupcake tower site)
+    const tx = cx;
+    const tz = cz;
     bag.cyl(6.4, 6.5, 0.035, '#ffd9da', tx, 0.196, tz, { seg: 44 });
     bag.cyl(5.85, 5.9, 0.04, '#fff0dc', tx, 0.204, tz, { seg: 44 });
     bag.torus(6.42, 0.15, '#ff9db5', tx, 0.222, tz, { rx: Math.PI / 2, tubular: 56, radial: 8 });
@@ -395,6 +396,8 @@ function buildBackdrop(parent: THREE.Group): void {
 export interface BaseWorldHandle {
   group: THREE.Group;
   update(ambientTime: number, dt: number): void;
+  /** Rebuilds the theme-dependent city layer (ground surfaces, borders, pads, block decor). */
+  applyLayout(layout: MapLayout): void;
 }
 
 export function createBaseWorld(): BaseWorldHandle {
@@ -413,61 +416,89 @@ export function createBaseWorld(): BaseWorldHandle {
   group.add(slabMesh);
 
   const grassMat = new THREE.MeshStandardMaterial({ color: '#8edb76', roughness: 0.95, metalness: 0 });
+  const blocksLayer = new THREE.Group();
+  blocksLayer.name = 'city-layout-layer';
+  group.add(blocksLayer);
 
+  // Static curb blocks (same footprint for every layout).
   for (const b of BLOCKS) {
     const bw = b.x1 - b.x0;
     const bd = b.z1 - b.z0;
     const cx = (b.x0 + b.x1) / 2;
     const cz = (b.z0 + b.z1) / 2;
-    // curb block
     const curbGeo = new THREE.BoxGeometry(bw, 0.22, bd);
     const curb = new THREE.Mesh(curbGeo, new THREE.MeshStandardMaterial({ color: '#fff0da', roughness: 0.88 }));
     curb.position.set(cx, 0.07, cz);
     curb.receiveShadow = true;
     group.add(curb);
-    // corner curb highlights / soft rounded sidewalk corners using tiny discs
-    buildInnerSurface(b, group, grassMat);
   }
 
-  // low planter strips along some sidewalk edges (pure decoration)
-  const blockDeco = new GeoBag();
-  for (const b of BLOCKS) {
-    // colour-framed inner sidewalk border gives blocks a toy model feel
-    const x0 = b.x0 + 1.02;
-    const x1 = b.x1 - 1.02;
-    const z0 = b.z0 + 1.02;
-    const z1 = b.z1 - 1.02;
-    const c = b.theme === 'park' || b.theme === 'grass' ? '#f6dfbe' : b.theme === 'sweet' ? '#ffb7c3' : '#f6ddba';
-    const t = 0.13;
-    blockDeco.box(x1 - x0, 0.018, t, c, (x0 + x1) / 2, 0.189, z0);
-    blockDeco.box(x1 - x0, 0.018, t, c, (x0 + x1) / 2, 0.189, z1);
-    blockDeco.box(t, 0.018, z1 - z0, c, x0, 0.189, (z0 + z1) / 2);
-    blockDeco.box(t, 0.018, z1 - z0, c, x1, 0.189, (z0 + z1) / 2);
-  }
-  const blockDecoMesh = blockDeco.build(VERTEX_MAT);
-  blockDecoMesh.receiveShadow = true;
-  group.add(blockDecoMesh);
-
-  // building ground pads so houses sit on tidy lots rather than raw grass
-  const pads = new GeoBag();
-  for (const def of ENTITY_DEFS) {
-    if (def.kind === 'house' || def.kind === 'building' || def.kind === 'tall') {
-      pads.rbox((def.w ?? 4) + 1.05, 0.026, (def.d ?? 4) + 1.05, 0.28, '#ffeacb', def.x, 0.178, def.z);
+  const disposeBlocksLayer = (): void => {
+    for (let i = blocksLayer.children.length - 1; i >= 0; i--) {
+      const child = blocksLayer.children[i];
+      child.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.geometry) mesh.geometry.dispose();
+        const mat = mesh.material as THREE.Material | THREE.MeshStandardMaterial | undefined;
+        if (mat && mat !== grassMat && mat !== VERTEX_MAT) {
+          const tex = (mat as THREE.MeshStandardMaterial).map;
+          if (tex) tex.dispose();
+          mat.dispose();
+        }
+      });
+      blocksLayer.remove(child);
     }
-  }
-  const padsMesh = pads.build(VERTEX_MAT);
-  padsMesh.receiveShadow = true;
-  group.add(padsMesh);
+  };
 
-  // block details (park paths/pond, sweets plaza rings, daisies)
-  const blockBag = new GeoBag();
-  const daisyBag = new GeoBag();
-  for (const b of BLOCKS) buildBlockDetails(b, group, blockBag, daisyBag);
-  const detailsMesh = blockBag.build(VERTEX_MAT);
-  detailsMesh.receiveShadow = true;
-  group.add(detailsMesh);
-  const daisyMesh = daisyBag.build(VERTEX_MAT);
-  group.add(daisyMesh);
+  const applyLayout = (layout: MapLayout): void => {
+    disposeBlocksLayer();
+    // themed ground surfaces + color-framed sidewalk borders
+    for (const b of BLOCKS) {
+      const theme = layout.blockThemes[b.id] ?? b.theme;
+      buildInnerSurface({ ...b, theme }, blocksLayer, grassMat);
+    }
+    const blockDeco = new GeoBag();
+    for (const b of BLOCKS) {
+      const theme = layout.blockThemes[b.id] ?? b.theme;
+      const x0 = b.x0 + 1.02;
+      const x1 = b.x1 - 1.02;
+      const z0 = b.z0 + 1.02;
+      const z1 = b.z1 - 1.02;
+      const c = theme === 'park' || theme === 'grass' ? '#f6dfbe' : theme === 'sweet' ? '#ffb7c3' : '#f6ddba';
+      const t = 0.13;
+      blockDeco.box(x1 - x0, 0.018, t, c, (x0 + x1) / 2, 0.189, z0);
+      blockDeco.box(x1 - x0, 0.018, t, c, (x0 + x1) / 2, 0.189, z1);
+      blockDeco.box(t, 0.018, z1 - z0, c, x0, 0.189, (z0 + z1) / 2);
+      blockDeco.box(t, 0.018, z1 - z0, c, x1, 0.189, (z0 + z1) / 2);
+    }
+    const blockDecoMesh = blockDeco.build(VERTEX_MAT);
+    blockDecoMesh.receiveShadow = true;
+    blocksLayer.add(blockDecoMesh);
+
+    // building ground pads so houses sit on tidy lots rather than raw grass
+    const pads = new GeoBag();
+    for (const def of layout.entities) {
+      if (def.kind === 'house' || def.kind === 'building' || def.kind === 'tall') {
+        pads.rbox((def.w ?? 4) + 1.05, 0.026, (def.d ?? 4) + 1.05, 0.28, '#ffeacb', def.x, 0.178, def.z);
+      }
+    }
+    const padsMesh = pads.build(VERTEX_MAT);
+    padsMesh.receiveShadow = true;
+    blocksLayer.add(padsMesh);
+
+    // block decor: park hub/pond (B1), sweet plaza rings, grass daisies
+    const blockBag = new GeoBag();
+    const daisyBag = new GeoBag();
+    for (const b of BLOCKS) {
+      const theme = layout.blockThemes[b.id] ?? b.theme;
+      buildBlockDetails({ ...b, theme }, blocksLayer, blockBag, daisyBag);
+    }
+    const detailsMesh = blockBag.build(VERTEX_MAT);
+    detailsMesh.receiveShadow = true;
+    blocksLayer.add(detailsMesh);
+    const daisyMesh = daisyBag.build(VERTEX_MAT);
+    blocksLayer.add(daisyMesh);
+  };
 
   // -------------------------------------------------------------------------
   // Roads + markings
@@ -809,5 +840,5 @@ export function createBaseWorld(): BaseWorldHandle {
     void dt;
   };
 
-  return { group, update };
+  return { group, update, applyLayout };
 }

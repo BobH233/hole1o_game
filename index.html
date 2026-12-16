@@ -22,7 +22,7 @@
                 <span id="hud-score">0</span>
                 <span id="hud-mult" class="mult-tag is-hidden">×2</span>
               </div>
-              <div class="score-sub">本地最佳 <b id="hud-best">--</b></div>
+              <div class="score-sub"><span id="hud-best-label">本地最佳</span> <b id="hud-best">--</b></div>
             </div>
             <div class="growth-card glass">
               <div class="growth-head">
@@ -67,6 +67,7 @@
         </div>
 
         <div class="hud-bottom">
+          <div id="hud-online" class="hud-online" aria-live="off"><span class="online-dot" aria-hidden="true"></span><span id="hud-online-text"></span></div>
           <div class="hud-hint"><span class="keycap">WASD</span><span>拖动 / 方向键</span></div>
           <div id="powerups" class="powerups"></div>
           <div class="hud-hint-space"></div>
@@ -135,6 +136,26 @@
           <div class="menu-hint">
             <span class="hint-desktop"><span class="keycap">WASD</span><span>方向键 / 拖动</span><span class="hint-sep"></span><span>松手即停</span></span>
             <span class="hint-touch"><span class="drag-dot"></span><span>按住拖动 · 松手即停</span></span>
+          </div>
+        </div>
+        <button id="btn-online" class="btn-online-entry" type="button">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8.6" r="3.2" fill="currentColor"/><path d="M2.8 19c.5-3.4 2.9-5.3 6.2-5.3s5.7 1.9 6.2 5.3z" fill="currentColor"/><circle cx="17" cy="9.6" r="2.5" fill="currentColor" opacity="0.8"/><path d="M15.8 13.9c2.9.2 4.8 1.9 5.3 4.7h-4.3c-.3-1.7-1-3.3-2.2-4.5.4-.1.8-.2 1.2-.2z" fill="currentColor" opacity="0.8"/></svg>
+          <span>好友对战</span>
+        </button>
+      </section>
+
+      <section id="screen-online-pause" class="overlay screen-online-pause is-hidden" role="dialog" aria-modal="true" aria-label="联机菜单">
+        <div class="panel pause-panel online-pause-panel">
+          <div class="panel-eyebrow">好友对战</div>
+          <h2 class="panel-title">对局进行中</h2>
+          <div class="pause-stats">
+            <div><span>房间</span><b id="online-pause-room">------</b></div>
+            <div><span>当前分数</span><b id="online-pause-score">0</b></div>
+          </div>
+          <button id="btn-online-resume" class="btn btn-primary btn-wide" type="button">继续对战</button>
+          <div class="pause-row">
+            <button id="btn-online-mute" class="btn btn-soft" type="button">静音</button>
+            <button id="btn-online-leave" class="btn btn-soft" type="button">退出对战</button>
           </div>
         </div>
       </section>

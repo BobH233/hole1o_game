@@ -100,12 +100,62 @@ export interface LabelStyle {
 }
 
 export function holeLabelTexture(text: string, style: LabelStyle, wide = false): THREE.CanvasTexture {
+  const splitGraphemes = (value: string): string[] => {
+    const Segmenter = (Intl as unknown as {
+      Segmenter?: new (locales?: string | string[], options?: { granularity: 'grapheme' }) => {
+        segment(input: string): Iterable<{ segment: string }>;
+      };
+    }).Segmenter;
+    if (typeof Segmenter === 'function') {
+      return Array.from(new Segmenter(undefined, { granularity: 'grapheme' }).segment(value), (part) => part.segment);
+    }
+    return Array.from(value);
+  };
+  const fitLabelText = (
+    ctx: CanvasRenderingContext2D,
+    value: string,
+    baseFont: number,
+    minFont: number,
+    maxWidth: number,
+  ): { text: string; fontSize: number } => {
+    ctx.font = `400 ${baseFont}px ${ZH_FONT}`;
+    const fullWidth = ctx.measureText(value).width;
+    if (fullWidth <= maxWidth + 0.01) return { text: value, fontSize: baseFont };
+    // Shrink according to the measured glyph width first, never below the readable floor.
+    let size = Math.max(minFont, Math.min(baseFont, (baseFont * maxWidth) / fullWidth));
+    ctx.font = `400 ${size}px ${ZH_FONT}`;
+    while (size > minFont && ctx.measureText(value).width > maxWidth) {
+      const width = ctx.measureText(value).width;
+      size = Math.max(minFont, size * Math.min(0.98, maxWidth / width));
+      ctx.font = `400 ${size}px ${ZH_FONT}`;
+    }
+    if (ctx.measureText(value).width <= maxWidth) return { text: value, fontSize: size };
+    // Still too wide at the readable floor: keep that size and truncate on grapheme boundaries.
+    ctx.font = `400 ${minFont}px ${ZH_FONT}`;
+    const ellipsis = '…';
+    if (ctx.measureText(ellipsis).width > maxWidth) return { text: ellipsis, fontSize: minFont };
+    const graphemes = splitGraphemes(value);
+    let lo = 0;
+    let hi = graphemes.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo + hi) / 2);
+      const candidate = graphemes.slice(0, mid).join('') + ellipsis;
+      if (ctx.measureText(candidate).width <= maxWidth) lo = mid;
+      else hi = mid - 1;
+    }
+    const prefix = graphemes.slice(0, lo).join('').trimEnd();
+    return { text: prefix ? prefix + ellipsis : ellipsis, fontSize: minFont };
+  };
+
   const key = `hole-label:${text}:${style.bg}:${style.fg}:${style.border}:${wide}`;
-  return canvasTexture(key, wide ? 384 : 320, 160, (ctx) => {
-    ctx.clearRect(0, 0, 384, 160);
+  const canvasWidth = wide ? 384 : 320;
+  const canvasHeight = 160;
+  return canvasTexture(key, canvasWidth, canvasHeight, (ctx) => {
+    ctx.clearRect(0, 0, canvasWidth, canvasHeight);
     ctx.save();
+    const cx = canvasWidth / 2;
     const w = wide ? 320 : 248;
-    const x = (384 - w) / 2;
+    const x = cx - w / 2;
     // shadow
     ctx.fillStyle = 'rgba(12, 16, 38, 0.3)';
     roundRect(ctx, x + 6, 16, w, 100, 46);
@@ -127,27 +177,31 @@ export function holeLabelTexture(text: string, style: LabelStyle, wide = false):
     ctx.fill();
     // pointer
     ctx.beginPath();
-    ctx.moveTo(164, 102);
-    ctx.lineTo(220, 102);
-    ctx.lineTo(192, 138);
+    ctx.moveTo(cx - 28, 102);
+    ctx.lineTo(cx + 28, 102);
+    ctx.lineTo(cx, 138);
     ctx.closePath();
     ctx.fillStyle = style.border;
     ctx.fill();
     ctx.beginPath();
-    ctx.moveTo(178, 102);
-    ctx.lineTo(206, 102);
-    ctx.lineTo(192, 124);
+    ctx.moveTo(cx - 14, 102);
+    ctx.lineTo(cx + 14, 102);
+    ctx.lineTo(cx, 124);
     ctx.closePath();
     ctx.fillStyle = style.bg;
     ctx.fill();
-    // text
-    ctx.font = `400 ${wide ? 68 : 62}px ${ZH_FONT}`;
+    // text: centered on the canvas, fitted to the bubble's inner width and grapheme-safely truncated.
+    const baseFont = wide ? 68 : 62;
+    const minFont = wide ? 40 : 36;
+    const maxTextWidth = w - 44;
+    const label = fitLabelText(ctx, text, baseFont, minFont, maxTextWidth);
+    ctx.font = `400 ${label.fontSize}px ${ZH_FONT}`;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     ctx.fillStyle = 'rgba(8, 12, 30, 0.32)';
-    ctx.fillText(text, 194, 62);
+    ctx.fillText(label.text, cx + 2, 62);
     ctx.fillStyle = style.fg;
-    ctx.fillText(text, 192, 58);
+    ctx.fillText(label.text, cx, 58);
     ctx.restore();
   });
 }

@@ -7,7 +7,10 @@
     "dev": "vite --host 0.0.0.0",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --host 0.0.0.0",
-    "test": "node tests/smoke.mjs"
+    "test": "node tests/smoke.mjs && node tests/street.mjs && node tests/mapcheck.mjs",
+    "test:street": "node tests/street.mjs",
+    "balance": "node tests/balance.mjs",
+    "test:map": "node tests/mapcheck.mjs"
   },
   "dependencies": {
     "@fontsource/fredoka": "^5.3.1",

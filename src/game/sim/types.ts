@@ -5,6 +5,9 @@ export type GameMode = 'race' | 'landmark';
 export type SimPhase = 'ready' | 'playing' | 'ended';
 export type PickupType = 'magnet' | 'boost' | 'double';
 
+/** Behaviour state of a street pedestrian: stroll, startled pause, sprint away, or calm return. */
+export type PedMode = 'walk' | 'react' | 'flee' | 'calm';
+
 export type EntityKind =
   | 'ped'
   | 'prop'
@@ -14,7 +17,9 @@ export type EntityKind =
   | 'building'
   | 'tall'
   | 'landmark'
-  | 'gold';
+  | 'gold'
+  | 'cargo'
+  | 'drop';
 
 export interface Vec2 {
   x: number;
@@ -81,6 +86,19 @@ export interface EntityState {
   /** Distance along route for pedestrians / cars. */
   dist?: number;
   dir?: 1 | -1;
+  /** Pedestrian-only runtime state (free 2D movement so fleeing never snaps back to the route). */
+  vx?: number;
+  vz?: number;
+  pedMode?: PedMode;
+  reactUntil?: number;
+  /** Last known threat position, used for body / head turning. */
+  alertX?: number;
+  alertZ?: number;
+  threatHoleId?: string | null;
+  fleeDirX?: number;
+  fleeDirZ?: number;
+  /** Persistent side used when steering around an obstacle, preventing left/right dithering. */
+  avoidSide?: 1 | -1;
 }
 
 export interface HoleDef {
@@ -114,6 +132,8 @@ export interface AIState {
   pushing: boolean;
   lastPreyId: string | null;
   lastPreyAt: number;
+  /** Pickup pad the AI is currently walking to (shared pickup rules with the player). */
+  pickupId: string | null;
 }
 
 export interface HoleState {
@@ -187,8 +207,17 @@ export interface SimState {
   pickups: Record<string, PickupState>;
   landmarksEaten: number;
   result: RoundResult | null;
+  /** Gameplay random stream (AI think timers, respawns, ped respawn delays…). */
   rngState: number;
   lastTickSecond: number;
+  /** Seed + generator version of the city layout used for this round. */
+  mapSeed: number;
+  mapVersion: number;
+  /** Late-game public objective (race only): telegraphed, then landed. */
+  lateWarned: boolean;
+  lateSpawned: boolean;
+  lateWarnAt: number;
+  lateSpawnAt: number;
 }
 
 /** Local input sample. A network client would send exactly this payload with its playerId. */
@@ -258,6 +287,8 @@ export type SimEvent =
   | { type: 'holeRespawn'; holeId: string; x: number; z: number; r: number; shieldUntil: number }
   | { type: 'goldRushStart'; endsAt: number }
   | { type: 'goldRushEnd' }
+  | { type: 'lateWarn'; spawnAt: number; drops: Array<{ entityId: string; kind: 'cargo' | 'drop'; zone: number; x: number; z: number; size: number }> }
+  | { type: 'lateDrop'; drops: Array<{ entityId: string; kind: 'cargo' | 'drop'; zone: number; x: number; z: number; size: number }> }
   | { type: 'countdownTick'; secondsLeft: number }
   | { type: 'roundEnd'; result: RoundResult };
 
@@ -272,6 +303,10 @@ export interface SimSnapshot {
   goldRushEndsAt: number;
   landmarksEaten: number;
   rngState: number;
+  mapSeed: number;
+  mapVersion: number;
+  lateWarned: boolean;
+  lateSpawned: boolean;
   holes: Array<{
     id: string;
     x: number;
@@ -299,7 +334,51 @@ export interface SimSnapshot {
     respawnAt: number;
     grabbed: boolean;
     dist?: number;
+    vx?: number;
+    vz?: number;
+    pedMode?: PedMode;
+    reactUntil?: number;
+    alertX?: number;
+    alertZ?: number;
   }>;
   pickups: Array<{ id: string; active: boolean; respawnAt: number }>;
   result: RoundResult | null;
+}
+
+/** One telegraphed late-game drop (entity id + landing spot + landing time). */
+export interface LateDropDef {
+  entityId: string;
+  kind: 'cargo' | 'drop';
+  zone: number;
+  x: number;
+  z: number;
+  rotY: number;
+  size: number;
+}
+
+/** Complete, self-contained city layout for one round. Pure data. */
+export interface MapLayout {
+  version: number;
+  mapSeed: number;
+  entities: EntityDef[];
+  entityMap: Record<string, EntityDef>;
+  entityIds: string[];
+  pickups: PickupDef[];
+  routes: Record<string, RouteDef>;
+  holes: HoleDef[];
+  playerSpawns: Vec2[];
+  aiSpawns: Vec2[];
+  parkedIds: string[];
+  landmarkIds: string[];
+  goldIds: string[];
+  /** Theme for each block id (A1…D4); drives ground texture and block decor. */
+  blockThemes: Record<string, 'grass' | 'park' | 'plaza' | 'sweet' | 'stone'>;
+  late: {
+    warnAt: number;
+    spawnAt: number;
+    drops: LateDropDef[];
+    zones: Array<{ zone: number; x: number; z: number }>;
+  };
+  fallback: boolean;
+  attempts: number;
 }

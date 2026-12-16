@@ -1,0 +1,2035 @@
+// 权威联机对局引擎（与传输层无关，纯帧驱动，可在测试中逐 tick 复现）。
+//
+// 每帧顺序（帧 f = 0..2399）：
+//   1. 帧初到期：道具/连击/复活/保护、行人车辆再生、道具再生、1700 金箱预告、1800 金箱落地
+//   2. 保存本帧判定快照：r0、保护、boost/double/magnet 状态
+//   3. 行驶车辆沿路线前进；玩家按输入/AI 移动（含静物推出与边界钳制）；行人行走/受惊/逃离/回路线
+//   4. 玩家互吞：按帧初半径降序逐组处理；同目标先半径大、再中心近、最后席位；已死亡者不得争抢
+//   5. 城市物品 / 金箱争抢：最近的合格幸存者，等距按席位号；积分与成长此时统一更新
+//   6. 道具争抢：最近的合格幸存者，等距按席位号；T+1 帧起生效
+//   7. 帧 2399 结束后冻结结算；不存在帧 2400
+
+import {
+  EAT_RATIO,
+  LEVELS,
+  MAX_RADIUS,
+  levelForRadius,
+  scoreMultiplier,
+} from '../../src/game/sim/constants';
+import {
+  balancedAIAccel,
+  balancedAIChaseWeight,
+  balancedAISpeed,
+  balancedAIThinkDelay,
+  balancedGrowthArea,
+} from './balance';
+import {
+  COMBO_WINDOW_FRAMES,
+  GOLD_CRATE_SCORE,
+  GOLD_PREVIEW_FRAME,
+  GOLD_SPAWN_FRAME,
+  HOLE_EAT_RATIO,
+  INPUT_TTL_FRAMES,
+  LAST_FRAME,
+  MAGNET_RANGE_BASE,
+  MAGNET_RANGE_PER_RADIUS,
+  MAX_MATCH_SEATS,
+  MIN_ROOM_HUMANS,
+  MOVE_MODEL,
+  OPPONENT_EAT_SCORE,
+  PICKUP_COLLECT_RADIUS,
+  PICKUP_DURATION_FRAMES,
+  PICKUP_RESPAWN_FRAMES,
+  PROTECT_FRAMES,
+  RESPAWN_DELAY_FRAMES,
+  RESPAWN_RADIUS_FACTOR,
+  NET_START_RADIUS,
+  TAKEOVER_AI,
+  TICK_MS,
+  approachVelocity,
+  normalizeMoveInput,
+  targetVelocityFor,
+} from '../../shared/protocol';
+import type {
+  DeltaMessage,
+  EntityDef,
+  EntityKind,
+  FullSnapshot,
+  FullYouInfo,
+  GoldCratePosition,
+  GoldSpawnDef,
+  HoleDelta,
+  MatchRankingEntry,
+  MatchResult,
+  MatchSeatInfo,
+  NetEntityState,
+  NetEvent,
+  NetHoleState,
+  NetPickupState,
+  PedMode,
+  PickupType,
+  RoundLayout,
+} from '../../shared/protocol';
+
+export interface MatchSeatConfig {
+  playerId: string;
+  name: string;
+  /** 原始席位是否为真人。 */
+  isHuman: boolean;
+  colorId?: string;
+  colorA: string;
+  colorB: string;
+  colorC: string;
+  /** AI 补位席位参数；真人席位忽略。 */
+  ai?: { aggression: number; caution: number; speed: number };
+}
+
+export interface MatchOptions {
+  roomId: string;
+  matchId: string;
+  seed: number;
+  layout: RoundLayout;
+  /** 已按开局抽定的固定席位顺序排列（索引即 seat）。 */
+  seats: MatchSeatConfig[];
+}
+
+export interface AIState {
+  targetId: string | null;
+  wanderX: number;
+  wanderZ: number;
+  thinkAt: number;
+  chaseId: string | null;
+  threatId: string | null;
+  panicUntil: number;
+  aggression: number;
+  caution: number;
+  speed: number;
+  stuckFrames: number;
+  pushing: boolean;
+  lastPreyId: string | null;
+  lastPreyAt: number;
+}
+
+export interface MatchSeat extends Omit<MatchSeatConfig, 'ai'> {
+  index: number;
+  colorId: string;
+  isHuman: boolean;
+  aiControlled: boolean;
+  /** 真人掉线后等待重连（未接管）。 */
+  offline: boolean;
+  disconnectFrame: number | null;
+  /** 被 AI 永久接管的帧（主动退出/超时）。 */
+  takenOverAtFrame: number | null;
+  /** 重连帧强制零输入（该帧方向归零且不采纳新输入）。 */
+  zeroInputThrough: number | null;
+  lastInputFrame: number | null;
+  inputDx: number;
+  inputDz: number;
+  /** 被吞前半径，用于 T+60 复活计算。 */
+  deathR: number;
+  ai: AIState | null;
+  // 运行时洞状态
+  x: number;
+  z: number;
+  vx: number;
+  vz: number;
+  r: number;
+  score: number;
+  alive: boolean;
+  respawnAt: number;
+  shieldUntil: number;
+  combo: number;
+  comboUntil: number;
+  magnetUntil: number;
+  boostUntil: number;
+  doubleUntil: number;
+  level: number;
+  eaten: number;
+  buildingsEaten: number;
+  opponentsEaten: number;
+  goldCrates: number;
+}
+
+export interface EntityRuntime {
+  id: string;
+  active: boolean;
+  x: number;
+  z: number;
+  rotY: number;
+  respawnAt: number;
+  dist?: number;
+  dir?: 1 | -1;
+  vx?: number;
+  vz?: number;
+  pedMode?: PedMode;
+  reactUntil?: number;
+  alertX?: number;
+  alertZ?: number;
+  threatHoleId?: string | null;
+  fleeDirX?: number;
+  fleeDirZ?: number;
+  avoidSide?: 1 | -1;
+}
+
+interface PedTraits {
+  walkSpeed: number;
+  fleeSpeed: number;
+  reaction: number;
+  vision: number;
+  avoidSide: 1 | -1;
+}
+
+interface PedObstacle {
+  id: string;
+  shape: 'aabb' | 'circle';
+  hx: number;
+  hz: number;
+  r: number;
+}
+
+// 行人行为常量：与单机 src/game/sim/simulation.ts 当前语义对齐（20Hz 帧步长）。
+const PED_RADIUS = 0.23;
+const PED_LOOKAHEAD = 1.15;
+const PED_AVOID_STEP = 0.82;
+const PED_AVOID_MARGIN = 0.08;
+const PED_TRIGGER_BASE = 2.75;
+const PED_TRIGGER_PER_RADIUS = 1.1;
+const PED_TRIGGER_MAX_RADIUS = 4.2;
+const PED_KEEP_FACTOR = 1.34;
+
+export interface StepOutput {
+  tick: number;
+  events: NetEvent[];
+  /** 本帧状态真正变化的实体（被吃、再生、金箱激活）。 */
+  changedEntities: NetEntityState[];
+  /** 本帧结束时所有活跃行人/车辆的位置（可按频率随差量下发，例如 10Hz）。 */
+  routeEntities: NetEntityState[];
+  changedPickups: NetPickupState[];
+  goldPreview?: GoldCratePosition[];
+  goldActiveChanged?: boolean;
+  ended: boolean;
+  result: MatchResult | null;
+}
+
+interface RouteInternal {
+  points: Array<[number, number]>;
+  segLens: number[];
+  total: number;
+}
+
+const PICKUP_TYPES: PickupType[] = ['magnet', 'boost', 'double'];
+const PICKUP_UNTIL_KEY = {
+  magnet: 'magnetUntil',
+  boost: 'boostUntil',
+  double: 'doubleUntil',
+} as const;
+const SMALL_KINDS = new Set<EntityKind>(['ped', 'prop', 'tree', 'car']);
+const BUILDING_KINDS = new Set<EntityKind>(['house', 'building', 'tall', 'landmark']);
+const DT = TICK_MS / 1000;
+const EPS = 1e-9;
+
+/** 仅用于输出快照的数值量化（内部模拟保持完整精度）。 */
+function q(v: number, digits: number): number {
+  if (!Number.isFinite(v)) return 0;
+  const m = 10 ** digits;
+  const r = Math.round(v * m) / m;
+  return Object.is(r, -0) ? 0 : r;
+}
+
+type EventPayload = NetEvent extends infer E
+  ? E extends { id: number; tick: number }
+    ? Omit<E, 'id' | 'tick'>
+    : never
+  : never;
+type PushEvent = (ev: EventPayload) => void;
+
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function isFiniteNum(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function wrapAngle(a: number): number {
+  return Math.atan2(Math.sin(a), Math.cos(a));
+}
+
+function turnToward(current: number, target: number, maxDelta: number): number {
+  const delta = wrapAngle(target - current);
+  return current + clamp(delta, -maxDelta, maxDelta);
+}
+
+function pedTriggerRadius(holeRadius: number, traits: PedTraits): number {
+  return (PED_TRIGGER_BASE + Math.min(holeRadius, PED_TRIGGER_MAX_RADIUS) * PED_TRIGGER_PER_RADIUS) * traits.vision;
+}
+
+function approachPed(st: EntityRuntime, tvx: number, tvz: number, maxDelta: number): void {
+  const vx = st.vx ?? 0;
+  const vz = st.vz ?? 0;
+  const dvx = tvx - vx;
+  const dvz = tvz - vz;
+  const dl = Math.hypot(dvx, dvz);
+  if (dl <= maxDelta || dl < 1e-6) {
+    st.vx = tvx;
+    st.vz = tvz;
+    return;
+  }
+  const k = maxDelta / dl;
+  st.vx = vx + dvx * k;
+  st.vz = vz + dvz * k;
+}
+
+/** 仅测试用：可在构造 Match 前微调参数（例如强制 AI 不行动）。 */
+export class Match {
+  readonly roomId: string;
+  readonly matchId: string;
+  readonly seed: number;
+  readonly layout: RoundLayout;
+  readonly seats: MatchSeat[];
+  readonly bounds: RoundLayout['bounds'];
+  /** 帧号 -> 已处理帧；帧 0 处理前为 -1。 */
+  tick = -1;
+  phase: 'playing' | 'ended' = 'playing';
+  goldPreview: GoldCratePosition[] | null = null;
+  goldActive = false;
+  result: MatchResult | null = null;
+  nextEventId = 1;
+
+  readonly entities: Record<string, EntityRuntime> = {};
+  readonly pickups: Record<string, { id: string; active: boolean; respawnAt: number }> = {};
+  private readonly entityDefs: EntityDef[];
+  private readonly entityDefById: Record<string, EntityDef> = {};
+  private readonly routeDefs: EntityDef[] = [];
+  private readonly pedRouteDefs: EntityDef[] = [];
+  private readonly vehicleRouteDefs: EntityDef[] = [];
+  private readonly pedTraits: Map<string, PedTraits> = new Map();
+  private readonly pedObstacles: PedObstacle[] = [];
+  private readonly routes: Map<string, RouteInternal> = new Map();
+  private readonly goldSpawns: GoldSpawnDef[];
+  private rngState: number;
+
+  constructor(opts: MatchOptions) {
+    if (opts.seats.length < MIN_ROOM_HUMANS || opts.seats.length > MAX_MATCH_SEATS) {
+      throw new Error(`match seats must be ${MIN_ROOM_HUMANS}..${MAX_MATCH_SEATS}`);
+    }
+    this.roomId = opts.roomId;
+    this.matchId = opts.matchId;
+    this.seed = opts.seed >>> 0;
+    this.layout = opts.layout;
+    this.bounds = opts.layout.bounds;
+    this.rngState = (this.seed ^ 0x9e3779b9) >>> 0 || 0x1a2b3c4d;
+    this.goldSpawns = opts.layout.goldSpawns.map((g) => ({ ...g }));
+
+    for (const r of opts.layout.routes) {
+      const segLens: number[] = [];
+      let total = 0;
+      for (let i = 0; i < r.points.length - 1; i++) {
+        const l = Math.hypot(r.points[i + 1][0] - r.points[i][0], r.points[i + 1][1] - r.points[i][1]);
+        segLens.push(l);
+        total += l;
+      }
+      if (r.closed && r.points.length > 2) {
+        const first = r.points[0];
+        const last = r.points[r.points.length - 1];
+        const l = Math.hypot(first[0] - last[0], first[1] - last[1]);
+        segLens.push(l);
+        total += l;
+      }
+      this.routes.set(r.id, { points: r.points.map((p) => [p[0], p[1]] as [number, number]), segLens, total });
+    }
+
+    this.entityDefs = opts.layout.entities;
+    for (const def of this.entityDefs) {
+      this.entityDefById[def.id] = def;
+      if (def.routeId) this.routeDefs.push(def);
+    }
+    // 行人特征与局部障碍场：完全由本房布局数据推导，不使用/不修改 src 全局数组。
+    for (const def of this.routeDefs) {
+      if (def.kind === 'ped') {
+        const n = parseInt(def.id.replace(/\D+/g, ''), 10) || 1;
+        this.pedTraits.set(def.id, {
+          walkSpeed: def.speed ?? 1.3,
+          fleeSpeed: 2.9 + ((n * 3) % 5) * 0.12,
+          reaction: 0.17 + ((n * 7) % 5) * 0.055,
+          vision: 0.94 + ((n * 11) % 5) * 0.03,
+          avoidSide: n % 2 === 0 ? 1 : -1,
+        });
+        this.pedRouteDefs.push(def);
+      } else {
+        this.vehicleRouteDefs.push(def);
+      }
+    }
+    for (const def of this.entityDefs) {
+      if (def.routeId) continue;
+      if (def.kind === 'house' || def.kind === 'building' || def.kind === 'tall') {
+        this.pedObstacles.push({ id: def.id, shape: 'aabb', hx: (def.w ?? 4) / 2, hz: (def.d ?? 4) / 2, r: 0 });
+      } else if (def.kind === 'landmark') {
+        const r = def.variant === 'landmark_ferris' ? 3.5 : def.variant === 'landmark_cupcake' ? 3.2 : 2.95;
+        this.pedObstacles.push({ id: def.id, shape: 'circle', hx: 0, hz: 0, r });
+      } else if (def.kind === 'tree') {
+        this.pedObstacles.push({ id: def.id, shape: 'circle', hx: 0, hz: 0, r: 0.24 });
+      } else if (def.kind === 'car') {
+        // 路边静止车与可行走路线的车辆缺省为无 routeId 的静态实体；行驶车由路线驱动，不作为行人障碍。
+        this.pedObstacles.push({ id: def.id, shape: 'circle', hx: 0, hz: 0, r: def.solidR });
+      }
+    }
+    for (const def of this.entityDefs) {
+      const route = def.routeId ? this.routes.get(def.routeId) : undefined;
+      const pose = route ? this.sampleRouteInternal(route, def.startDist ?? 0) : { x: def.x, z: def.z, dx: 0, dz: 1 };
+      const st: EntityRuntime = {
+        id: def.id,
+        active: def.kind !== 'gold',
+        x: pose.x,
+        z: pose.z,
+        rotY: def.routeId ? Math.atan2(pose.dx, pose.dz) : def.rotY,
+        respawnAt: 0,
+        dist: def.routeId ? def.startDist ?? 0 : undefined,
+        dir: def.routeId ? 1 : undefined,
+      };
+      this.entities[def.id] = st;
+      if (def.kind === 'ped') this.initPedState(def, st, true);
+    }
+    for (const p of opts.layout.pickups) {
+      this.pickups[p.id] = { id: p.id, active: true, respawnAt: 0 };
+    }
+
+    const spawns = opts.layout.initialSpawns;
+    this.seats = opts.seats.map((cfg, index) => {
+      const sp = spawns.length > 0 ? spawns[index % spawns.length] : { x: 0, z: 0 };
+      const isHuman = cfg.isHuman;
+      const aiControlled = !isHuman;
+      const seat: MatchSeat = {
+        ...cfg,
+        index,
+        colorId: cfg.colorId ?? '',
+        isHuman,
+        aiControlled,
+        offline: false,
+        disconnectFrame: null,
+        takenOverAtFrame: null,
+        zeroInputThrough: null,
+        lastInputFrame: null,
+        inputDx: 0,
+        inputDz: 0,
+        deathR: 0,
+        ai: aiControlled ? this.makeAI(isHuman, cfg.ai, sp.x, sp.z) : null,
+        x: sp.x,
+        z: sp.z,
+        vx: 0,
+        vz: 0,
+        r: NET_START_RADIUS,
+        score: 0,
+        alive: true,
+        respawnAt: 0,
+        shieldUntil: 0,
+        combo: 0,
+        comboUntil: 0,
+        magnetUntil: 0,
+        boostUntil: 0,
+        doubleUntil: 0,
+        level: 0,
+        eaten: 0,
+        buildingsEaten: 0,
+        opponentsEaten: 0,
+        goldCrates: 0,
+      };
+      return seat;
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // 随机数（mulberry32，与单机同算法；状态随对局确定）
+  // -------------------------------------------------------------------------
+
+  private rand(): number {
+    let t = (this.rngState = (this.rngState + 0x6d2b79f5) >>> 0);
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  }
+
+  private makeAI(
+    isHuman: boolean,
+    params: { aggression: number; caution: number; speed: number } | undefined,
+    x: number,
+    z: number,
+  ): AIState {
+    const p = isHuman ? TAKEOVER_AI : params ?? TAKEOVER_AI;
+    return {
+      targetId: null,
+      wanderX: x,
+      wanderZ: z,
+      thinkAt: 2,
+      chaseId: null,
+      threatId: null,
+      panicUntil: 0,
+      aggression: p.aggression,
+      caution: p.caution,
+      speed: p.speed,
+      stuckFrames: 0,
+      pushing: false,
+      lastPreyId: null,
+      lastPreyAt: -1000,
+    };
+  }
+
+  private sampleRouteInternal(route: RouteInternal, dist: number): { x: number; z: number; dx: number; dz: number } {
+    if (route.total <= 1e-9) {
+      const p = route.points[0] ?? [0, 0];
+      return { x: p[0], z: p[1], dx: 0, dz: 1 };
+    }
+    let d = dist % route.total;
+    if (d < 0) d += route.total;
+    for (let i = 0; i < route.segLens.length; i++) {
+      const len = route.segLens[i];
+      if (d <= len || i === route.segLens.length - 1) {
+        const a = route.points[i];
+        const b = route.points[i + 1] ?? route.points[0];
+        const t = len > 1e-6 ? Math.min(1, d / len) : 0;
+        return {
+          x: a[0] + (b[0] - a[0]) * t,
+          z: a[1] + (b[1] - a[1]) * t,
+          dx: (b[0] - a[0]) / (len || 1),
+          dz: (b[1] - a[1]) / (len || 1),
+        };
+      }
+      d -= len;
+    }
+    return { x: 0, z: 0, dx: 0, dz: 1 };
+  }
+
+  private sampleRouteLocal(routeId: string, dist: number): { x: number; z: number; dx: number; dz: number } {
+    const route = this.routes.get(routeId);
+    if (!route) return { x: 0, z: 0, dx: 0, dz: 1 };
+    return this.sampleRouteInternal(route, dist);
+  }
+
+  /** 最近路线点（与单机 projectRoute 同算法，但仅使用本房路线数据）。 */
+  private projectRouteLocal(
+    routeId: string,
+    x: number,
+    z: number,
+  ): { x: number; z: number; dist: number; distToPath: number; dx: number; dz: number } {
+    const route = this.routes.get(routeId);
+    if (!route) return { x, z, dist: 0, distToPath: 0, dx: 0, dz: 1 };
+    let best = { x, z, dist: 0, distToPath: Infinity, dx: 0, dz: 1 };
+    let acc = 0;
+    for (let i = 0; i < route.segLens.length; i++) {
+      const len = route.segLens[i];
+      const a = route.points[i];
+      const b = route.points[i + 1] ?? route.points[0];
+      const ux = (b[0] - a[0]) / (len || 1);
+      const uz = (b[1] - a[1]) / (len || 1);
+      const tRaw = (x - a[0]) * ux + (z - a[1]) * uz;
+      const along = Math.max(0, Math.min(len, tRaw));
+      const px = a[0] + ux * along;
+      const pz = a[1] + uz * along;
+      const d = Math.hypot(x - px, z - pz);
+      if (d < best.distToPath) {
+        best = { x: px, z: pz, dist: acc + along, distToPath: d, dx: ux, dz: uz };
+      }
+      acc += len;
+    }
+    if (best.distToPath === Infinity) best.distToPath = 0;
+    return best;
+  }
+
+  // -------------------------------------------------------------------------
+  // 连接控制（由服务端在帧初调用；测试可直接调用后 stepFrame）
+  // -------------------------------------------------------------------------
+
+  /** 第 D 帧判定断线：立即停止移动/归零输入，保留席位与 15 秒重连窗口。 */
+  applyDisconnect(seatIndex: number, frame: number): void {
+    const s = this.seats[seatIndex];
+    if (!s || !s.isHuman || s.aiControlled) return;
+    if (s.offline) return;
+    s.offline = true;
+    s.disconnectFrame = frame;
+    s.lastInputFrame = null;
+    s.inputDx = 0;
+    s.inputDz = 0;
+    s.vx = 0;
+    s.vz = 0;
+  }
+
+  /**
+   * 帧初处理到期接管：D+300 帧开始时仍未重连的真人席位永久交给 AI。
+   * 即使同帧有重连请求，也必须在调用本方法之后处理，从而不再交还控制权。
+   */
+  processDeadlines(frame: number): number[] {
+    const taken: number[] = [];
+    for (const s of this.seats) {
+      if (!s.isHuman || s.aiControlled || !s.offline || s.disconnectFrame === null) continue;
+      if (frame >= s.disconnectFrame + 300) {
+        s.offline = false;
+        s.aiControlled = true;
+        s.takenOverAtFrame = frame;
+        s.lastInputFrame = null;
+        s.inputDx = 0;
+        s.inputDz = 0;
+        s.vx = 0;
+        s.vz = 0;
+        s.ai = this.makeAI(s.isHuman, undefined, s.x, s.z);
+        taken.push(s.index);
+      }
+    }
+    return taken;
+  }
+
+  /** 主动退出：直接交给 AI（保留分数与体型），本局不再交还。 */
+  applyVoluntaryLeave(seatIndex: number, frame: number): boolean {
+    const s = this.seats[seatIndex];
+    if (!s || !s.isHuman || s.aiControlled) return false;
+    s.offline = false;
+    s.disconnectFrame = null;
+    s.aiControlled = true;
+    s.takenOverAtFrame = frame;
+    s.lastInputFrame = null;
+    s.inputDx = 0;
+    s.inputDz = 0;
+    s.vx = 0;
+    s.vz = 0;
+    s.ai = this.makeAI(s.isHuman, undefined, s.x, s.z);
+    return true;
+  }
+
+  /**
+   * 帧初处理重连/接管连接（必须在 processDeadlines 之后调用）。
+   * - 已 AI 接管：只允许观战接入，不交还控制权。
+   * - 离线且在窗口内 / 在线替换：恢复控制；本帧方向归零、不移动，下一帧起接受输入。
+   */
+  applyReconnect(seatIndex: number, frame: number): { control: boolean; spectator: boolean } {
+    const s = this.seats[seatIndex];
+    if (!s) return { control: false, spectator: false };
+    if (s.aiControlled) return { control: false, spectator: true };
+    s.offline = false;
+    s.disconnectFrame = null;
+    s.zeroInputThrough = frame;
+    s.lastInputFrame = null;
+    s.inputDx = 0;
+    s.inputDz = 0;
+    s.vx = 0;
+    s.vz = 0;
+    return { control: true, spectator: false };
+  }
+
+  // -------------------------------------------------------------------------
+  // 主循环
+  // -------------------------------------------------------------------------
+
+  stepFrame(frame: number, inputs?: Record<string, { moveX: number; moveZ: number }>): StepOutput {
+    if (this.phase === 'ended') throw new Error('match already ended');
+    if (frame !== this.tick + 1 || frame < 0 || frame > LAST_FRAME) {
+      throw new Error(`unexpected frame ${frame}, expected ${this.tick + 1}`);
+    }
+    const events: NetEvent[] = [];
+    const changedEntities = new Set<string>();
+    const changedPickups = new Set<string>();
+    const pushEvent: PushEvent = (ev) => {
+      events.push({ ...ev, id: this.nextEventId++, tick: frame } as NetEvent);
+    };
+
+    // 0. 写入本帧采用的输入（仅在线且未接管的真人席位；重连帧不采纳）
+    if (inputs) {
+      for (const s of this.seats) {
+        if (!s.isHuman || s.aiControlled || s.offline) continue;
+        if (s.zeroInputThrough === frame) continue;
+        const cmd = inputs[s.playerId];
+        if (!cmd) continue;
+        const n = normalizeMoveInput(cmd.moveX, cmd.moveZ);
+        s.inputDx = n.x;
+        s.inputDz = n.z;
+        s.lastInputFrame = frame;
+      }
+    }
+
+    // 1. 帧初到期：道具/连击/复活/再生/金箱事件
+    for (const s of this.seats) {
+      for (const p of PICKUP_TYPES) {
+        const key = PICKUP_UNTIL_KEY[p];
+        if (s[key] > 0 && s[key] <= frame) {
+          s[key] = 0;
+          pushEvent({ type: 'powerupEnd', holeId: s.playerId, pickupType: p });
+        }
+      }
+      if (s.combo > 0 && frame > s.comboUntil) {
+        s.combo = 0;
+        s.comboUntil = 0;
+      }
+    }
+    // 复活（席位顺序；使用当前在场存活对手作为威胁）
+    for (const s of this.seats) {
+      if (!s.alive && s.respawnAt > 0 && s.respawnAt <= frame) {
+        this.respawnSeat(s, frame, pushEvent);
+      }
+    }
+    // 行人/车辆再生：同一 ID 再次出现后可以重新争抢
+    for (const def of this.routeDefs) {
+      const st = this.entities[def.id];
+      if (!st.active && st.respawnAt > 0 && st.respawnAt <= frame) {
+        st.active = true;
+        st.respawnAt = 0;
+        st.dist = def.startDist ?? 0;
+        const route = def.routeId ? this.routes.get(def.routeId) : undefined;
+        const pose = route ? this.sampleRouteInternal(route, st.dist) : { x: def.x, z: def.z, dx: 0, dz: 1 };
+        st.x = pose.x;
+        st.z = pose.z;
+        st.rotY = Math.atan2(pose.dx, pose.dz);
+        if (def.kind === 'ped') this.initPedState(def, st, true);
+        changedEntities.add(def.id);
+      }
+    }
+    // 道具再生
+    for (const def of this.layout.pickups) {
+      const ps = this.pickups[def.id];
+      if (!ps.active && ps.respawnAt > 0 && ps.respawnAt <= frame) {
+        ps.active = true;
+        ps.respawnAt = 0;
+        changedPickups.add(def.id);
+      }
+    }
+    // 金箱预告 / 落地
+    let goldPreviewChanged: GoldCratePosition[] | undefined;
+    let goldActiveChanged: boolean | undefined;
+    if (frame === GOLD_PREVIEW_FRAME) {
+      this.goldPreview = this.goldSpawns.map((g) => ({ id: g.id, x: g.x, z: g.z }));
+      goldPreviewChanged = this.goldPreview.map((g) => ({ ...g }));
+      pushEvent({ type: 'goldPreview', crates: this.goldSpawns.map((g) => ({ id: g.id, x: g.x, z: g.z })) });
+    }
+    if (frame === GOLD_SPAWN_FRAME && !this.goldActive) {
+      this.goldActive = true;
+      goldActiveChanged = true;
+      for (const g of this.goldSpawns) {
+        const st = this.entities[g.id];
+        const def = this.entityDefById[g.id];
+        if (st) {
+          st.active = true;
+          st.x = def ? def.x : g.x;
+          st.z = def ? def.z : g.z;
+          st.rotY = def ? def.rotY : g.rotY;
+          st.respawnAt = 0;
+          changedEntities.add(g.id);
+        }
+      }
+      pushEvent({ type: 'goldSpawn', crates: this.goldSpawns.map((g) => ({ id: g.id, x: g.x, z: g.z })) });
+    }
+
+    // 2. 帧初判定快照
+    const r0 = this.seats.map((s) => s.r);
+    const protected0 = this.seats.map((s) => frame < s.shieldUntil);
+    const boostActive = this.seats.map((s) => frame < s.boostUntil);
+    const doubleActive = this.seats.map((s) => frame < s.doubleUntil);
+    const magnetActive = this.seats.map((s) => frame < s.magnetUntil);
+
+    // 3a. 行驶车辆沿路线前进（行人在洞口移动结束后按其行为状态更新，见 3c）
+    for (const def of this.vehicleRouteDefs) {
+      const st = this.entities[def.id];
+      if (!st.active) continue;
+      st.dist = (st.dist ?? def.startDist ?? 0) + (def.speed ?? 1) * DT;
+      const route = def.routeId ? this.routes.get(def.routeId) : undefined;
+      if (route) {
+        const pose = this.sampleRouteInternal(route, st.dist);
+        st.x = pose.x;
+        st.z = pose.z;
+        st.rotY = Math.atan2(pose.dx, pose.dz);
+      }
+    }
+
+    // 3b. 移动：AI 决策或输入（使用帧初半径/boost 状态），先加速度逼近再积分
+    for (const s of this.seats) {
+      if (!s.alive) {
+        s.vx = 0;
+        s.vz = 0;
+        continue;
+      }
+      if (s.aiControlled) {
+        this.stepAIMovement(s, frame, r0[s.index]);
+      } else {
+        const reconnectZero = s.zeroInputThrough === frame;
+        let dx = 0;
+        let dz = 0;
+        if (!reconnectZero && !s.offline && s.lastInputFrame !== null && frame - s.lastInputFrame <= INPUT_TTL_FRAMES - 1) {
+          dx = s.inputDx;
+          dz = s.inputDz;
+        }
+        if (reconnectZero) {
+          s.vx = 0;
+          s.vz = 0;
+        }
+        const moving = Math.hypot(dx, dz) > MOVE_MODEL.stopDeadzone;
+        const target = targetVelocityFor(r0[s.index], boostActive[s.index], { x: dx, z: dz });
+        const maxDelta = (moving ? MOVE_MODEL.accel : MOVE_MODEL.decel) * DT;
+        const v = approachVelocity(s.vx, s.vz, target.vx, target.vz, maxDelta);
+        s.vx = v.vx;
+        s.vz = v.vz;
+      }
+      s.x += s.vx * DT;
+      s.z += s.vz * DT;
+      this.resolveSolidCollisions(s, r0[s.index]);
+    }
+    // AI 卡住检测（移动与推出后）
+    for (const s of this.seats) {
+      if (!s.alive || !s.aiControlled || !s.ai) continue;
+      this.postMoveAIStuck(s, frame);
+    }
+    // 3c. 行人在洞口移动之后更新：正常行走 / 受惊停顿 / 逃离 / 回路线（与单机顺序一致）
+    this.updatePedestrians(frame);
+
+    // 4. 玩家互吞：按帧初半径降序逐组处理。
+    // 同一目标若有多个合格吞者：先比帧初半径（大者优先），再比中心距离（近者优先），
+    // 完全等距按固定席位号；已被吞者立即退出本帧，不得再争抢任何目标。
+    const aliveSet = new Set<MatchSeat>(this.seats.filter((s) => s.alive));
+    const canEat = (eater: MatchSeat, victim: MatchSeat): boolean => {
+      if (eater === victim || !aliveSet.has(eater) || !aliveSet.has(victim)) return false;
+      if (protected0[eater.index] || protected0[victim.index]) return false;
+      if (r0[eater.index] + EPS < r0[victim.index] * HOLE_EAT_RATIO) return false;
+      const d = Math.hypot(victim.x - eater.x, victim.z - eater.z);
+      return d <= r0[eater.index] + EPS;
+    };
+    const sortedEaters = [...aliveSet].sort((a, b) => r0[b.index] - r0[a.index] || a.index - b.index);
+    let groupStart = 0;
+    while (groupStart < sortedEaters.length) {
+      const groupRadius = r0[sortedEaters[groupStart].index];
+      let groupEnd = groupStart + 1;
+      while (groupEnd < sortedEaters.length && Math.abs(r0[sortedEaters[groupEnd].index] - groupRadius) <= EPS) {
+        groupEnd += 1;
+      }
+      const groupMembers = sortedEaters.slice(groupStart, groupEnd).filter((s) => aliveSet.has(s));
+      groupStart = groupEnd;
+      if (groupMembers.length === 0) continue;
+      const groupSet = new Set<MatchSeat>(groupMembers);
+
+      // 先对本组所有目标求胜者（使用同一份存活集合，避免同组内顺序影响结果）。
+      const kills: Array<{ eater: MatchSeat; victim: MatchSeat }> = [];
+      for (const victim of this.seats) {
+        if (!aliveSet.has(victim)) continue;
+        let winner: MatchSeat | null = null;
+        let bestR = -Infinity;
+        let bestD = Infinity;
+        for (const w of this.seats) {
+          if (w === victim || !aliveSet.has(w)) continue;
+          if (!canEat(w, victim)) continue;
+          const wr = r0[w.index];
+          const wd = Math.hypot(victim.x - w.x, victim.z - w.z);
+          const better =
+            !winner ||
+            wr > bestR + EPS ||
+            (Math.abs(wr - bestR) <= EPS &&
+              (wd < bestD - EPS || (Math.abs(wd - bestD) <= EPS && w.index < winner.index)));
+          if (better) {
+            winner = w;
+            bestR = wr;
+            bestD = wd;
+          }
+        }
+        if (winner && groupSet.has(winner)) kills.push({ eater: winner, victim });
+      }
+      // 统一结算本组吞噬：被吞者立即从存活集合移除，后续更小半径组不得再争抢。
+      kills.sort((a, b) => a.victim.index - b.victim.index);
+      for (const { eater, victim } of kills) {
+        if (!aliveSet.has(eater) || !aliveSet.has(victim)) continue;
+        aliveSet.delete(victim);
+        this.killByHole(eater, victim, frame, r0[victim.index], pushEvent);
+      }
+    }
+
+    // 5. 城市物品与金箱争抢（幸存者 = 本帧未被吞且存活）
+    const survivors = this.seats.filter((s) => aliveSet.has(s));
+    const pickWinner = (x: number, z: number, eligible: Array<{ s: MatchSeat; d: number }>): MatchSeat | null => {
+      let winner: MatchSeat | null = null;
+      let bestD = Infinity;
+      for (const { s, d } of eligible) {
+        if (!winner || d < bestD - EPS || (Math.abs(d - bestD) <= EPS && s.index < winner.index)) {
+          winner = s;
+          bestD = d;
+        }
+      }
+      return winner;
+    };
+
+    for (const def of this.entityDefs) {
+      const st = this.entities[def.id];
+      if (!st.active) continue;
+      const eligible: Array<{ s: MatchSeat; d: number }> = [];
+      if (def.kind === 'gold') {
+        if (!this.goldActive || frame < GOLD_SPAWN_FRAME) continue;
+        for (const s of survivors) {
+          const d = Math.hypot(st.x - s.x, st.z - s.z);
+          if (d <= r0[s.index] + EPS) eligible.push({ s, d });
+        }
+      } else {
+        for (const s of survivors) {
+          const r = r0[s.index];
+          if (def.size > r * EAT_RATIO + EPS) continue;
+          const d = Math.hypot(st.x - s.x, st.z - s.z);
+          let reachable = d <= r + def.size * 0.28 + EPS;
+          if (!reachable && magnetActive[s.index] && SMALL_KINDS.has(def.kind)) {
+            const magnetRange = MAGNET_RANGE_BASE + r * MAGNET_RANGE_PER_RADIUS;
+            reachable = d <= magnetRange + EPS;
+          }
+          if (reachable) eligible.push({ s, d });
+        }
+      }
+      const winner = pickWinner(st.x, st.z, eligible);
+      if (!winner) continue;
+
+      // 结算：对象立即从可交互集合移除；同一目标每次出现只结算一次
+      const ex = st.x;
+      const ez = st.z;
+      st.active = false;
+      if (st.pedMode !== undefined) {
+        st.vx = 0;
+        st.vz = 0;
+      }
+      if (def.kind === 'gold') {
+        st.respawnAt = 0;
+        changedEntities.add(def.id);
+        winner.score += GOLD_CRATE_SCORE;
+        winner.goldCrates += 1;
+        pushEvent({
+          type: 'eat',
+          holeId: winner.playerId,
+          entityId: def.id,
+          kind: def.kind,
+          variant: def.variant,
+          x: ex,
+          z: ez,
+          basePoints: GOLD_CRATE_SCORE,
+          points: GOLD_CRATE_SCORE,
+          multiplier: 1,
+          combo: 0,
+          toX: winner.x,
+          toZ: winner.z,
+          size: def.size,
+          color: def.color,
+          color2: def.color2,
+          label: def.label,
+          landmarkIndex: def.landmarkIndex,
+        });
+        continue;
+      }
+      if (def.routeId) {
+        const delay =
+          def.kind === 'ped'
+            ? 80 + Math.floor(this.rand() * 61) // 4.0–7.0s
+            : 240 + Math.floor(this.rand() * 121); // 12.0–18.0s
+        st.respawnAt = frame + delay;
+      } else {
+        st.respawnAt = 0;
+      }
+      changedEntities.add(def.id);
+
+      const combo = winner.combo > 0 && frame <= winner.comboUntil ? winner.combo + 1 : 1;
+      winner.combo = combo;
+      winner.comboUntil = frame + COMBO_WINDOW_FRAMES;
+      // 与单机共用 scoreMultiplier（组合倍率封顶 4 倍）；联机没有全图金潮，goldActive 传 false。
+      const multiplier = scoreMultiplier(combo, doubleActive[winner.index], false);
+      const points = def.score * multiplier;
+      winner.score += points;
+      winner.eaten += 1;
+      if (BUILDING_KINDS.has(def.kind)) winner.buildingsEaten += 1;
+      winner.r = Math.min(MAX_RADIUS, Math.sqrt(winner.r * winner.r + balancedGrowthArea(def.size, def.kind, winner.r)));
+      const newLevel = levelForRadius(winner.r);
+      if (newLevel > winner.level) {
+        winner.level = newLevel;
+        pushEvent({
+          type: 'levelUp',
+          holeId: winner.playerId,
+          level: winner.level,
+          levelName: LEVELS[winner.level].name,
+          r: winner.r,
+        });
+      }
+      pushEvent({
+        type: 'eat',
+        holeId: winner.playerId,
+        entityId: def.id,
+        kind: def.kind,
+        variant: def.variant,
+        x: ex,
+        z: ez,
+        basePoints: def.score,
+        points,
+        multiplier,
+        combo,
+        toX: winner.x,
+        toZ: winner.z,
+        size: def.size,
+        color: def.color,
+        color2: def.color2,
+        label: def.label,
+        landmarkIndex: def.landmarkIndex,
+      });
+    }
+
+    // 6. 道具争抢（T 帧拾取，T+1..T+N 生效）
+    for (const def of this.layout.pickups) {
+      const ps = this.pickups[def.id];
+      if (!ps.active) continue;
+      const eligible: Array<{ s: MatchSeat; d: number }> = [];
+      for (const s of survivors) {
+        const d = Math.hypot(def.x - s.x, def.z - s.z);
+        if (d <= r0[s.index] + PICKUP_COLLECT_RADIUS + EPS) eligible.push({ s, d });
+      }
+      const winner = pickWinner(def.x, def.z, eligible);
+      if (!winner) continue;
+      ps.active = false;
+      ps.respawnAt = frame + PICKUP_RESPAWN_FRAMES;
+      changedPickups.add(def.id);
+      const durationFrames = PICKUP_DURATION_FRAMES[def.type];
+      const until = frame + 1 + durationFrames;
+      winner[PICKUP_UNTIL_KEY[def.type]] = until;
+      pushEvent({
+        type: 'pickup',
+        holeId: winner.playerId,
+        pickupId: def.id,
+        pickupType: def.type,
+        x: def.x,
+        z: def.z,
+        durationFrames,
+        until,
+      });
+    }
+
+    // 7. 完成本帧
+    this.tick = frame;
+    let ended = false;
+    if (frame === LAST_FRAME) {
+      ended = true;
+      this.finalize(frame, pushEvent);
+    }
+    const routeEntities: NetEntityState[] = [];
+    for (const def of this.routeDefs) {
+      if (this.entities[def.id].active) routeEntities.push(this.entityState(def.id));
+    }
+    return {
+      tick: frame,
+      events,
+      changedEntities: [...changedEntities].map((id) => this.entityState(id)),
+      routeEntities,
+      changedPickups: [...changedPickups].map((id) => this.pickupState(id)),
+      goldPreview: goldPreviewChanged,
+      goldActiveChanged,
+      ended,
+      result: this.result,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // 移动辅助
+  // -------------------------------------------------------------------------
+
+  // -------------------------------------------------------------------------
+  // 行人：正常行走 → 受惊停顿 → 逃离 → 冷静返回路线（与单机 20Hz 适配，无瞬移/无穿障碍）
+  // -------------------------------------------------------------------------
+
+  /** (重新)初始化行人连续状态；resetToRouteStart=true 时回到路线定义的起点位姿。 */
+  private initPedState(def: EntityDef, st: EntityRuntime, resetToRouteStart: boolean): void {
+    const traits = this.pedTraits.get(def.id);
+    if (!traits || !def.routeId) return;
+    st.dir = 1;
+    if (resetToRouteStart) st.dist = def.startDist ?? 0;
+    const pose = this.sampleRouteLocal(def.routeId, st.dist ?? def.startDist ?? 0);
+    if (resetToRouteStart) {
+      st.x = pose.x;
+      st.z = pose.z;
+    }
+    st.pedMode = 'walk';
+    st.reactUntil = 0;
+    st.alertX = undefined;
+    st.alertZ = undefined;
+    st.threatHoleId = null;
+    st.avoidSide = traits.avoidSide;
+    st.vx = pose.dx * traits.walkSpeed;
+    st.vz = pose.dz * traits.walkSpeed;
+    st.fleeDirX = pose.dx;
+    st.fleeDirZ = pose.dz;
+    st.rotY = Math.atan2(st.vx, st.vz);
+  }
+
+  private pedPointFree(x: number, z: number): boolean {
+    const b = this.bounds;
+    if (x < b.minX + 0.3 || x > b.maxX - 0.3 || z < b.minZ + 0.3 || z > b.maxZ - 0.3) return false;
+    const clear = PED_RADIUS + PED_AVOID_MARGIN;
+    for (const ob of this.pedObstacles) {
+      const os = this.entities[ob.id];
+      if (!os || !os.active) continue;
+      const dx = x - os.x;
+      const dz = z - os.z;
+      if (ob.shape === 'aabb') {
+        const ex = ob.hx + clear;
+        const ez = ob.hz + clear;
+        if (dx > -ex && dx < ex && dz > -ez && dz < ez) return false;
+      } else {
+        const rr = ob.r + clear;
+        if (dx * dx + dz * dz < rr * rr) return false;
+      }
+    }
+    return true;
+  }
+
+  private pedPathFree(x: number, z: number, dx: number, dz: number, dist: number): boolean {
+    const half = dist * 0.5;
+    return (
+      this.pedPointFree(x + dx * half, z + dz * half) &&
+      this.pedPointFree(x + dx * dist, z + dz * dist)
+    );
+  }
+
+  /** 绕障选向：围绕阻挡物沿持久侧旋转，避免左右抖动；所有候选都受阻时折返。 */
+  private choosePedDir(
+    st: EntityRuntime,
+    traits: PedTraits,
+    desiredX: number,
+    desiredZ: number,
+    reach: number,
+  ): { x: number; z: number } {
+    const dl = Math.hypot(desiredX, desiredZ);
+    if (dl < 1e-5) return { x: 0, z: 0 };
+    const dx = desiredX / dl;
+    const dz = desiredZ / dl;
+    if (this.pedPathFree(st.x, st.z, dx, dz, reach)) return { x: dx, z: dz };
+    const side = st.avoidSide ?? traits.avoidSide;
+    const base = [0.42, 0.78, 1.1, 1.4, 1.75, 2.1, 2.5, 3.05];
+    const angles: number[] = [];
+    for (const a of base) angles.push(a * side);
+    for (const a of base) angles.push(-a * side);
+    angles.push(Math.PI);
+    for (const a of angles) {
+      const c = Math.cos(a);
+      const sn = Math.sin(a);
+      const cx = dx * c - dz * sn;
+      const cz = dx * sn + dz * c;
+      if (this.pedPathFree(st.x, st.z, cx, cz, reach)) return { x: cx, z: cz };
+    }
+    return { x: -dx, z: -dz };
+  }
+
+  /** 推出建筑/地标/树/静止车（AABB 与圆），并抵消朝向障碍的速度分量。 */
+  private resolvePedObstacles(st: EntityRuntime): void {
+    const b = this.bounds;
+    const minX = b.minX + 0.2;
+    const maxX = b.maxX - 0.2;
+    const minZ = b.minZ + 0.2;
+    const maxZ = b.maxZ - 0.2;
+    st.x = clamp(st.x, minX, maxX);
+    st.z = clamp(st.z, minZ, maxZ);
+    for (let iter = 0; iter < 2; iter++) {
+      for (const ob of this.pedObstacles) {
+        const os = this.entities[ob.id];
+        if (!os || !os.active) continue;
+        const dx = st.x - os.x;
+        const dz = st.z - os.z;
+        if (ob.shape === 'aabb') {
+          const ex = ob.hx + PED_RADIUS;
+          const ez = ob.hz + PED_RADIUS;
+          if (Math.abs(dx) < ex && Math.abs(dz) < ez) {
+            const px = ex - Math.abs(dx);
+            const pz = ez - Math.abs(dz);
+            if (px < pz) {
+              const sign = dx >= 0 ? 1 : -1;
+              st.x = os.x + sign * ex;
+              if ((st.vx ?? 0) * sign < 0) st.vx = 0;
+            } else {
+              const sign = dz >= 0 ? 1 : -1;
+              st.z = os.z + sign * ez;
+              if ((st.vz ?? 0) * sign < 0) st.vz = 0;
+            }
+          }
+        } else {
+          const rr = ob.r + PED_RADIUS;
+          const d2 = dx * dx + dz * dz;
+          if (d2 < rr * rr) {
+            const d = Math.sqrt(d2);
+            const nx = d < 1e-4 ? 1 : dx / d;
+            const nz = d < 1e-4 ? 0 : dz / d;
+            st.x = os.x + nx * rr;
+            st.z = os.z + nz * rr;
+            const vn = (st.vx ?? 0) * nx + (st.vz ?? 0) * nz;
+            if (vn < 0) {
+              st.vx = (st.vx ?? 0) - vn * nx;
+              st.vz = (st.vz ?? 0) - vn * nz;
+            }
+          }
+        }
+      }
+      st.x = clamp(st.x, minX, maxX);
+      st.z = clamp(st.z, minZ, maxZ);
+    }
+  }
+
+  private movePedByVelocity(st: EntityRuntime, dt: number): void {
+    st.x += (st.vx ?? 0) * dt;
+    st.z += (st.vz ?? 0) * dt;
+    this.resolvePedObstacles(st);
+  }
+
+  private findPedThreat(st: EntityRuntime, traits: PedTraits, keep: boolean, preferredId?: string | null): MatchSeat | null {
+    if (preferredId) {
+      const preferred = this.seats.find((h) => h.playerId === preferredId);
+      if (preferred && preferred.alive) {
+        const radius = pedTriggerRadius(preferred.r, traits) * (keep ? PED_KEEP_FACTOR : 1);
+        if (Math.hypot(st.x - preferred.x, st.z - preferred.z) < radius) return preferred;
+      }
+    }
+    let best: MatchSeat | null = null;
+    let bestD = Infinity;
+    for (const h of this.seats) {
+      if (!h.alive) continue;
+      const radius = pedTriggerRadius(h.r, traits) * (keep ? PED_KEEP_FACTOR : 1);
+      const d = Math.hypot(st.x - h.x, st.z - h.z);
+      if (d < radius && d < bestD) {
+        bestD = d;
+        best = h;
+      }
+    }
+    return best;
+  }
+
+  /** 所有在恐慌半径内的洞的加权排斥 + 上一次逃离方向滞回，并绕障；无威胁返回 any=false。 */
+  private computeFleeSteer(st: EntityRuntime, traits: PedTraits, initial: boolean): { x: number; z: number; any: boolean } {
+    let sumX = 0;
+    let sumZ = 0;
+    let nearest: MatchSeat | null = null;
+    let nearestD = Infinity;
+    for (const h of this.seats) {
+      if (!h.alive) continue;
+      const keep = pedTriggerRadius(h.r, traits) * PED_KEEP_FACTOR;
+      const dx = st.x - h.x;
+      const dz = st.z - h.z;
+      const d = Math.hypot(dx, dz);
+      if (d >= keep) continue;
+      if (d < nearestD) {
+        nearestD = d;
+        nearest = h;
+      }
+      const w = (keep - d) / keep;
+      const w2 = Math.max(0.02, w * w);
+      if (d > 1e-3) {
+        sumX += (dx / d) * w2;
+        sumZ += (dz / d) * w2;
+      } else {
+        sumX += 0.25 * (st.avoidSide ?? traits.avoidSide);
+      }
+    }
+    if (!nearest) return { x: 0, z: 0, any: false };
+    st.alertX = nearest.x;
+    st.alertZ = nearest.z;
+    st.threatHoleId = nearest.playerId;
+
+    let dx = sumX;
+    let dz = sumZ;
+    let dl = Math.hypot(dx, dz);
+    if (dl < 0.02) {
+      // 多个威胁方向抵消：沿最近威胁的垂直方向逃离，选靠近当前逃离方向的一侧（平局用持久侧）。
+      const ax = st.x - nearest.x;
+      const az = st.z - nearest.z;
+      const al = Math.hypot(ax, az) || 1;
+      const ux = ax / al;
+      const uz = az / al;
+      let tx = -uz;
+      let tz = ux;
+      const rx = st.fleeDirX ?? st.vx ?? 0;
+      const rz = st.fleeDirZ ?? st.vz ?? 0;
+      const dot = tx * rx + tz * rz;
+      if (Math.abs(dot) < 1e-3) {
+        const side = st.avoidSide ?? traits.avoidSide;
+        if (side < 0) {
+          tx = -tx;
+          tz = -tz;
+        }
+      } else if (dot < 0) {
+        tx = -tx;
+        tz = -tz;
+      }
+      dx = tx;
+      dz = tz;
+      dl = 1;
+    }
+    dx /= Math.max(dl, 1e-4);
+    dz /= Math.max(dl, 1e-4);
+    if (!initial && st.fleeDirX !== undefined && st.fleeDirZ !== undefined) {
+      dx += st.fleeDirX * 0.32;
+      dz += st.fleeDirZ * 0.32;
+      const l = Math.hypot(dx, dz) || 1;
+      dx /= l;
+      dz /= l;
+    }
+    const steer = this.choosePedDir(st, traits, dx, dz, PED_AVOID_STEP);
+    const sl = Math.hypot(steer.x, steer.z);
+    if (sl < 1e-5) return { x: dx, z: dz, any: true };
+    return { x: steer.x / sl, z: steer.z / sl, any: true };
+  }
+
+  private pedPointDangerous(x: number, z: number, traits: PedTraits, dangerFactor = 0.9): boolean {
+    for (const h of this.seats) {
+      if (!h.alive) continue;
+      const r = pedTriggerRadius(h.r, traits) * dangerFactor;
+      const dx = x - h.x;
+      const dz = z - h.z;
+      if (dx * dx + dz * dz < r * r) return true;
+    }
+    return false;
+  }
+
+  private startPedReact(st: EntityRuntime, traits: PedTraits, threat: MatchSeat, frame: number, dt: number): void {
+    st.pedMode = 'react';
+    st.reactUntil = frame + traits.reaction / dt;
+    st.threatHoleId = threat.playerId;
+    st.alertX = threat.x;
+    st.alertZ = threat.z;
+    st.vx = 0;
+    st.vz = 0;
+    st.rotY = turnToward(st.rotY, Math.atan2(threat.x - st.x, threat.z - st.z), 12 * dt);
+  }
+
+  private updatePedestrians(frame: number, dt: number = DT): void {
+    for (const def of this.pedRouteDefs) {
+      const st = this.entities[def.id];
+      if (!st.active) continue;
+      const traits = this.pedTraits.get(def.id);
+      if (!traits || !def.routeId) continue;
+      if (st.pedMode === undefined) this.initPedState(def, st, false);
+      let mode: PedMode = st.pedMode ?? 'walk';
+
+      if (mode === 'walk' || mode === 'calm') {
+        const threat = this.findPedThreat(st, traits, false);
+        if (threat) {
+          this.startPedReact(st, traits, threat, frame, dt);
+          continue;
+        }
+      }
+
+      if (mode === 'react') {
+        const primary = this.findPedThreat(st, traits, true, st.threatHoleId);
+        if (primary) {
+          st.alertX = primary.x;
+          st.alertZ = primary.z;
+          st.threatHoleId = primary.playerId;
+        }
+        st.vx = 0;
+        st.vz = 0;
+        if (st.alertX !== undefined && st.alertZ !== undefined) {
+          st.rotY = turnToward(st.rotY, Math.atan2(st.alertX - st.x, st.alertZ - st.z), 13 * dt);
+        }
+        if ((st.reactUntil ?? 0) > frame) continue;
+        if (primary) {
+          st.pedMode = 'flee';
+          mode = 'flee';
+          const steer = this.computeFleeSteer(st, traits, true);
+          st.fleeDirX = steer.x;
+          st.fleeDirZ = steer.z;
+        } else {
+          st.pedMode = 'calm';
+          mode = 'calm';
+        }
+      }
+
+      if (mode === 'flee') {
+        const steer = this.computeFleeSteer(st, traits, false);
+        if (steer.any) {
+          st.fleeDirX = steer.x;
+          st.fleeDirZ = steer.z;
+          approachPed(st, steer.x * traits.fleeSpeed, steer.z * traits.fleeSpeed, 26 * dt);
+          this.movePedByVelocity(st, dt);
+          const speed = Math.hypot(st.vx ?? 0, st.vz ?? 0);
+          if (speed > 0.25) st.rotY = turnToward(st.rotY, Math.atan2(st.vx ?? 0, st.vz ?? 0), 11.5 * dt);
+          continue;
+        }
+        st.pedMode = 'calm';
+        mode = 'calm';
+      }
+
+      if (mode === 'calm') {
+        const threat = this.findPedThreat(st, traits, false);
+        if (threat) {
+          this.startPedReact(st, traits, threat, frame, dt);
+          continue;
+        }
+        const dir = st.dir ?? 1;
+        const proj = this.projectRouteLocal(def.routeId, st.x, st.z);
+        const ahead = this.sampleRouteLocal(def.routeId, proj.dist + dir * PED_LOOKAHEAD);
+        const ahead2 = this.sampleRouteLocal(def.routeId, proj.dist + dir * (PED_LOOKAHEAD + 1.25));
+        let dx = ahead.x - st.x;
+        let dz = ahead.z - st.z;
+        let dl = Math.hypot(dx, dz);
+        if (dl < 1e-4) {
+          dx = ahead.dx * dir;
+          dz = ahead.dz * dir;
+          dl = 1;
+        }
+        // 路线前方被静止的洞守住时原地等待，避免 react→flee→calm 循环。
+        const guarded =
+          this.pedPointDangerous(ahead.x, ahead.z, traits, 1.02) ||
+          this.pedPointDangerous(ahead2.x, ahead2.z, traits, 1.02) ||
+          this.pedPointDangerous((st.x + ahead.x) * 0.5, (st.z + ahead.z) * 0.5, traits, 1.02);
+        if (guarded) {
+          approachPed(st, 0, 0, 16 * dt);
+          this.movePedByVelocity(st, dt);
+          const speed = Math.hypot(st.vx ?? 0, st.vz ?? 0);
+          if (speed > 0.1) st.rotY = turnToward(st.rotY, Math.atan2(dx, dz), 6 * dt);
+          continue;
+        }
+        if (proj.distToPath < 0.34) {
+          st.dist = proj.dist;
+          st.pedMode = 'walk';
+          mode = 'walk';
+        } else {
+          const steer = this.choosePedDir(st, traits, dx / dl, dz / dl, PED_AVOID_STEP);
+          approachPed(st, steer.x * traits.walkSpeed, steer.z * traits.walkSpeed, 14 * dt);
+          this.movePedByVelocity(st, dt);
+          const speed = Math.hypot(st.vx ?? 0, st.vz ?? 0);
+          if (speed > 0.12) st.rotY = turnToward(st.rotY, Math.atan2(st.vx ?? 0, st.vz ?? 0), 8.5 * dt);
+          continue;
+        }
+      }
+
+      if (mode === 'walk') {
+        const dir = st.dir ?? 1;
+        const proj = this.projectRouteLocal(def.routeId, st.x, st.z);
+        st.dist = proj.dist;
+        const ahead = this.sampleRouteLocal(def.routeId, proj.dist + dir * PED_LOOKAHEAD);
+        let dx = ahead.x - st.x;
+        let dz = ahead.z - st.z;
+        let dl = Math.hypot(dx, dz);
+        if (dl < 1e-4) {
+          dx = ahead.dx * dir;
+          dz = ahead.dz * dir;
+          dl = 1;
+        }
+        const steer = this.choosePedDir(st, traits, dx / dl, dz / dl, PED_AVOID_STEP);
+        approachPed(st, steer.x * traits.walkSpeed, steer.z * traits.walkSpeed, 16 * dt);
+        this.movePedByVelocity(st, dt);
+        const speed = Math.hypot(st.vx ?? 0, st.vz ?? 0);
+        if (speed > 0.12) st.rotY = turnToward(st.rotY, Math.atan2(st.vx ?? 0, st.vz ?? 0), 8.5 * dt);
+      }
+    }
+  }
+
+  private resolveSolidCollisions(s: MatchSeat, r0: number): void {
+    const b = this.bounds;
+    s.x = clamp(s.x, b.minX, b.maxX);
+    s.z = clamp(s.z, b.minZ, b.maxZ);
+    for (let iter = 0; iter < 2; iter++) {
+      for (const def of this.entityDefs) {
+        if (!def.solidR || def.kind === 'gold') continue;
+        if (def.size <= r0 * EAT_RATIO + EPS) continue; // 可吞的不阻挡
+        const st = this.entities[def.id];
+        if (!st.active) continue;
+        const dx = s.x - st.x;
+        const dz = s.z - st.z;
+        const minDist = def.solidR + r0 * 0.38;
+        const d2 = dx * dx + dz * dz;
+        if (d2 >= minDist * minDist) continue;
+        const d = Math.sqrt(d2);
+        const nx = d < 1e-4 ? 1 : dx / d;
+        const nz = d < 1e-4 ? 0 : dz / d;
+        const push = minDist - d;
+        s.x += nx * push;
+        s.z += nz * push;
+        const vn = s.vx * nx + s.vz * nz;
+        if (vn < 0) {
+          s.vx -= vn * nx;
+          s.vz -= vn * nz;
+        }
+      }
+      s.x = clamp(s.x, b.minX, b.maxX);
+      s.z = clamp(s.z, b.minZ, b.maxZ);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // AI（与单机行为模型对齐，适配 20Hz 帧与多人）
+  // -------------------------------------------------------------------------
+
+  private stepAIMovement(h: MatchSeat, frame: number, r0: number): void {
+    const ai = h.ai ?? (h.ai = this.makeAI(h.isHuman, undefined, h.x, h.z));
+    if (!h.alive) {
+      h.vx = 0;
+      h.vz = 0;
+      return;
+    }
+    let speed = balancedAISpeed(ai.speed, r0);
+
+    // 威胁扫描（带滞回：只惧当前能吞自己的洞）
+    let threat: MatchSeat | null = ai.threatId ? this.seats.find((o) => o.playerId === ai.threatId) ?? null : null;
+    const threatRange = (t: MatchSeat) => 8.6 + t.r * 2.2 + Math.max(0, t.r - h.r) * 2.2;
+    if (frame < h.shieldUntil) {
+      threat = null;
+      ai.threatId = null;
+    } else {
+      if (
+        threat &&
+        (!threat.alive ||
+          frame < threat.shieldUntil ||
+          threat.r < h.r * 1.09 ||
+          Math.hypot(h.x - threat.x, h.z - threat.z) > threatRange(threat) * 1.16)
+      ) {
+        threat = null;
+        ai.threatId = null;
+      }
+      if (!threat) {
+        let closest = Infinity;
+        for (const o of this.seats) {
+          if (o === h || !o.alive || frame < o.shieldUntil) continue;
+          if (o.r < h.r * 1.09) continue;
+          const d = Math.hypot(h.x - o.x, h.z - o.z);
+          if (d < threatRange(o) && d < closest) {
+            closest = d;
+            threat = o;
+          }
+        }
+        ai.threatId = threat ? threat.playerId : null;
+      }
+    }
+    if (threat) {
+      ai.panicUntil = frame + 10;
+      speed *= 1.13;
+    }
+
+    // 思考：选择食物或更弱的洞
+    if (frame >= ai.thinkAt) {
+      ai.thinkAt = frame + balancedAIThinkDelay(this.rand());
+      let bestId: string | null = null;
+      let bestValue = 0;
+      const seekRange = 30 + h.r * 3.2;
+      for (const def of this.entityDefs) {
+        const st = this.entities[def.id];
+        const isGold = def.kind === 'gold';
+        if (isGold && !st.active) continue;
+        if (!isGold && def.size > r0 * EAT_RATIO * 0.985) continue;
+        if (!st.active) continue;
+        const d = Math.hypot(st.x - h.x, st.z - h.z);
+        if (d > seekRange) continue;
+        let value = (def.score + def.size * 22) / (d + 5);
+        if (d < h.r + 1.5) value *= 1.45;
+        if (isGold) value *= 1.45;
+        if (def.id === ai.targetId) value *= 1.12;
+        if (value > bestValue) {
+          bestValue = value;
+          bestId = def.id;
+        }
+      }
+      let chaseId: string | null = null;
+      let chaseValue = 0;
+      if (ai.aggression > 0.45) {
+        for (const o of this.seats) {
+          if (o === h || !o.alive || frame < o.shieldUntil) continue;
+          if (h.r < o.r * 1.2) continue;
+          if (o.r < h.r * 0.32) continue;
+          if (o.playerId === ai.lastPreyId && frame - ai.lastPreyAt < 260) continue;
+          const d = Math.hypot(o.x - h.x, o.z - h.z);
+          if (d > 15 + h.r * 2.4) continue;
+          let value = (280 + o.score * 0.2) / (d + 6);
+          if (o.score > h.score * 1.2) value *= 1.25;
+          if (o.playerId === ai.chaseId) value *= 1.1;
+          if (value > chaseValue) {
+            chaseValue = value;
+            chaseId = o.playerId;
+          }
+        }
+      }
+      chaseValue = balancedAIChaseWeight(chaseValue);
+      if (chaseId && chaseValue >= bestValue * 1.02) {
+        ai.chaseId = chaseId;
+        ai.targetId = null;
+      } else if (bestId) {
+        ai.targetId = bestId;
+        ai.chaseId = null;
+      } else {
+        ai.targetId = null;
+        ai.chaseId = null;
+        if (Math.hypot(h.x - ai.wanderX, h.z - ai.wanderZ) < 3.5) {
+          const pts = this.layout.initialSpawns;
+          const p = pts.length > 0 ? pts[Math.floor(this.rand() * pts.length) % pts.length] : { x: 0, z: 0 };
+          ai.wanderX = p.x;
+          ai.wanderZ = p.z;
+        }
+      }
+    }
+
+    let chase: MatchSeat | null = ai.chaseId ? this.seats.find((o) => o.playerId === ai.chaseId) ?? null : null;
+    if (chase) {
+      const d = Math.hypot(h.x - chase.x, h.z - chase.z);
+      if (!chase.alive || frame < chase.shieldUntil || h.r < chase.r * 1.16 || d > 24 + h.r * 2.5) {
+        ai.chaseId = null;
+        chase = null;
+      }
+    }
+    if (!chase && ai.targetId) {
+      const st = this.entities[ai.targetId];
+      const def = this.entityDefById[ai.targetId];
+      const invalid =
+        !st ||
+        !st.active ||
+        !def ||
+        (def.kind !== 'gold' && def.size > r0 * EAT_RATIO);
+      if (invalid) ai.targetId = null;
+    }
+
+    let dx = 0;
+    let dz = 0;
+    let hasDir = false;
+    if (threat) {
+      const tx = h.x - threat.x;
+      const tz = h.z - threat.z;
+      const d = Math.hypot(tx, tz) || 1;
+      dx = tx / d;
+      dz = tz / d;
+      hasDir = true;
+    } else if (chase) {
+      const tx = chase.x + chase.vx * 0.22 - h.x;
+      const tz = chase.z + chase.vz * 0.22 - h.z;
+      const d = Math.hypot(tx, tz) || 1;
+      dx = tx / d;
+      dz = tz / d;
+      hasDir = true;
+    } else if (ai.targetId) {
+      const st = this.entities[ai.targetId];
+      const tx = st.x - h.x;
+      const tz = st.z - h.z;
+      const d = Math.hypot(tx, tz) || 1;
+      dx = tx / d;
+      dz = tz / d;
+      hasDir = true;
+    } else {
+      const tx = ai.wanderX - h.x;
+      const tz = ai.wanderZ - h.z;
+      const d = Math.hypot(tx, tz);
+      if (d > 0.5) {
+        dx = tx / d;
+        dz = tz / d;
+        hasDir = true;
+      }
+    }
+    ai.pushing = hasDir;
+    if (hasDir) {
+      const wob = Math.sin(frame * DT * 2.1 + h.x * 0.23) * 0.08;
+      const nx = dx - dz * wob;
+      const nz = dz + dx * wob;
+      const v = approachVelocity(h.vx, h.vz, nx * speed, nz * speed, balancedAIAccel() * DT);
+      h.vx = v.vx;
+      h.vz = v.vz;
+    } else {
+      const v = approachVelocity(h.vx, h.vz, 0, 0, 40 * DT);
+      h.vx = v.vx;
+      h.vz = v.vz;
+    }
+  }
+
+  private postMoveAIStuck(h: MatchSeat, frame: number): void {
+    const ai = h.ai;
+    if (!ai) return;
+    const actual = Math.hypot(h.vx, h.vz);
+    if (ai.pushing && actual < 1.1) ai.stuckFrames += 1;
+    else ai.stuckFrames = Math.max(0, ai.stuckFrames - 0.5);
+    if (ai.stuckFrames * DT < 0.55) return;
+    let nx = 0;
+    let nz = 0;
+    let nearest = Infinity;
+    for (const def of this.entityDefs) {
+      if (!def.solidR || def.kind === 'gold') continue;
+      if (def.size <= h.r * EAT_RATIO + EPS) continue;
+      const st = this.entities[def.id];
+      if (!st.active) continue;
+      const ddx = h.x - st.x;
+      const ddz = h.z - st.z;
+      const d = Math.hypot(ddx, ddz);
+      if (d < def.solidR + h.r * 0.38 + 1.2 && d < nearest) {
+        nearest = d;
+        nx = ddx / (d || 1);
+        nz = ddz / (d || 1);
+      }
+    }
+    if (nearest === Infinity) {
+      const ang = this.rand() * Math.PI * 2;
+      nx = Math.cos(ang);
+      nz = Math.sin(ang);
+    }
+    const side = this.rand() < 0.5 ? 1 : -1;
+    const tx = -nz * side;
+    const tz = nx * side;
+    ai.wanderX = clamp(h.x + tx * 11, this.bounds.minX + 2, this.bounds.maxX - 2);
+    ai.wanderZ = clamp(h.z + tz * 11, this.bounds.minZ + 2, this.bounds.maxZ - 2);
+    ai.targetId = null;
+    ai.chaseId = null;
+    ai.thinkAt = frame + 6;
+    ai.stuckFrames = 0;
+    h.vx = tx * 3.5;
+    h.vz = tz * 3.5;
+  }
+
+  // -------------------------------------------------------------------------
+  // 互吞 / 复活
+  // -------------------------------------------------------------------------
+
+  private killByHole(
+    eater: MatchSeat,
+    victim: MatchSeat,
+    frame: number,
+    victimR: number,
+    pushEvent: PushEvent,
+  ): void {
+    victim.alive = false;
+    victim.vx = 0;
+    victim.vz = 0;
+    victim.deathR = victimR;
+    victim.respawnAt = frame + RESPAWN_DELAY_FRAMES;
+    victim.shieldUntil = 0;
+    victim.combo = 0;
+    victim.comboUntil = 0;
+    for (const p of PICKUP_TYPES) {
+      const key = PICKUP_UNTIL_KEY[p];
+      if (victim[key] > 0) {
+        victim[key] = 0;
+        pushEvent({ type: 'powerupEnd', holeId: victim.playerId, pickupType: p });
+      }
+    }
+    // 网络规则：吞对手固定 +260（一栋普通住宅基础分），独立于连击与双倍，不加体型；被吞者保留积分。
+    eater.score += OPPONENT_EAT_SCORE;
+    eater.opponentsEaten += 1;
+    if (eater.ai) {
+      eater.ai.lastPreyId = victim.playerId;
+      eater.ai.lastPreyAt = frame;
+    }
+    pushEvent({
+      type: 'holeEat',
+      eaterId: eater.playerId,
+      victimId: victim.playerId,
+      x: victim.x,
+      z: victim.z,
+      toX: eater.x,
+      toZ: eater.z,
+      points: OPPONENT_EAT_SCORE,
+      multiplier: 1,
+      combo: 0,
+      color: victim.colorA,
+      color2: victim.colorB,
+      victimWasHuman: victim.isHuman,
+    });
+    pushEvent({
+      type: 'playerDeath',
+      holeId: victim.playerId,
+      killerId: eater.playerId,
+      killerName: eater.name,
+      penalty: 0,
+      respawnAt: victim.respawnAt,
+    });
+  }
+
+  private respawnSeat(
+    s: MatchSeat,
+    frame: number,
+    pushEvent: PushEvent,
+  ): void {
+    const newR = Math.min(MAX_RADIUS, Math.max(NET_START_RADIUS, s.deathR * RESPAWN_RADIUS_FACTOR));
+    const candidates = this.layout.respawnPoints.length > 0
+      ? this.layout.respawnPoints
+      : this.layout.initialSpawns.length > 0
+        ? this.layout.initialSpawns
+        : [{ id: 'spawn_00', x: 0, z: 0 }];
+    const threats = this.seats.filter(
+      (o) => o !== s && o.alive && o.r + EPS >= newR * HOLE_EAT_RATIO,
+    );
+    let best: { id: string; x: number; z: number } = candidates[0];
+    let bestThreat = -1;
+    let bestFood = -1;
+    for (const c of candidates) {
+      let nearestThreat = Infinity;
+      for (const t of threats) {
+        nearestThreat = Math.min(nearestThreat, Math.hypot(c.x - t.x, c.z - t.z));
+      }
+      let food = 0;
+      for (const def of this.entityDefs) {
+        if (def.kind === 'gold') continue;
+        const st = this.entities[def.id];
+        if (!st.active) continue;
+        if (def.size > newR * EAT_RATIO + EPS) continue;
+        if (Math.hypot(st.x - c.x, st.z - c.z) <= 3 * newR + EPS) food += def.score;
+      }
+      const better =
+        bestThreat < 0 ||
+        nearestThreat > bestThreat + EPS ||
+        (Math.abs(nearestThreat - bestThreat) <= EPS &&
+          (food > bestFood || (food === bestFood && c.id < best.id)));
+      if (better) {
+        best = c;
+        bestThreat = nearestThreat;
+        bestFood = food;
+      }
+    }
+    const spot = best;
+    s.x = spot.x;
+    s.z = spot.z;
+    s.vx = 0;
+    s.vz = 0;
+    s.r = newR;
+    s.alive = true;
+    s.respawnAt = 0;
+    s.deathR = 0;
+    s.shieldUntil = frame + PROTECT_FRAMES;
+    s.level = levelForRadius(newR);
+    if (s.aiControlled) {
+      s.ai = this.makeAI(s.isHuman, undefined, s.x, s.z);
+      if (s.ai) {
+        s.ai.wanderX = s.x;
+        s.ai.wanderZ = s.z;
+        s.ai.thinkAt = frame + 5;
+      }
+    }
+    pushEvent({
+      type: 'holeRespawn',
+      holeId: s.playerId,
+      x: s.x,
+      z: s.z,
+      r: s.r,
+      shieldUntil: s.shieldUntil,
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // 结算（冻结；同分并列）
+  // -------------------------------------------------------------------------
+
+  private finalize(
+    frame: number,
+    pushEvent: PushEvent,
+  ): void {
+    this.phase = 'ended';
+    const maxScore = Math.max(...this.seats.map((s) => s.score));
+    const winners = this.seats.filter((s) => s.score === maxScore).map((s) => s.playerId);
+    const sorted = [...this.seats].sort((a, b) => b.score - a.score || a.index - b.index);
+    const ranking: MatchRankingEntry[] = sorted.map((s) => ({
+      playerId: s.playerId,
+      seat: s.index,
+      name: s.name,
+      isHuman: s.isHuman,
+      aiControlled: s.aiControlled,
+      rank: 1 + this.seats.filter((o) => o.score > s.score).length,
+      champion: s.score === maxScore,
+      score: s.score,
+      r: s.r,
+      alive: s.alive,
+      eaten: s.eaten,
+      buildingsEaten: s.buildingsEaten,
+      opponentsEaten: s.opponentsEaten,
+      goldCrates: s.goldCrates,
+      colorA: s.colorA,
+      colorB: s.colorB,
+      colorC: s.colorC,
+    }));
+    for (const e of ranking) Object.freeze(e);
+    const result: MatchResult = {
+      kind: 'result',
+      protocolVersion: 1,
+      roomId: this.roomId,
+      matchId: this.matchId,
+      seed: this.seed,
+      layoutVersion: this.layout.version,
+      endedAtTick: frame,
+      durationFrames: LAST_FRAME + 1,
+      winners,
+      ranking,
+    };
+    Object.freeze(result.winners);
+    Object.freeze(result.ranking);
+    Object.freeze(result);
+    this.result = result;
+    pushEvent({ type: 'roundEnd', result });
+  }
+
+  // -------------------------------------------------------------------------
+  // 只读状态导出（全部保证 JSON 安全，无 Infinity/NaN）
+  // -------------------------------------------------------------------------
+
+  holeState(s: MatchSeat): NetHoleState {
+    return {
+      id: s.playerId,
+      seat: s.index,
+      name: s.name,
+      isHuman: s.isHuman,
+      aiControlled: s.aiControlled,
+      colorA: s.colorA,
+      colorB: s.colorB,
+      colorC: s.colorC,
+      x: q(s.x, 3),
+      z: q(s.z, 3),
+      vx: q(s.vx, 3),
+      vz: q(s.vz, 3),
+      r: q(s.r, 4),
+      score: isFiniteNum(s.score) ? s.score : 0,
+      alive: s.alive,
+      respawnAt: isFiniteNum(s.respawnAt) ? s.respawnAt : 0,
+      shieldUntil: isFiniteNum(s.shieldUntil) ? s.shieldUntil : 0,
+      combo: s.combo,
+      comboUntil: isFiniteNum(s.comboUntil) ? s.comboUntil : 0,
+      magnetUntil: isFiniteNum(s.magnetUntil) ? s.magnetUntil : 0,
+      boostUntil: isFiniteNum(s.boostUntil) ? s.boostUntil : 0,
+      doubleUntil: isFiniteNum(s.doubleUntil) ? s.doubleUntil : 0,
+      level: s.level,
+      eaten: s.eaten,
+      buildingsEaten: s.buildingsEaten,
+      opponentsEaten: s.opponentsEaten,
+      goldCrates: s.goldCrates,
+    };
+  }
+
+  /** 差量用的洞动态字段（不含 seat/name/isHuman/颜色等静态身份字段）。 */
+  holeDelta(s: MatchSeat): HoleDelta {
+    return {
+      id: s.playerId,
+      aiControlled: s.aiControlled,
+      x: q(s.x, 3),
+      z: q(s.z, 3),
+      vx: q(s.vx, 3),
+      vz: q(s.vz, 3),
+      r: q(s.r, 4),
+      score: isFiniteNum(s.score) ? s.score : 0,
+      alive: s.alive,
+      respawnAt: isFiniteNum(s.respawnAt) ? s.respawnAt : 0,
+      shieldUntil: isFiniteNum(s.shieldUntil) ? s.shieldUntil : 0,
+      combo: s.combo,
+      comboUntil: isFiniteNum(s.comboUntil) ? s.comboUntil : 0,
+      magnetUntil: isFiniteNum(s.magnetUntil) ? s.magnetUntil : 0,
+      boostUntil: isFiniteNum(s.boostUntil) ? s.boostUntil : 0,
+      doubleUntil: isFiniteNum(s.doubleUntil) ? s.doubleUntil : 0,
+      level: s.level,
+      eaten: s.eaten,
+      buildingsEaten: s.buildingsEaten,
+      opponentsEaten: s.opponentsEaten,
+      goldCrates: s.goldCrates,
+    };
+  }
+
+  getHoles(): NetHoleState[] {
+    return this.seats.map((s) => this.holeState(s));
+  }
+
+  entityState(id: string): NetEntityState {
+    const st = this.entities[id];
+    const out: NetEntityState = {
+      id: st.id,
+      active: st.active,
+      x: q(st.x, 3),
+      z: q(st.z, 3),
+      rotY: q(st.rotY, 4),
+      respawnAt: isFiniteNum(st.respawnAt) ? st.respawnAt : 0,
+    };
+    if (st.dist !== undefined) out.dist = q(st.dist, 3);
+    if (st.active && st.pedMode !== undefined) {
+      out.vx = q(st.vx ?? 0, 3);
+      out.vz = q(st.vz ?? 0, 3);
+      out.pedMode = st.pedMode;
+      out.reactUntil = q(st.reactUntil ?? 0, 2);
+      // 无威胁时以自身位置作为默认 alert 坐标，保证 full/delta 合并后字段完整一致。
+      out.alertX = q(st.alertX ?? st.x, 3);
+      out.alertZ = q(st.alertZ ?? st.z, 3);
+      out.threatHoleId = st.threatHoleId ?? null;
+      out.fleeDirX = q(st.fleeDirX ?? 0, 3);
+      out.fleeDirZ = q(st.fleeDirZ ?? 0, 3);
+      if (st.avoidSide !== undefined) out.avoidSide = st.avoidSide;
+    }
+    return out;
+  }
+
+  getEntityStates(): NetEntityState[] {
+    return this.entityDefs.map((d) => this.entityState(d.id));
+  }
+
+  pickupState(id: string): NetPickupState {
+    const p = this.pickups[id];
+    return { id: p.id, active: p.active, respawnAt: isFiniteNum(p.respawnAt) ? p.respawnAt : 0 };
+  }
+
+  getPickupStates(): NetPickupState[] {
+    return this.layout.pickups.map((d) => this.pickupState(d.id));
+  }
+
+  getSeatInfos(): MatchSeatInfo[] {
+    return this.seats.map((s) => ({
+      playerId: s.playerId,
+      seat: s.index,
+      name: s.name,
+      isHuman: s.isHuman,
+      isAI: !s.isHuman,
+      aiControlled: s.aiControlled,
+      color: s.colorId,
+      colorA: s.colorA,
+      colorB: s.colorB,
+      colorC: s.colorC,
+    }));
+  }
+
+  buildFull(you: FullYouInfo, acks: Record<string, number>): FullSnapshot {
+    return {
+      type: 'full',
+      protocolVersion: 1,
+      roomId: this.roomId,
+      matchId: this.matchId,
+      tick: this.tick,
+      phase: this.phase,
+      you,
+      seats: this.getSeatInfos(),
+      layout: this.layout,
+      holes: this.getHoles(),
+      entities: this.getEntityStates(),
+      pickups: this.getPickupStates(),
+      goldPreview: this.goldPreview ? this.goldPreview.map((c) => ({ ...c })) : null,
+      goldActive: this.goldActive,
+      acks: { ...acks },
+      lastEventId: this.nextEventId - 1,
+      result: this.result,
+    };
+  }
+
+  buildDelta(
+    step: StepOutput,
+    baseTick: number,
+    acks: Record<string, number>,
+    includeDynamicEntities = true,
+  ): DeltaMessage {
+    const entityMap = new Map<string, NetEntityState>();
+    for (const e of step.changedEntities) entityMap.set(e.id, e);
+    if (includeDynamicEntities) {
+      for (const e of step.routeEntities) if (!entityMap.has(e.id)) entityMap.set(e.id, e);
+    }
+    const delta: DeltaMessage = {
+      type: 'delta',
+      protocolVersion: 1,
+      roomId: this.roomId,
+      matchId: this.matchId,
+      baseTick,
+      tick: step.tick,
+      phase: this.phase,
+      holes: this.seats.map((s) => this.holeDelta(s)),
+      entities: [...entityMap.values()].map((e) => ({
+        id: e.id,
+        active: e.active,
+        x: e.x,
+        z: e.z,
+        rotY: e.rotY,
+        ...(e.active ? {} : { respawnAt: e.respawnAt }),
+        ...(e.dist !== undefined ? { dist: e.dist } : {}),
+        ...(e.vx !== undefined ? { vx: e.vx } : {}),
+        ...(e.vz !== undefined ? { vz: e.vz } : {}),
+        ...(e.pedMode !== undefined ? { pedMode: e.pedMode } : {}),
+        ...(e.reactUntil !== undefined ? { reactUntil: e.reactUntil } : {}),
+        ...(e.alertX !== undefined ? { alertX: e.alertX } : {}),
+        ...(e.alertZ !== undefined ? { alertZ: e.alertZ } : {}),
+        ...(e.threatHoleId !== undefined ? { threatHoleId: e.threatHoleId } : {}),
+        ...(e.fleeDirX !== undefined ? { fleeDirX: e.fleeDirX } : {}),
+        ...(e.fleeDirZ !== undefined ? { fleeDirZ: e.fleeDirZ } : {}),
+        ...(e.avoidSide !== undefined ? { avoidSide: e.avoidSide } : {}),
+      })),
+      pickups: step.changedPickups.map((p) => ({ id: p.id, active: p.active, respawnAt: p.respawnAt })),
+      events: step.events,
+      acks: { ...acks },
+      lastEventId: this.nextEventId - 1,
+    };
+    if (step.goldPreview) delta.goldPreview = step.goldPreview;
+    if (step.goldActiveChanged) delta.goldActive = true;
+    if (step.result) delta.result = step.result;
+    return delta;
+  }
+}

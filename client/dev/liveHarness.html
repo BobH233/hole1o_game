@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='30' fill='%231b2447'/%3E%3Ccircle cx='32' cy='32' r='19' fill='%23090c1d' stroke='%23ff4f93' stroke-width='6'/%3E%3Ccircle cx='38' cy='26' r='5' fill='%2320d7ea'/%3E%3C/svg%3E" />
+    <title>好友对战联机客户端 · 独立联调入口</title>
+    <style>
+      :root {
+        --font-display: 'ZCOOL KuaiLe', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+        --font-num: 'Fredoka', 'ZCOOL KuaiLe', 'PingFang SC', sans-serif;
+        --font-body: 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Noto Sans SC', sans-serif;
+      }
+      html,
+      body {
+        margin: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: #8fdbe6;
+        font-family: var(--font-body);
+      }
+      #harness {
+        position: fixed;
+        inset: 0;
+        overflow: hidden;
+        background:
+          radial-gradient(60% 55% at 72% 30%, rgba(255, 244, 214, 0.85), rgba(255, 244, 214, 0) 70%),
+          linear-gradient(160deg, #a9e9ef 0%, #8fdbe6 42%, #63c7dc 100%);
+      }
+      #live-game {
+        position: absolute;
+        left: 12px;
+        bottom: 12px;
+        z-index: 5;
+        max-width: min(460px, calc(100vw - 24px));
+        padding: 10px 14px;
+        border-radius: 16px;
+        background: rgba(20, 28, 58, 0.86);
+        color: #fff6df;
+        font: 600 12.5px/1.45 ui-monospace, 'SF Mono', Menlo, monospace;
+        box-shadow: 0 8px 20px rgba(10, 16, 42, 0.3);
+        pointer-events: auto;
+      }
+      #live-game.is-hidden {
+        display: none;
+      }
+      #live-game pre {
+        margin: 0 0 8px;
+        white-space: pre-wrap;
+        word-break: break-word;
+        font: inherit;
+      }
+      #live-game button {
+        pointer-events: auto;
+        margin-right: 8px;
+        border: 0;
+        border-radius: 999px;
+        padding: 6px 12px;
+        font: 700 12px var(--font-body);
+        background: #ffd24a;
+        color: #2a2350;
+        cursor: pointer;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="harness">
+      <div id="live-game" class="is-hidden">
+        <pre id="live-debug">等待进入对局…</pre>
+        <button type="button" id="live-pause">暂停输入</button>
+        <button type="button" id="live-leave">退出对战</button>
+      </div>
+    </div>
+    <script type="module" src="./liveHarness.ts"></script>
+  </body>
+</html>

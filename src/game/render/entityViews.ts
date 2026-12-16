@@ -1,7 +1,7 @@
 import type { EntityDef } from '../sim/types';
 import { createBuildingView } from './buildings';
 import { createLandmarkView } from './landmarks';
-import { createCarView, createGoldView, createPedView, createPropView, createTreeView } from './props';
+import { createCarView, createGoldView, createLateView, createPedView, createPropView, createTreeView } from './props';
 import type { EntityView } from './viewKit';
 
 export function createEntityView(def: EntityDef): EntityView {
@@ -22,6 +22,9 @@ export function createEntityView(def: EntityDef): EntityView {
       return createCarView(def);
     case 'gold':
       return createGoldView(def);
+    case 'cargo':
+    case 'drop':
+      return createLateView(def);
     default:
       return createPropView(def);
   }

@@ -1,0 +1,17 @@
+.git
+.gitignore
+.DS_Store
+node_modules
+server/node_modules
+server/dist
+dist
+.vite
+coverage
+test-results
+playwright-report
+tests
+docs
+*.log
+*.tsbuildinfo
+.env
+.env.*

@@ -26,6 +26,188 @@ async function waitFor(page, fn, arg, timeout = 5000) {
   await page.waitForFunction(fn, arg, { timeout });
 }
 
+// Shared fixed-step scripted player used by rule tests (identical policies to tests/balance.mjs).
+// Strategies: nearest (0.4s nearest edible), value (0.4s value/distance), local8 (0.8s local vision + 8-way steering).
+// All share the same survival reflex and stuck/progress recovery; none gets extra speed, growth or score bonuses.
+function runScriptInPage(args) {
+  const { mode, mapSeed, strategy } = args;
+  const g = window.__game;
+  const sim = g.sim;
+  const DT = 1 / 60;
+  sim.reset(mode, 'playing', {
+    mapSeed: mapSeed >>> 0,
+    rngSeed: (Math.imul(mapSeed ^ (mode === 'race' ? 0x1234 : 0xabcd), 0x85ebca6b) >>> 0) || 0x1a2b3c4d,
+  });
+  const L = sim.layout;
+  const defs = L.entityMap;
+  const ids = L.entityIds;
+  const BLD = new Set(['house', 'building', 'tall']);
+  let targetId = null, nextThink = 0, dirX = 0, dirZ = 0, stuck = 0, avoidUntil = 0, avoidX = 0, avoidZ = 0, avoidSign = 1;
+  let lastTarget = null, lastThinkX = 0, lastThinkZ = 0, blockedId = null, blockedUntil = 0;
+  const log = { eats: {}, houseAt: null, buildingAt: null, levelTimes: {}, maxLevel: 0, deaths: 0, latePlayerBld: 0, latePlayerCargo: 0, latePlayerDrop: 0, lateAiCargo: 0, lateAiDrop: 0, pickupsBy: {}, rank90: null };
+  let ended = false;
+  const quantize8 = (dx, dz) => {
+    const l = Math.hypot(dx, dz);
+    if (l < 1e-5) return [0, 0];
+    const q = Math.round(Math.atan2(dz / l, dx / l) / (Math.PI / 4)) * (Math.PI / 4);
+    return [Math.cos(q), Math.sin(q)];
+  };
+  const chooseTarget = (p, now, s, skipBlocked) => {
+    if (mode === 'landmark') {
+      let best = null, bd = Infinity;
+      for (const id of L.landmarkIds) {
+        const d = defs[id], st = s.entities[id];
+        if (!st.active || d.size > p.r * 1.0) continue;
+        if (skipBlocked && id === blockedId && now < blockedUntil) continue;
+        const dist = Math.hypot(st.x - p.x, st.z - p.z);
+        if (dist < bd) { bd = dist; best = id; }
+      }
+      if (best) return best;
+    }
+    const vision = 20 + p.r * 1.6;
+    let bestId = null, bestVal = -Infinity;
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i], d = defs[id];
+      if (d.kind === 'landmark' && mode === 'landmark') continue;
+      if (d.size > p.r * 1.0) continue;
+      const st = s.entities[id];
+      if (!st.active) continue;
+      if (skipBlocked && id === blockedId && now < blockedUntil) continue;
+      const dist = Math.hypot(st.x - p.x, st.z - p.z);
+      const val = strategy === 'nearest' ? -dist + d.score * 0.0001 : (d.score + d.size * 20) / (dist + 6);
+      if (strategy === 'local8' && dist > vision) continue;
+      if (val > bestVal) { bestVal = val; bestId = id; }
+    }
+    return bestId;
+  };
+  for (let step = 0; step < 8000 && !ended; step++) {
+    const s = sim.state;
+    const p = s.holes.find((h) => h.isHuman);
+    const now = s.now;
+    const thinkEvery = strategy === 'local8' ? 0.8 : 0.4;
+    if (now >= nextThink) {
+      const prevThinkX = lastThinkX, prevThinkZ = lastThinkZ;
+      nextThink = now + thinkEvery;
+      let justBlocked = false;
+      if (lastTarget && p.alive) {
+        const st0 = s.entities[lastTarget], d0 = defs[lastTarget];
+        if (st0 && st0.active && d0.size <= p.r * 1.0) {
+          const before = Math.hypot(prevThinkX - st0.x, prevThinkZ - st0.z);
+          const after = Math.hypot(p.x - st0.x, p.z - st0.z);
+          if (before - after < thinkEvery * 1.6) { blockedId = lastTarget; blockedUntil = now + 2.2; justBlocked = true; }
+        }
+      }
+      let next = p.alive ? chooseTarget(p, now, s, true) : null;
+      if (!next && p.alive) next = chooseTarget(p, now, s, false);
+      targetId = next; lastTarget = next; lastThinkX = p.x; lastThinkZ = p.z;
+      if (justBlocked) {
+        const l0 = Math.hypot(dirX, dirZ);
+        if (l0 > 1e-3) {
+          avoidSign = -avoidSign;
+          const a = avoidSign * 1.3, c = Math.cos(a), sn = Math.sin(a);
+          avoidX = (dirX / l0) * c - (dirZ / l0) * sn;
+          avoidZ = (dirX / l0) * sn + (dirZ / l0) * c;
+          avoidUntil = now + 0.55;
+        }
+      }
+      let dx = 0, dz = 0;
+      if (targetId) { const st = s.entities[targetId]; dx = st.x - p.x; dz = st.z - p.z; }
+      else if (mode === 'landmark' && p.alive) {
+        let bd = Infinity;
+        for (const id of L.landmarkIds) {
+          const st = s.entities[id];
+          if (!st.active) continue;
+          const d = Math.hypot(st.x - p.x, st.z - p.z);
+          if (d < bd) { bd = d; dx = st.x - p.x; dz = st.z - p.z; }
+        }
+      }
+      const l = Math.hypot(dx, dz) || 1;
+      dx /= l; dz /= l;
+      if (strategy === 'local8' && (dx !== 0 || dz !== 0)) [dx, dz] = quantize8(dx, dz);
+      dirX = dx; dirZ = dz;
+    }
+    if (targetId) {
+      const st = s.entities[targetId], d = defs[targetId];
+      if (!st || !st.active || d.size > p.r * 1.0) { dirX = 0; dirZ = 0; targetId = null; }
+    }
+    let mx = dirX, mz = dirZ;
+    if (now < avoidUntil) { mx = avoidX; mz = avoidZ; }
+    else if (p.alive && now >= p.shieldUntil) {
+      let threat = null, td = Infinity;
+      for (const o of s.holes) {
+        if (o === p || !o.alive || o.shieldUntil > now) continue;
+        if (o.r < p.r * 1.12) continue;
+        const d = Math.hypot(o.x - p.x, o.z - p.z);
+        const trigger = 8.0 + o.r * 1.8;
+        if (d < trigger && d < td) { threat = o; td = d; }
+      }
+      if (threat) {
+        let fx = p.x - threat.x, fz = p.z - threat.z;
+        const fl = Math.hypot(fx, fz) || 1;
+        fx /= fl; fz /= fl;
+        if (strategy === 'local8') [fx, fz] = quantize8(fx, fz);
+        mx = fx; mz = fz;
+      }
+    }
+    const events = sim.step(DT, { player: { seq: step + 1, moveX: mx, moveZ: mz } });
+    const nowT = sim.state.now;
+    const p2 = sim.state.holes.find((h) => h.isHuman);
+    if (p2.alive && (mx !== 0 || mz !== 0)) {
+      if (Math.hypot(p2.vx, p2.vz) < 1.2) {
+        stuck += DT;
+        if (stuck > 0.35) {
+          stuck = 0; avoidSign = -avoidSign;
+          let ax = mx * avoidSign * 0.25 - mz * avoidSign;
+          let az = mz * avoidSign * 0.25 + mx * avoidSign;
+          const al = Math.hypot(ax, az) || 1;
+          ax /= al; az /= al;
+          if (strategy === 'local8') [ax, az] = quantize8(ax, az);
+          avoidX = ax; avoidZ = az; avoidUntil = nowT + 0.7; targetId = null; nextThink = nowT + 0.05;
+        }
+      } else stuck = Math.max(0, stuck - DT * 1.5);
+    } else stuck = 0;
+    if (mode === 'race' && log.rank90 === null && nowT >= 90) {
+      const ranked = [...sim.state.holes].sort((a, b) => b.score - a.score || b.r - a.r);
+      log.rank90 = ranked.findIndex((h) => h.isHuman) + 1;
+    }
+    for (const ev of events) {
+      if (ev.type === 'eat') {
+        if (ev.holeId === 'player') {
+          log.eats[ev.kind] = (log.eats[ev.kind] || 0) + 1;
+          if (BLD.has(ev.kind)) {
+            if (ev.kind === 'house' && log.houseAt === null) log.houseAt = +nowT.toFixed(2);
+            if ((ev.kind === 'building' || ev.kind === 'tall') && log.buildingAt === null) log.buildingAt = +nowT.toFixed(2);
+            if (nowT >= 90) log.latePlayerBld += 1;
+          }
+          if (nowT >= 90 && ev.kind === 'cargo') log.latePlayerCargo += 1;
+          if (nowT >= 90 && ev.kind === 'drop') log.latePlayerDrop += 1;
+        } else if (nowT >= 90 && ev.kind === 'cargo') log.lateAiCargo += 1;
+        else if (nowT >= 90 && ev.kind === 'drop') log.lateAiDrop += 1;
+      } else if (ev.type === 'levelUp' && ev.holeId === 'player') {
+        log.levelTimes[ev.level] = +nowT.toFixed(2);
+        log.maxLevel = Math.max(log.maxLevel, ev.level);
+      } else if (ev.type === 'playerDeath') log.deaths += 1;
+      else if (ev.type === 'pickup') log.pickupsBy[ev.holeId] = (log.pickupsBy[ev.holeId] || 0) + 1;
+      else if (ev.type === 'roundEnd') ended = true;
+    }
+  }
+  const s = sim.state;
+  const p = s.holes.find((h) => h.isHuman);
+  const holes = s.holes.map((h) => ({ id: h.id, r: +h.r.toFixed(2), score: Math.round(h.score), eaten: h.eaten }));
+  const topAI = holes.filter((h) => h.id !== 'player').sort((a, b) => b.score - a.score)[0];
+  return {
+    mode, strategy, seed: L.mapSeed, ended, elapsed: +s.now.toFixed(2),
+    result: s.result ? { outcome: s.result.outcome, reason: s.result.reason, rank: s.result.playerRank, elapsed: +s.result.elapsed.toFixed(2) } : null,
+    won: s.result ? s.result.outcome === 'win' : false, finalRank: s.result ? s.result.playerRank : 0,
+    playerScore: Math.round(p.score), topAIScore: topAI.score, margin: Math.round(p.score - topAI.score),
+    playerR: +p.r.toFixed(2), holes, houseAt: log.houseAt, buildingAt: log.buildingAt, levelTimes: log.levelTimes, maxLevel: log.maxLevel,
+    deaths: log.deaths, eats: log.eats, pickupsBy: log.pickupsBy, rank90: log.rank90,
+    latePlayerBld: log.latePlayerBld, latePlayerCargo: log.latePlayerCargo, latePlayerDrop: log.latePlayerDrop,
+    lateAiCargo: log.lateAiCargo, lateAiDrop: log.lateAiDrop,
+    finite: s.holes.every((h) => [h.x, h.z, h.r, h.score, h.vx, h.vz].every(Number.isFinite)) && Object.values(s.entities).every((e) => Number.isFinite(e.x) && Number.isFinite(e.z)),
+  };
+}
+
 const browser = await chromium.launch({
   executablePath: CHROME,
   headless: true,
@@ -88,6 +270,9 @@ async function desktopFlow() {
         pickups: Object.keys(g.sim.state.pickups).sort(),
       },
       viewIds: g.renderer.getViewIds().slice().sort(),
+      menuSeed: g.sim.layout.mapSeed,
+      menuFp: g.debug.mapInfo().fingerprint,
+      mapVersion: g.sim.layout.version,
       renderCalls: g.renderer.renderer.info.render.calls,
       renderTris: g.renderer.renderer.info.render.triangles,
     };
@@ -150,6 +335,9 @@ async function desktopFlow() {
       noObjective: q('#hud-objective').classList.contains('is-hidden'),
       activeEntities: Object.values(g.sim.state.entities).filter((e) => e.active).length,
       ids: Object.keys(g.sim.state.entities).sort(),
+      viewIds: g.renderer.getViewIds().slice().sort(),
+      seed: g.sim.layout.mapSeed,
+      fp: g.debug.mapInfo().fingerprint,
       timeLeft: g.sim.state.timeLeft,
       duration: g.sim.state.duration,
     };
@@ -161,9 +349,37 @@ async function desktopFlow() {
   ok(Math.abs(started.x) < 2 && Math.abs(started.z) < 2, 'player spawns at the central crossing');
   ok(started.level.includes('Lv.1') && started.next.includes('下一阶'), 'growth HUD shows level and next tier');
   ok(started.lbRows === 4 && started.meRows === 1 && started.noObjective, 'leaderboard has 4 stable holes and race hides landmark objective');
-  ok(JSON.stringify(started.ids) === JSON.stringify(boot.ids.entities), 'entity IDs stay identical across menu → round reset');
-  ok(started.activeEntities >= 240, 'city starts populated', started.activeEntities);
-  await page.waitForTimeout(1000); // let the opening toast fade
+  ok(JSON.stringify(started.viewIds) === JSON.stringify(started.ids), 'every entity of the freshly generated round has exactly one render view', { entities: started.ids.length, views: started.viewIds.length });
+  ok(started.activeEntities >= 200, 'city starts populated', started.activeEntities);
+  const seedProof = await page.evaluate(({ menuSeed, menuFp, roundSeed, roundFp }) => {
+    const g = window.__game;
+    const snap = () => {
+      const L = g.sim.layout;
+      const a = g.renderer.getDebugAudit();
+      const ids = L.entityIds.slice().sort();
+      const pickups = L.pickups.map((p) => p.id).sort();
+      const p = g.sim.state.holes.find((h) => h.isHuman);
+      return {
+        seed: L.mapSeed, fp: g.debug.mapInfo().fingerprint, ids, views: a.viewIds,
+        viewsMatch: JSON.stringify(a.viewIds) === JSON.stringify(ids),
+        pickupsMatch: JSON.stringify(a.pickupIds) === JSON.stringify(pickups),
+        children: a.objectsChildren, expectChildren: L.entities.length + L.pickups.length + 1,
+        playerStart: [p.x, p.z], themes: JSON.stringify(L.blockThemes),
+      };
+    };
+    g.debug.startWithSeed('race', 4024384143, 0x2468ace);
+    const a = snap();
+    g.debug.startWithSeed('race', 738385260, 0x2468ace);
+    const b = snap();
+    g.debug.startWithSeed('race', 4024384143, 0x2468ace);
+    const c = snap();
+    return { a, b, c, menuSeed, menuFp, roundSeed, roundFp };
+  }, { menuSeed: boot.menuSeed, menuFp: boot.menuFp, roundSeed: started.seed, roundFp: started.fp });
+  ok(seedProof.a.fp === seedProof.c.fp && JSON.stringify(seedProof.a.ids) === JSON.stringify(seedProof.c.ids) && JSON.stringify(seedProof.a.themes) === JSON.stringify(seedProof.c.themes) && seedProof.a.playerStart.join(',') === '0,0', 'same map seed reproduces the same building/theme layout and stable entity IDs', { seed: seedProof.a.seed, entities: seedProof.a.ids.length });
+  ok(seedProof.a.fp !== seedProof.b.fp && seedProof.a.themes !== seedProof.b.themes || seedProof.a.fp !== seedProof.b.fp, 'different map seeds generate different city layouts', { a: seedProof.a.fp, b: seedProof.b.fp });
+  ok(seedProof.roundSeed !== seedProof.menuSeed && seedProof.roundFp !== seedProof.menuFp, 'menu preview and started round use different layouts (fresh city on start)');
+  ok(seedProof.a.viewsMatch && seedProof.a.pickupsMatch && seedProof.a.children === seedProof.a.expectChildren && seedProof.c.viewsMatch, 'renderer views and scene children follow the active layout after seeded reloads', seedProof.a);
+  await page.waitForTimeout(350);
 
   // ---- keyboard movement (screen-relative) + release-to-stop ---------------
   console.log('\n[desktop] controls');
@@ -312,6 +528,24 @@ async function desktopFlow() {
   });
   ok(afterBlur.speed < 0.6, 'input captured before blur does not stick after resume', afterBlur);
 
+  // tab hidden auto-pauses as well
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await waitFor(page, () => window.__game.appPhase === 'paused');
+  const hiddenNow = await page.evaluate(() => window.__game.sim.state.now);
+  await page.waitForTimeout(240);
+  const hiddenNow2 = await page.evaluate(() => window.__game.sim.state.now);
+  ok(hiddenNow2 === hiddenNow, 'switching the page to hidden auto-pauses the clock');
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await page.click('#btn-resume');
+  await waitFor(page, () => window.__game.appPhase === 'playing');
+  await page.waitForTimeout(180);
+
   // replay from pause
   await page.click('#btn-pause');
   await waitFor(page, () => window.__game.appPhase === 'paused');
@@ -334,8 +568,26 @@ async function desktopFlow() {
 
   // ---- pickups: magnet / boost / double ---------------------------------
   console.log('\n[desktop] pickups');
-  await page.evaluate(() => window.__game.debug.setPlayer(0, 11.2, 0.92));
-  await waitFor(page, () => window.__game.sim.state.pickups.pickup_0.active === false);
+  // Keep the seeded control round deterministic: park the three AIs while probing pickups/buildings/gold.
+  await page.evaluate(() => {
+    const g = window.__game;
+    for (const id of ['ai_pink', 'ai_mint', 'ai_grape']) g.debug.setHole(id, { alive: false, respawnAt: 900, vx: 0, vz: 0 });
+  });
+  async function grabPickup(type) {
+    const pad = await page.evaluate((type) => {
+      const g = window.__game;
+      const p = g.sim.layout.pickups.find((pd) => pd.type === type && g.sim.state.pickups[pd.id].active);
+      if (!p) return null;
+      g.debug.setHole('player', { magnetUntil: 0, boostUntil: 0, doubleUntil: 0 });
+      g.debug.setPlayer(p.x, p.z, 0.92);
+      g.debug.setHole('player', { vx: 0, vz: 0 });
+      return { id: p.id, type: p.type, x: p.x, z: p.z };
+    }, type);
+    ok(!!pad, `an active ${type} pickup pad exists in the generated city`, pad);
+    await waitFor(page, (id) => window.__game.sim.state.pickups[id].active === false, pad.id);
+    return pad;
+  }
+  const magnetPad = await grabPickup('magnet');
   await page.waitForTimeout(120);
   let pick = await page.evaluate(() => {
     const g = window.__game;
@@ -348,7 +600,7 @@ async function desktopFlow() {
       grabbed: Object.values(g.sim.state.entities).filter((e) => e.grabbed).length,
     };
   });
-  ok(pick.magnetLeft > 7.5 && pick.magnetLeft <= 9, 'magnet pickup starts the 9s vortex timer', pick);
+  ok(pick.magnetLeft > 5.5 && pick.magnetLeft <= 7.05, 'magnet pickup starts the 7s vortex timer', pick);
   ok(pick.chip.includes('磁力漩涡') && parseFloat(pick.bar) > 60, 'magnet chip shows name, countdown and bar', pick);
   await page.waitForTimeout(420);
   const magnetEffect = await page.evaluate(() => {
@@ -362,8 +614,7 @@ async function desktopFlow() {
   ok(await page.evaluate(() => !document.querySelector('.powerup-chip.magnet')), 'magnet chip disappears once its timer ends');
 
   // boost
-  await page.evaluate(() => window.__game.debug.setPlayer(-12.5, 0, 0.92));
-  await waitFor(page, () => window.__game.sim.state.pickups.pickup_2.active === false);
+  await grabPickup('boost');
   await page.waitForTimeout(120);
   pick = await page.evaluate(() => {
     const g = window.__game;
@@ -374,24 +625,53 @@ async function desktopFlow() {
       bar: document.querySelector('.powerup-chip.boost .pu-bar span')?.style.width || '',
     };
   });
-  ok(pick.left > 5.0 && pick.left <= 5.5 + 0.05 && pick.chip.includes('冲刺') && parseFloat(pick.bar) > 80, 'boost pickup starts the 5.5s dash timer with chip', pick);
-  await page.evaluate(() => { window.__game.debug.setPlayer(0, 0); window.__game.debug.setHole('player', { vx: 0, vz: 0 }); });
+  ok(pick.left > 3.8 && pick.left <= 5.05 && pick.chip.includes('冲刺') && parseFloat(pick.bar) > 80, 'boost pickup starts the 5s dash timer with chip', pick);
+  // Find an obstacle-free lane along the KeyD world direction so a collision cannot skew the speed reading.
+  const boostLane = await page.evaluate(() => {
+    const g = window.__game; const s = g.sim.state; const L = g.sim.layout;
+    const az = 0.72; const rx = Math.cos(az), rz = -Math.sin(az);
+    const b = { minX: -57, maxX: 76, minZ: -47.8, maxZ: 47.8 };
+    const solids = [];
+    for (const id of L.entityIds) {
+      const d = L.entityMap[id]; const st = s.entities[id];
+      if (!st || !st.active || !d.solidR || d.routeId) continue;
+      solids.push({ x: st.x, z: st.z, r: d.solidR + 0.92 * 0.42 + 0.7 });
+    }
+    const clear = (x, z) => {
+      if (x < b.minX + 3 || x > b.maxX - 3 || z < b.minZ + 3 || z > b.maxZ - 3) return false;
+      for (const o of solids) if (Math.hypot(x - o.x, z - o.z) < o.r) return false;
+      return true;
+    };
+    let best = null;
+    for (let z = b.minZ + 4; z <= b.maxZ - 4 && !best; z += 1.5) {
+      for (let x = b.minX + 4; x <= b.maxX - 4; x += 1.5) {
+        let lane = true;
+        for (let t = 0; t <= 10 && lane; t += 0.5) if (!clear(x + rx * t, z + rz * t)) lane = false;
+        if (lane) { best = { x, z }; break; }
+      }
+    }
+    return best;
+  });
+  ok(!!boostLane, 'found an obstacle-free lane for the dash speed measurement', boostLane);
+  await page.evaluate(({ x, z }) => { window.__game.debug.setPlayer(x, z, 0.92); window.__game.debug.setHole('player', { vx: 0, vz: 0 }); }, boostLane);
   await page.waitForTimeout(80);
+  const boostStartNow = await page.evaluate(() => window.__game.sim.state.now);
   await page.keyboard.down('KeyD');
-  await page.waitForTimeout(420);
-  const boostSpeed = await page.evaluate(() => { const p = window.__game.sim.state.holes.find((h) => h.isHuman); return Math.hypot(p.vx, p.vz); });
+  // Measure after 0.42 s of SIMULATION time (not wall clock), so slow frames cannot under-sample acceleration.
+  await waitFor(page, (t0) => window.__game.sim.state.now >= t0 + 0.42, boostStartNow, 6000);
+  const boostMid = await page.evaluate(() => { const p = window.__game.sim.state.holes.find((h) => h.isHuman); return { speed: Math.hypot(p.vx, p.vz), boostLeft: p.boostUntil - window.__game.sim.state.now }; });
+  const boostSpeed = boostMid.speed;
   await page.keyboard.up('KeyD');
-  ok(boostSpeed > 13.0, 'dash makes the hole noticeably faster', boostSpeed);
+  ok(boostSpeed > 13.0, 'dash makes the hole noticeably faster', boostMid);
   await page.waitForTimeout(280);
   await page.evaluate(() => { const g = window.__game; g.debug.setHole('player', { boostUntil: g.sim.state.now + 0.1 }); });
   await page.waitForTimeout(430);
   ok(await page.evaluate(() => !document.querySelector('.powerup-chip.boost')), 'boost chip expires with its timer');
 
-  // double points
-  await page.evaluate(() => { window.__game.debug.setPlayer(12.5, 0, 0.92); window.__game.debug.setHole('player', { vx: 0, vz: 0 }); });
-  await waitFor(page, () => window.__game.sim.state.pickups.pickup_1.active === false);
+  // double points (shared, capped multiplier rules)
+  await grabPickup('double');
   await page.waitForTimeout(120);
-  pick = await page.evaluate(() => {
+  const doublePad = await page.evaluate(() => {
     const g = window.__game;
     const p = g.sim.state.holes.find((h) => h.isHuman);
     return {
@@ -401,15 +681,25 @@ async function desktopFlow() {
       multHidden: document.getElementById('hud-mult').classList.contains('is-hidden'),
     };
   });
-  ok(pick.left > 9.5 && pick.left <= 11.05 && pick.chip.includes('双倍积分') && !pick.multHidden && pick.mult === '×2', 'double-points pickup shows its 11s chip and ×2 badge', pick);
+  pick = doublePad;
+  ok(pick.left > 6.4 && pick.left <= 8.05 && pick.chip.includes('双倍积分') && !pick.multHidden && pick.mult === '×2', 'double-points pickup shows its 8s chip and ×2 badge', pick);
 
   const doubleTest = await page.evaluate(() => {
     const g = window.__game;
     const defs = g.debug.defs();
-    const houseId = Object.keys(defs).find((id) => defs[id].kind === 'house' && Math.abs(defs[id].x - 9.3) < 0.2 && Math.abs(defs[id].z + 41.3) < 0.2);
-    return { houseId };
+    const s = g.sim.state;
+    const houseId = Object.keys(defs).find((id) => defs[id].kind === 'house' && s.entities[id].active);
+    // Freeze every other entity so the measurement is exactly one fresh house with the ×2 pickup active.
+    for (const [id, st] of Object.entries(s.entities)) {
+      if (id !== houseId) { st.active = false; st.respawnAt = 99999; }
+    }
+    const d = defs[houseId];
+    g.debug.setHole('player', { combo: 0, comboUntil: 0, magnetUntil: 0, boostUntil: 0, doubleUntil: s.now + 9, vx: 0, vz: 0 });
+    g.debug.setPlayer(d.x, d.z, Math.max(2.6, d.size + 0.2));
+    window.__doubleBase = s.holes.find((h) => h.isHuman).score;
+    return { houseId, size: d.size };
   });
-  ok(!!doubleTest.houseId, 'can locate a deterministic house by stable ID', doubleTest);
+  ok(!!doubleTest.houseId, 'can locate an active house in the generated layout', doubleTest);
   await page.evaluate(() => {
     window.__dbgPopups = [];
     const orig = window.__game.ui.popupScore.bind(window.__game.ui);
@@ -418,23 +708,15 @@ async function desktopFlow() {
       return orig(...args);
     };
   });
-  await page.evaluate(() => {
-    const g = window.__game;
-    const now = g.sim.state.now;
-    const p = g.sim.state.holes.find((h) => h.isHuman);
-    g.debug.setHole('player', { combo: 0, comboUntil: 0, magnetUntil: 0, boostUntil: 0, doubleUntil: now + 9, vx: 0, vz: 0 });
-    g.debug.setPlayer(9.3, -38.2, 2.6);
-    window.__doubleBase = p.score;
-  });
   await waitFor(page, (id) => window.__game.sim.state.entities[id].active === false, doubleTest.houseId);
+  await page.waitForTimeout(280);
   const scoreDelta = await page.evaluate(() => {
     const g = window.__game;
     const p = g.sim.state.holes.find((h) => h.isHuman);
     return { delta: p.score - (window.__doubleBase || 0), total: p.score, r: p.r, mult: document.getElementById('hud-mult').textContent };
   });
-  // Base house score 260, fresh combo ×1, double ×2 = 520. No other edible object is in reach.
-  ok(scoreDelta.delta === 520, 'double points doubles a fresh 260-point house to 520', scoreDelta);
-  await page.waitForTimeout(300);
+  // Base house score 260, fresh combo ×1, double ×2 = 520 (within the shared ×4 cap).
+  ok(scoreDelta.delta === 520, 'double points doubles a fresh 260-point house to 520 (shared rules)', scoreDelta);
   const popupInfo = await page.evaluate(() => ({
     texts: [...document.querySelectorAll('.popup.score')].map((el) => el.innerText.replace(/\s+/g, ' ')),
     dbg: window.__dbgPopups,
@@ -443,14 +725,14 @@ async function desktopFlow() {
 
   await page.evaluate(() => { const g = window.__game; g.debug.setHole('player', { combo: 0, comboUntil: 0, doubleUntil: g.sim.state.now + 0.1 }); });
   await page.waitForTimeout(450);
-  let expiry = await page.evaluate(() => ({
+  const expiry = await page.evaluate(() => ({
     chip: !!document.querySelector('.powerup-chip.double'),
     multHidden: document.getElementById('hud-mult').classList.contains('is-hidden'),
     anyChip: !!document.querySelector('.powerup-chip'),
   }));
   ok(!expiry.chip && expiry.multHidden && !expiry.anyChip, 'double-points chip and ×2 badge expire cleanly', expiry);
-  await page.evaluate(() => { const g = window.__game; g.sim.state.pickups.pickup_1.respawnAt = g.sim.state.now + 0.08; });
-  await waitFor(page, () => window.__game.sim.state.pickups.pickup_1.active === true);
+  await page.evaluate((id) => { const g = window.__game; g.sim.state.pickups[id].respawnAt = g.sim.state.now + 0.08; }, magnetPad.id);
+  await waitFor(page, (id) => window.__game.sim.state.pickups[id].active === true, magnetPad.id);
   ok(true, 'collected pickup pad respawns after its cooldown');
   await page.screenshot({ path: path.join(OUT, 'pickup-expired.png') });
 
@@ -463,17 +745,27 @@ async function desktopFlow() {
   await page.waitForTimeout(280);
   const beforeBuilding = await page.evaluate(() => {
     const g = window.__game;
+    for (const id of ['ai_pink', 'ai_mint', 'ai_grape']) g.debug.setHole(id, { alive: false, respawnAt: 900, vx: 0, vz: 0 });
     const defs = g.debug.defs();
-    const nearby = Object.keys(defs).filter((id) => ['house', 'building', 'tall'].includes(defs[id].kind) && g.sim.state.entities[id].active && Math.hypot(defs[id].x + 19.4, defs[id].z + 15.0) < 7);
-    return { nearby };
+    const tallId = Object.keys(defs).find((id) => defs[id].kind === 'tall' && g.sim.state.entities[id].active);
+    const d = defs[tallId];
+    const nearby = Object.keys(defs).filter((id) => ['house', 'building', 'tall'].includes(defs[id].kind) && g.sim.state.entities[id].active && Math.hypot(defs[id].x - d.x, defs[id].z - d.z) < 7);
+    return { tallId, nearby, x: d.x, z: d.z, size: d.size };
   });
-  await page.evaluate(() => window.__game.debug.setPlayer(-19.4, -13.72, 3.95));
+  ok(!!beforeBuilding.tallId, 'generated city contains an active tall building to swallow', beforeBuilding);
+  // r=4.05 is just under Lv.4; one tall building (~0.58 area) crosses the 4.1 landmark-capable tier.
+  await page.evaluate(({ tallId }) => {
+    const g = window.__game;
+    const d = g.debug.defs()[tallId];
+    g.debug.setHole('player', { combo: 0, comboUntil: 0, doubleUntil: 0, magnetUntil: 0, boostUntil: 0 });
+    g.debug.setPlayer(d.x, d.z, 4.05);
+  }, beforeBuilding);
   await waitFor(page, () => {
     const g = window.__game;
     const p = g.sim.state.holes.find((h) => h.isHuman);
     return p.r > 4.1 && p.level >= 4;
-  }, null, 4000);
-  await page.waitForTimeout(250);
+  }, null, 5000);
+  await page.waitForTimeout(220);
   const midEat = await page.evaluate(() => ({
     toast: document.getElementById('toast').textContent,
     toastVisible: !document.getElementById('toast').classList.contains('is-hidden'),
@@ -485,7 +777,7 @@ async function desktopFlow() {
   ok(midEat.toastVisible && midEat.toast.includes('进化') && midEat.toast.includes('城市主宰'), 'level-up toast announces the new tier', midEat.toast);
   ok(midEat.popups >= 1, 'score popups appear above the hole while swallowing', midEat.popups);
   await page.screenshot({ path: path.join(OUT, 'eat-building-mid.png') });
-  await page.waitForTimeout(720);
+  await page.waitForTimeout(700);
   const afterBuilding = await page.evaluate((nearby) => {
     const g = window.__game;
     const p = g.sim.state.holes.find((h) => h.isHuman);
@@ -497,9 +789,9 @@ async function desktopFlow() {
       meRank: document.querySelector('#lb-rows .lb-row.is-me')?.dataset.rank,
     };
   }, beforeBuilding.nearby);
-  ok(afterBuilding.r > 4.1 && afterBuilding.level >= 4, 'player grows from r=3.95 to landmark-capable size by swallowing buildings', afterBuilding);
-  ok(afterBuilding.remainingNearby.length < beforeBuilding.nearby.length, 'at least one building is removed from the world', { before: beforeBuilding.nearby, after: afterBuilding.remainingNearby });
-  ok(afterBuilding.hudScore === fmt(afterBuilding.score) && afterBuilding.score >= 500, 'score counter reflects swallowed buildings', afterBuilding);
+  ok(afterBuilding.r > 4.1 && afterBuilding.level >= 4, 'player crosses into landmark-capable size (r > 4.1) by swallowing a building', afterBuilding);
+  ok(afterBuilding.remainingNearby.length < beforeBuilding.nearby.length && !afterBuilding.remainingNearby.includes(beforeBuilding.tallId), 'the swallowed building is removed from the world', { before: beforeBuilding.nearby, after: afterBuilding.remainingNearby });
+  ok(afterBuilding.hudScore === fmt(afterBuilding.score) && afterBuilding.score >= 700, 'score counter reflects swallowed buildings', afterBuilding);
   ok(afterBuilding.eaten >= 1 && afterBuilding.lbMe === fmt(afterBuilding.score), 'leaderboard tracks the new score and rank', afterBuilding);
   await page.screenshot({ path: path.join(OUT, 'eat-building-after.png') });
 
@@ -513,12 +805,12 @@ async function desktopFlow() {
   await page.evaluate(() => {
     const g = window.__game;
     const s = g.sim.state;
-    // Keep the gold-rush measurement deterministic: no wandering pedestrians/traffic in reach.
+    for (const id of ['ai_pink', 'ai_mint', 'ai_grape']) g.debug.setHole(id, { alive: false, respawnAt: 900, vx: 0, vz: 0 });
+    // Keep the gold-rush measurement deterministic: freeze everything except the gold crates themselves.
     for (const [id, st] of Object.entries(s.entities)) {
-      if (id.startsWith('ped_') || id.startsWith('car_')) { st.active = false; st.respawnAt = 9999; }
+      if (!id.startsWith('gold_')) { st.active = false; st.respawnAt = 99999; }
     }
-    g.debug.setPlayer(0, -15.6, 2.0);
-    g.debug.setHole('player', { vx: 0, vz: 0, combo: 0, comboUntil: 0 });
+    g.debug.setHole('player', { vx: 0, vz: 0, combo: 0, comboUntil: 0, magnetUntil: 0, boostUntil: 0, doubleUntil: 0 });
     s.goldRushStart = s.now + 0.08;
     s.goldRushTriggered = false;
   });
@@ -538,8 +830,16 @@ async function desktopFlow() {
   ok(gold.goldActive === 8, 'gold rush activates all 8 golden crates', gold);
   ok(gold.toast.includes('金潮来袭') && gold.badge.includes('金潮 ×2') && !gold.multHidden && gold.mult === '×2', 'gold rush toast, HUD badge and ×2 tag are shown', gold);
   await page.screenshot({ path: path.join(OUT, 'gold-rush.png') });
-  await page.evaluate(() => { window.__game.debug.setPlayer(0, 18.8, 2.0); window.__game.debug.setHole('player', { combo: 0, comboUntil: 0, vx: 0, vz: 0 }); });
-  await waitFor(page, () => window.__game.sim.state.entities.gold_01.active === false, null, 3000);
+  const goldId = await page.evaluate(() => {
+    const g = window.__game;
+    const s = g.sim.state;
+    const id = Object.keys(s.entities).find((x) => x.startsWith('gold_') && s.entities[x].active);
+    const d = g.debug.defs()[id];
+    g.debug.setPlayer(d.x, d.z, 2.0);
+    g.debug.setHole('player', { vx: 0, vz: 0, combo: 0, comboUntil: 0 });
+    return id;
+  });
+  await waitFor(page, (id) => window.__game.sim.state.entities[id].active === false, goldId, 3000);
   await page.waitForTimeout(240);
   const goldEat = await page.evaluate(() => {
     const g = window.__game;
@@ -580,13 +880,14 @@ async function desktopFlow() {
     const b = document.getElementById('respawn-banner');
     return !p.alive && !b.classList.contains('is-hidden');
   }, null, 3000);
+  await page.waitForTimeout(320);
   const dead = await page.evaluate(() => {
     const g = window.__game;
     const p = g.sim.state.holes.find((h) => h.isHuman);
     return { text: document.getElementById('respawn-text').innerText, score: p.score, alive: p.alive, respawnAt: p.respawnAt, now: g.sim.state.now, hasPen: !!document.querySelector('.respawn-pen') };
   });
   ok(dead.text.includes('桃桃') && dead.text.includes('后重生') && dead.hasPen, 'respawn banner names the killer, penalty and countdown', dead);
-  ok(dead.score <= 800 && dead.score >= 700, 'being swallowed costs 20% of the score', dead);
+  ok(dead.score === 880, 'being swallowed costs 12% of the score (1000 → 880)', dead);
   await page.screenshot({ path: path.join(OUT, 'respawn.png') });
   await waitFor(page, () => {
     const g = window.__game;
@@ -599,8 +900,8 @@ async function desktopFlow() {
     const p = g.sim.state.holes.find((h) => h.isHuman);
     return { r: p.r, alive: p.alive, shieldLeft: p.shieldUntil - g.sim.state.now, score: p.score, toast: document.getElementById('toast').textContent };
   });
-  ok(respawned.alive && Math.abs(respawned.r - 3.0 * 0.68) < 0.08, 'respawn trades size for a shorter radius (×0.68) and returns control', respawned);
-  ok(respawned.shieldLeft > 2.6, 'respawn grants a protective shield bubble', respawned.shieldLeft);
+  ok(respawned.alive && Math.abs(respawned.r - 3.0 * 0.8) < 0.08, 'respawn trades size for a shorter radius (×0.8) and returns control', respawned);
+  ok(respawned.shieldLeft > 4.2, 'respawn grants a 5s protective shield bubble', respawned.shieldLeft);
   ok(respawned.toast.includes('护盾'), 'shield respawn gives immediate feedback', respawned.toast);
 
   // ---- race result, records, one-click replay, home -----------------------
@@ -728,11 +1029,16 @@ async function desktopFlow() {
   ok(!lmStart.objHidden && lmStart.objText.includes('0/3') && lmStart.dotsDone === 0, 'landmark objective pill shows 0/3');
   ok(lmStart.ptrs.length >= 1 && lmStart.ptrs.length <= 3, 'off-screen landmarks get edge pointers', lmStart.ptrs);
   ok(lmStart.ptrs.every((p) => p.x >= 0 && p.right <= lmStart.vw && p.y >= 0 && p.bottom <= lmStart.vh && /^[1-3]$/.test(p.num) && /^\d+m$/.test(p.dist)), 'landmark pointers stay inside the viewport with number and distance', lmStart.ptrs);
-  await page.waitForTimeout(900);
+  await page.waitForTimeout(1300);
   await page.screenshot({ path: path.join(OUT, 'landmark-start.png') });
 
   // swallow 2. cake clock tower
-  await page.evaluate(() => window.__game.debug.setPlayer(18.4, 8.45, 4.3));
+  await page.evaluate(() => {
+    const g = window.__game;
+    const d = g.debug.defs().landmark_clock;
+    g.debug.setHole('player', { combo: 0, comboUntil: 0 });
+    g.debug.setPlayer(d.x, d.z, 4.3);
+  });
   await waitFor(page, () => {
     const g = window.__game;
     return g.sim.state.landmarksEaten >= 1 && g.sim.state.entities.landmark_clock.active === false;
@@ -751,11 +1057,19 @@ async function desktopFlow() {
   await page.screenshot({ path: path.join(OUT, 'landmark-1of3.png') });
 
   // swallow 1. candy ferris wheel, then 3. windmill lighthouse
-  await page.evaluate(() => window.__game.debug.setPlayer(-18.4, -33.8, 4.35));
+  await page.evaluate(() => {
+    const g = window.__game;
+    const d = g.debug.defs().landmark_ferris;
+    g.debug.setPlayer(d.x, d.z, 4.35);
+  });
   await waitFor(page, () => window.__game.sim.state.entities.landmark_ferris.active === false, null, 4000);
   await page.waitForTimeout(200);
   await page.screenshot({ path: path.join(OUT, 'landmark-2of3.png') });
-  await page.evaluate(() => window.__game.debug.setPlayer(72.0, 30.9, 4.4));
+  await page.evaluate(() => {
+    const g = window.__game;
+    const d = g.debug.defs().landmark_light;
+    g.debug.setPlayer(d.x, d.z, 4.4);
+  });
   await waitFor(page, () => window.__game.appPhase === 'result', null, 5000);
   await page.waitForTimeout(520);
   const lmResult = await page.evaluate(() => {
@@ -825,6 +1139,42 @@ async function desktopFlow() {
   await page.click('#btn-result-home');
   await waitFor(page, () => window.__game.appPhase === 'menu');
 
+  // race loss path keeps records intact
+  await page.click('[data-mode="race"]');
+  await page.waitForTimeout(120);
+  await page.click('#btn-start');
+  await waitFor(page, () => window.__game.appPhase === 'playing');
+  await page.waitForTimeout(320);
+  await page.evaluate(() => {
+    const g = window.__game;
+    g.debug.setHole('player', { score: 100, r: 1.0 });
+    g.debug.setHole('ai_pink', { score: 5000, alive: false, respawnAt: 900, x: 61, z: 42 });
+    g.debug.setHole('ai_mint', { score: 50, alive: false, respawnAt: 900, x: 61, z: 40 });
+    g.debug.setHole('ai_grape', { score: 20, alive: false, respawnAt: 900, x: 61, z: -42 });
+    g.debug.setTimeLeft(0.8);
+  });
+  await waitFor(page, () => window.__game.appPhase === 'result', null, 5000);
+  await page.waitForTimeout(480);
+  const raceLose = await page.evaluate(() => {
+    const g = window.__game;
+    const res = g.sim.state.result;
+    return {
+      title: document.getElementById('result-title').textContent,
+      eyebrow: document.getElementById('result-eyebrow').textContent,
+      sub: document.getElementById('result-sub').textContent,
+      newBestHidden: document.getElementById('result-newbest').classList.contains('is-hidden'),
+      panelLose: document.getElementById('result-panel').classList.contains('is-lose'),
+      outcome: res.outcome, rank: res.playerRank,
+      wins: g.records.race.wins, best: g.records.race.best,
+      championRowMe: document.querySelector('#result-ranking .res-row[data-rank="1"]')?.classList.contains('is-me'),
+    };
+  });
+  ok(raceLose.outcome === 'lose' && raceLose.rank === 2 && raceLose.title === '第 2 名' && raceLose.eyebrow === '争霸赛 · 120 秒' && raceLose.sub.includes('冠军 桃桃') && raceLose.sub.includes('还差'), 'race loss shows placement and gap to the champion', raceLose);
+  ok(raceLose.panelLose && raceLose.newBestHidden && raceLose.wins === 1 && raceLose.best === raceResult.score && raceLose.championRowMe === false, 'race loss keeps champion record and prior best untouched', raceLose);
+  await page.screenshot({ path: path.join(OUT, 'result-race-lose.png') });
+  await page.click('#btn-result-home');
+  await waitFor(page, () => window.__game.appPhase === 'menu');
+
   // ---- keyboard shortcuts: P / Escape / M --------------------------------
   console.log('\n[desktop] keyboard shortcuts');
   await page.click('[data-mode="race"]');
@@ -841,6 +1191,25 @@ async function desktopFlow() {
   ok(mutedNext !== mutedNow, 'M toggles mute');
   if (mutedNext) await page.keyboard.press('KeyM');
 
+  // live window resize keeps canvas, camera aspect and HUD in sync
+  await page.setViewportSize({ width: 1024, height: 700 });
+  await page.waitForTimeout(320);
+  const resizedA = await page.evaluate(() => {
+    const c = document.getElementById('game').getBoundingClientRect();
+    const g = window.__game.renderer;
+    const cards = [...document.querySelectorAll('.score-card, .growth-card, .timer-wrap, .leaderboard')].map((el) => { const r = el.getBoundingClientRect(); return { l: r.left, t: r.top, r: r.right, b: r.bottom }; });
+    return { cw: c.width, ch: c.height, aspect: g.camera.aspect, cards, vw: window.innerWidth, vh: window.innerHeight, scrollW: document.documentElement.scrollWidth };
+  });
+  ok(resizedA.cw === 1024 && resizedA.ch === 700 && Math.abs(resizedA.aspect - 1024 / 700) < 0.01, 'window resize updates canvas and camera aspect', resizedA);
+  ok(resizedA.scrollW <= 1024 && resizedA.cards.every((c) => c.l >= 0 && c.r <= 1025 && c.t >= 0 && c.b <= 701), 'HUD reflows inside the resized viewport');
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.waitForTimeout(300);
+  const resizedB = await page.evaluate(() => {
+    const c = document.getElementById('game').getBoundingClientRect();
+    return { cw: c.width, ch: c.height, aspect: window.__game.renderer.camera.aspect };
+  });
+  ok(resizedB.cw === 1440 && resizedB.ch === 900 && Math.abs(resizedB.aspect - 1.6) < 0.01, 'resizing back restores the desktop canvas');
+
   await page.waitForTimeout(200);
   ok(errors.length === 0, 'desktop session has no console errors or page exceptions', errors.slice(0, 10));
   await context.close();
@@ -856,6 +1225,7 @@ async function rulesFlow() {
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', (err) => errors.push(err.message));
+  page.on('console', (msg) => { if (msg.type() === 'error') errors.push(msg.text()); });
   await page.goto(URL, { waitUntil: 'networkidle' });
   await waitFor(page, () => window.__game?.appPhase === 'menu');
   await page.waitForTimeout(500);
@@ -863,42 +1233,61 @@ async function rulesFlow() {
   const report = await page.evaluate(() => {
     const g = window.__game;
     const sim = g.sim;
-    const defs = g.debug.defs();
     const DT = 1 / 60;
     const out = {};
-
+    const SEEDS = [1, 2, 3].map((i) => ((0x51a7c0de + Math.imul(i, 0x9e3779b1)) >>> 0));
+    const PIN_SEED = 0x51a7c0de >>> 0;
+    const PIN_RNG = 0x13572468;
+    const resetPinned = (mode = 'race') => {
+      sim.reset(mode, 'playing', { mapSeed: PIN_SEED, rngSeed: PIN_RNG });
+      return g.debug.defs();
+    };
     const distance = (a, b) => Math.hypot(a.x - b.x, a.z - b.z);
     const hole = (id) => sim.state.holes.find((h) => h.id === id);
     const deactivateAll = () => { for (const st of Object.values(sim.state.entities)) st.active = false; };
-    const zeroAll = () => { for (const h of sim.state.holes) { h.vx = 0; h.vz = 0; if (h.ai) { h.ai.targetId = null; h.ai.chaseId = null; h.ai.threatId = null; h.ai.thinkAt = 0; } } };
+    const zeroAll = () => { for (const h of sim.state.holes) { h.vx = 0; h.vz = 0; if (h.ai) { h.ai.targetId = null; h.ai.chaseId = null; h.ai.threatId = null; h.ai.pickupId = null; h.ai.thinkAt = 0; } } };
+    const neutralizeHoles = () => {
+      for (const h of sim.state.holes) {
+        if (h.isHuman) continue;
+        Object.assign(h, { alive: false, respawnAt: 999, vx: 0, vz: 0, shieldUntil: 0 });
+        if (h.ai) { h.ai.targetId = null; h.ai.chaseId = null; h.ai.threatId = null; h.ai.pickupId = null; h.ai.thinkAt = 999; }
+      }
+    };
 
-    // --- 1. independent AI foraging over a passive 120s race -----------------
-    sim.reset('race', 'playing');
+    // --- 1. independent AI foraging over a passive fixed-seed 120s race -------
+    sim.reset('race', 'playing', { mapSeed: SEEDS[0], rngSeed: 0x2468ace });
     const aiEat10 = { ai_pink: 0, ai_mint: 0, ai_grape: 0 };
-    const aiScores = [];
+    const aiSecondHalf = { ai_pink: 0, ai_mint: 0, ai_grape: 0 };
     let snap10 = null;
     for (let i = 0; i < 120 * 60 && sim.state.phase !== 'ended'; i++) {
       const ev = sim.step(DT, {});
-      if (sim.state.now <= 10.5) {
-        for (const e of ev) if (e.type === 'eat' && e.holeId !== 'player') aiEat10[e.holeId] += 1;
+      for (const e of ev) {
+        if (e.type === 'eat' && e.holeId !== 'player') {
+          if (sim.state.now <= 10.5) aiEat10[e.holeId] += 1;
+          if (sim.state.now >= 60) aiSecondHalf[e.holeId] += 1;
+        }
       }
       if (!snap10 && sim.state.now >= 10) snap10 = sim.state.holes.filter((h) => !h.isHuman).map((h) => ({ id: h.id, r: +h.r.toFixed(2), score: h.score, eaten: h.eaten }));
-      for (const e of ev) if (e.type === 'roundEnd') aiScores.push(sim.state.holes.filter((h) => !h.isHuman).map((h) => ({ id: h.id, r: +h.r.toFixed(2), score: h.score, eaten: h.eaten, alive: h.alive })));
     }
     out.ai = {
-      eat10: aiEat10, snap10, end: sim.state.holes.filter((h) => !h.isHuman).map((h) => ({ id: h.id, r: +h.r.toFixed(2), score: h.score, eaten: h.eaten, alive: h.alive })),
-      ended: sim.state.phase === 'ended', elapsed: sim.state.now, ranking: sim.state.result?.ranking?.map((r) => ({ id: r.holeId, score: r.score })),
+      seed: sim.state.mapSeed,
+      eat10: aiEat10,
+      secondHalf: aiSecondHalf,
+      snap10,
+      end: sim.state.holes.filter((h) => !h.isHuman).map((h) => ({ id: h.id, r: +h.r.toFixed(2), score: h.score, eaten: h.eaten, alive: h.alive })),
+      ended: sim.state.phase === 'ended', elapsed: sim.state.now,
+      ranking: sim.state.result?.ranking?.map((r) => ({ id: r.holeId, score: r.score })),
+      result: sim.state.result ? { outcome: sim.state.result.outcome, rank: sim.state.result.playerRank, score: sim.state.result.playerScore } : null,
     };
 
-    // --- 2. flee from a bigger hole, chase a smaller hole, penalties --------
-    sim.reset('race', 'playing');
+    // --- 2. flee from a bigger hole, hunt a smaller hole, death penalty/respawn
+    resetPinned();
     deactivateAll();
     zeroAll();
+    neutralizeHoles();
     Object.assign(hole('player'), { x: -20, z: 20, vx: 0, vz: 0, r: 4.8, alive: true, respawnAt: 0, shieldUntil: 0, score: 0, combo: 0, comboUntil: 0, magnetUntil: 0, boostUntil: 0, doubleUntil: 0 });
     Object.assign(hole('ai_mint'), { x: -12, z: 20, vx: 0, vz: 0, r: 1.0, alive: true, respawnAt: 0, shieldUntil: 0, score: 0 });
-    Object.assign(hole('ai_pink'), { x: 55, z: 42, vx: 0, vz: 0, r: 0.92, alive: true, respawnAt: 0, shieldUntil: 0, score: 0 });
-    Object.assign(hole('ai_grape'), { x: 55, z: -42, vx: 0, vz: 0, r: 0.92, alive: true, respawnAt: 0, shieldUntil: 0, score: 0 });
-    for (const id of ['ai_pink', 'ai_grape']) { const h = hole(id); h.ai.thinkAt = 999; h.ai.wanderX = h.x; h.ai.wanderZ = h.z; }
+    hole('ai_mint').ai.thinkAt = 0;
     const mintStartDist = distance(hole('ai_mint'), hole('player'));
     let fleeEvents = 0;
     for (let i = 0; i < 90; i++) {
@@ -906,14 +1295,14 @@ async function rulesFlow() {
     }
     out.flee = { start: +mintStartDist.toFixed(2), end: +distance(hole('ai_mint'), hole('player')).toFixed(2), mintAlive: hole('ai_mint').alive, events: fleeEvents, mintR: +hole('ai_mint').r.toFixed(2) };
 
-    // fresh state for chase
-    sim.reset('race', 'playing');
+    // chase: a clearly bigger AI hunts the smaller stationary player
+    resetPinned();
     deactivateAll();
     zeroAll();
+    neutralizeHoles();
     Object.assign(hole('player'), { x: -20, z: 20, vx: 0, vz: 0, r: 2.0, alive: true, respawnAt: 0, shieldUntil: 0, score: 1000, combo: 0, comboUntil: 0, magnetUntil: 0, boostUntil: 0, doubleUntil: 0 });
-    Object.assign(hole('ai_pink'), { x: -13, z: 20, vx: 0, vz: 0, r: 3.0, alive: true, respawnAt: 0, shieldUntil: 0, score: 200 });
-    Object.assign(hole('ai_mint'), { x: 55, z: 42, vx: 0, vz: 0, r: 0.92, alive: false, respawnAt: 999, shieldUntil: 0, score: 0 });
-    Object.assign(hole('ai_grape'), { x: 55, z: -42, vx: 0, vz: 0, r: 0.92, alive: false, respawnAt: 999, shieldUntil: 0, score: 0 });
+    Object.assign(hole('ai_pink'), { x: -13, z: 20, vx: 0, vz: 0, r: 3.4, alive: true, respawnAt: 0, shieldUntil: 0, score: 200 });
+    hole('ai_pink').ai.thinkAt = 0;
     const chaseEvents = [];
     let chaseKilled = false;
     for (let i = 0; i < 150 && !chaseKilled; i++) {
@@ -929,19 +1318,17 @@ async function rulesFlow() {
       }
     }
     const afterKill = hole('player');
-    const deadState = { alive: afterKill.alive, score: afterKill.score, r: +afterKill.r.toFixed(2), respawnAt: +afterKill.respawnAt.toFixed(2), killer: hole('ai_pink').ai ? hole('ai_pink').ai.chaseId : null };
-    // step forward until respawn event
+    const deadState = { alive: afterKill.alive, score: afterKill.score, r: +afterKill.r.toFixed(2), respawnAt: +afterKill.respawnAt.toFixed(2) };
     const respawnEvents = [];
-    for (let i = 0; i < 200 && !respawnEvents.some((e) => e.type === 'playerRespawn'); i++) {
+    for (let i = 0; i < 220 && !respawnEvents.some((e) => e.type === 'playerRespawn'); i++) {
       for (const e of sim.step(DT, {})) {
         if (['playerRespawn', 'holeRespawn', 'holeEat', 'playerDeath'].includes(e.type)) {
           respawnEvents.push({ type: e.type, ...(e.type === 'playerRespawn' ? { r: +e.r.toFixed(2), shieldLeft: +(e.shieldUntil - sim.state.now).toFixed(2) } : {}) });
-          if (e.type === 'holeEat' && e.victimWasHuman) chaseEvents.push({ type: e.type, eater: e.eaterId, victim: e.victimId, points: e.points, victimWasHuman: e.victimWasHuman, t: +sim.state.now.toFixed(2) });
         }
       }
     }
     const respawned = hole('player');
-    out.chase = { chaseEvents, deadState, respawnEvents, respawned: { alive: respawned.alive, score: respawned.score, r: +respawned.r.toFixed(2), shieldLeft: +(respawned.shieldUntil - sim.state.now).toFixed(2) } };
+    out.chase = { chaseEvents, deadState, respawnEvents, respawned: { alive: respawned.alive, score: respawned.score, r: +respawned.r.toFixed(2), shieldLeft: +(respawned.shieldUntil - sim.state.now).toFixed(2), t: +respawned.respawnAt.toFixed(2) } };
 
     // shield protection: big hole parked on top of shielded player must not eat it
     Object.assign(hole('player'), { x: -20, z: 20, r: 1.2, alive: true, shieldUntil: sim.state.now + 3, vx: 0, vz: 0, respawnAt: 0 });
@@ -951,19 +1338,20 @@ async function rulesFlow() {
     for (let i = 0; i < 36; i++) for (const e of sim.step(DT, {})) if (e.type === 'playerDeath' || (e.type === 'holeEat' && e.victimWasHuman)) shieldDeaths += 1;
     out.shield = { deaths: shieldDeaths, playerAlive: hole('player').alive, separation: +distance(hole('player'), hole('ai_pink')).toFixed(2) };
 
-    // --- 3. player eats AI: score, growth, AI penalty, delayed shielded respawn
-    sim.reset('race', 'playing');
+    // --- 3. player eats AI: shared base score, growth, AI penalty, shielded respawn
+    resetPinned();
     deactivateAll();
     zeroAll();
+    neutralizeHoles();
     Object.assign(hole('player'), { x: -20, z: 20, vx: 0, vz: 0, r: 4.0, alive: true, respawnAt: 0, shieldUntil: 0, score: 0, combo: 0, comboUntil: 0, magnetUntil: 0, boostUntil: 0, doubleUntil: 0 });
     Object.assign(hole('ai_grape'), { x: -16, z: 20, vx: 0, vz: 0, r: 1.2, alive: true, respawnAt: 0, shieldUntil: 0, score: 1000 });
-    Object.assign(hole('ai_pink'), { x: 55, z: 42, vx: 0, vz: 0, r: 0.92, alive: false, respawnAt: 999, shieldUntil: 0, score: 0 });
-    Object.assign(hole('ai_mint'), { x: 55, z: -42, vx: 0, vz: 0, r: 0.92, alive: false, respawnAt: 999, shieldUntil: 0, score: 0 });
     const pRBefore = hole('player').r;
     const aiEvents = [];
     for (let i = 0; i < 360; i++) {
       for (const e of sim.step(DT, {})) {
-        if (['holeEat', 'holeRespawn', 'playerDeath'].includes(e.type)) aiEvents.push({ type: e.type, eater: e.eaterId, victim: e.victimId, points: e.points, combo: e.combo, t: +sim.state.now.toFixed(2), ...(e.type === 'holeRespawn' ? { holeId: e.holeId, r: +e.r.toFixed(2), shieldLeft: +(e.shieldUntil - sim.state.now).toFixed(2) } : {}) });
+        if (['holeEat', 'holeRespawn', 'playerDeath'].includes(e.type)) {
+          aiEvents.push({ type: e.type, eater: e.eaterId, victim: e.victimId, points: e.points, combo: e.combo, t: +sim.state.now.toFixed(2), ...(e.type === 'holeRespawn' ? { holeId: e.holeId, r: +e.r.toFixed(2), shieldLeft: +(e.shieldUntil - sim.state.now).toFixed(2) } : {}) });
+        }
       }
     }
     out.playerEatsAI = {
@@ -972,7 +1360,9 @@ async function rulesFlow() {
       grape: { alive: hole('ai_grape').alive, r: +hole('ai_grape').r.toFixed(2), score: hole('ai_grape').score, shieldLeft: +(hole('ai_grape').shieldUntil - sim.state.now).toFixed(2) },
     };
 
-    // --- 4. snapshot serialisability & determinism helpers ------------------
+    // --- 4. snapshot serialisability, map seed/version & RNG carrier ----------
+    sim.reset('race', 'playing', { mapSeed: SEEDS[1], rngSeed: 0x777001 });
+    for (let i = 0; i < 300; i++) sim.step(DT, {});
     const snap = sim.getSnapshot();
     const json = JSON.stringify(snap);
     const roundTrip = JSON.parse(json);
@@ -980,201 +1370,201 @@ async function rulesFlow() {
       bytes: json.length,
       holeIds: snap.holes.map((h) => h.id),
       entityCount: snap.entities.length,
+      layoutEntityCount: sim.layout.entityIds.length,
       pickupIds: snap.pickups.map((p) => p.id),
       hasRoundId: typeof snap.roundId === 'string' && snap.roundId.startsWith('local-'),
       mode: roundTrip.mode,
       phase: roundTrip.phase,
       sortKeySample: snap.entities.slice(0, 3).map((e) => e.id),
+      mapSeed: snap.mapSeed,
+      layoutSeed: sim.layout.mapSeed,
+      mapVersion: snap.mapVersion,
+      layoutVersion: sim.layout.version,
+      rngState: snap.rngState >>> 0,
+      lateWarned: snap.lateWarned,
+      lateSpawned: snap.lateSpawned,
     };
 
-    // --- 5. fixed-step greedy bot: feasibility, pacing, building swallows -----
-    function runBot(mode) {
-      sim.reset(mode, 'playing');
-      let targetId = null;
-      let thinkAt = 0;
-      let stuck = 0;
-      let avoidUntil = 0;
-      let avoidX = 0;
-      let avoidZ = 0;
-      let avoidSign = 1;
-      const log = { eats: {}, kills: {}, holeEats: 0, deaths: 0, levelUps: [], pickups: 0, landmarks: [] };
-      let ended = false;
-      let steps = 0;
-      for (let step = 0; step < 7800 && !ended; step++) {
-        steps = step;
-        const s = sim.state;
-        const p = s.holes.find((h) => h.isHuman);
-        const now = s.now;
-        let mx = 0;
-        let mz = 0;
-        if (p.alive) {
-          const valid = (id) => {
-            if (!id) return false;
-            const st = s.entities[id];
-            const def = defs[id];
-            return !!(st && st.active && def && def.size <= p.r * 1.03);
-          };
-          if (now >= thinkAt || !valid(targetId)) {
-            thinkAt = now + 0.22;
-            let bestId = null;
-            let bestVal = -Infinity;
-            for (const id of Object.keys(defs)) {
-              const def = defs[id];
-              const st = s.entities[id];
-              if (!st || !st.active || def.size > p.r * 1.03) continue;
-              if (def.kind === 'gold' && !s.goldRushActive) continue;
-              const d = Math.hypot(st.x - p.x, st.z - p.z);
-              let val;
-              if (mode === 'landmark' && def.kind === 'landmark') val = 1e9 - d;
-              else {
-                val = (def.score + def.size * 20) / (d + 6);
-                if (def.kind === 'landmark') val *= 1.1;
-                if (id === targetId) val *= 1.18;
-                if (d < p.r + 2) val *= 1.6;
-              }
-              if (val > bestVal) { bestVal = val; bestId = id; }
-            }
-            targetId = bestId;
-          }
-          if (now < avoidUntil) { mx = avoidX; mz = avoidZ; }
-          else if (targetId) {
-            const st = s.entities[targetId];
-            const dx = st.x - p.x;
-            const dz = st.z - p.z;
-            const d = Math.hypot(dx, dz) || 1;
-            mx = dx / d;
-            mz = dz / d;
-          }
-          // A competent human backs off when a clearly bigger hole closes in.
-          if (now >= p.shieldUntil) {
-            let threat = null;
-            let threatDist = Infinity;
-            for (const o of s.holes) {
-              if (o === p || !o.alive || o.shieldUntil > now) continue;
-              if (o.r < p.r * 1.12) continue;
-              const d = Math.hypot(o.x - p.x, o.z - p.z);
-              const trigger = 8.0 + o.r * 1.8;
-              if (d < trigger && d < threatDist) { threat = o; threatDist = d; }
-            }
-            if (threat) {
-              const dx = p.x - threat.x;
-              const dz = p.z - threat.z;
-              const dl = Math.hypot(dx, dz) || 1;
-              mx = dx / dl;
-              mz = dz / dl;
-            }
-          }
-        }
-        const events = sim.step(DT, { player: { seq: step + 1, moveX: mx, moveZ: mz } });
-        const p2 = sim.state.holes.find((h) => h.isHuman);
-        if (p2.alive && (mx !== 0 || mz !== 0)) {
-          if (Math.hypot(p2.vx, p2.vz) < 1.2) {
-            stuck += DT;
-            if (stuck > 0.35) {
-              stuck = 0;
-              avoidSign = -avoidSign;
-              const ax = mx * avoidSign * 0.2 - mz * avoidSign;
-              const az = mz * avoidSign * 0.2 + mx * avoidSign;
-              const al = Math.hypot(ax, az) || 1;
-              avoidX = ax / al; avoidZ = az / al;
-              avoidUntil = sim.state.now + 0.7;
-              targetId = null;
-              thinkAt = sim.state.now + 0.05;
-            }
-          } else stuck = Math.max(0, stuck - DT * 1.5);
-        }
-        for (const ev of events) {
-          if (ev.type === 'eat' && ev.holeId === 'player') {
-            log.eats[ev.kind] = (log.eats[ev.kind] || 0) + 1;
-            if (ev.kind === 'landmark') log.landmarks.push({ t: +sim.state.now.toFixed(1), id: ev.entityId });
-          } else if (ev.type === 'eat' && ev.holeId !== 'player') log.kills[ev.kind] = (log.kills[ev.kind] || 0) + 1;
-          else if (ev.type === 'holeEat') log.holeEats += 1;
-          else if (ev.type === 'playerDeath') log.deaths += 1;
-          else if (ev.type === 'pickup') log.pickups += 1;
-          else if (ev.type === 'levelUp') log.levelUps.push({ t: +sim.state.now.toFixed(1), level: ev.level, name: ev.levelName });
-          else if (ev.type === 'roundEnd') ended = true;
-        }
-      }
+    // --- 5. shared multiplier cap (player AND AI use the same formula) --------
+    const runCapProbe = (who) => {
+      resetPinned();
+      deactivateAll();
+      zeroAll();
+      neutralizeHoles();
+      const defs = g.debug.defs();
       const s = sim.state;
-      const p = s.holes.find((h) => h.isHuman);
-      const finite = s.holes.every((h) => [h.x, h.z, h.r, h.score, h.vx, h.vz].every(Number.isFinite)) && Object.values(s.entities).every((e) => Number.isFinite(e.x) && Number.isFinite(e.z));
-      return {
-        mode, ended, phase: s.phase, steps, elapsed: +s.now.toFixed(2),
-        result: s.result ? { outcome: s.result.outcome, reason: s.result.reason, rank: s.result.playerRank, elapsed: +s.result.elapsed.toFixed(2), landmarksEaten: s.result.landmarksEaten, score: s.result.playerScore } : null,
-        player: { r: +p.r.toFixed(2), score: p.score, eaten: p.eaten, alive: p.alive },
-        holes: s.holes.map((h) => ({ id: h.id, r: +h.r.toFixed(2), score: h.score, eaten: h.eaten })),
-        log, finite,
-        remaining: {
-          landmarks: Object.keys(defs).filter((id) => defs[id].kind === 'landmark' && s.entities[id].active).length,
-          house: Object.keys(defs).filter((id) => defs[id].kind === 'house' && s.entities[id].active).length,
-          building: Object.keys(defs).filter((id) => defs[id].kind === 'building' && s.entities[id].active).length,
-          tall: Object.keys(defs).filter((id) => defs[id].kind === 'tall' && s.entities[id].active).length,
-        },
-      };
+      const houseId = Object.keys(defs).find((id) => defs[id].kind === 'house' && defs[id].size === 2.35 && Math.abs(defs[id].x) < 60);
+      const hd = defs[houseId];
+      s.entities[houseId].active = true;
+      s.entities[houseId].respawnAt = 0;
+      const p = hole('player');
+      Object.assign(p, { x: -57, z: 45, vx: 0, vz: 0, r: 0.92, alive: true, respawnAt: 0, shieldUntil: 0, score: 0 });
+      s.goldRushTriggered = true;
+      s.goldRushActive = true;
+      s.goldRushEndsAt = s.now + 10;
+      const target = who === 'player' ? p : hole('ai_pink');
+      if (who !== 'player') Object.assign(hole('ai_pink'), { x: hd.x, z: hd.z, vx: 0, vz: 0, r: 3.0, alive: true, respawnAt: 0, shieldUntil: 0, score: 0 });
+      Object.assign(target, { combo: 6, comboUntil: s.now + 5, doubleUntil: s.now + 5 });
+      if (who === 'player') Object.assign(p, { x: hd.x, z: hd.z, r: 3.0 });
+      let ev = null;
+      const t0 = s.holes.map((h) => h.score);
+      for (let i = 0; i < 4 && !ev; i++) {
+        for (const e of sim.step(DT, {})) if (e.type === 'eat' && e.entityId === houseId) ev = { holeId: e.holeId, base: e.basePoints, points: e.points, multiplier: e.multiplier, combo: e.combo };
+      }
+      const after = target.score;
+      void t0;
+      // fresh-combo gold-only baseline
+      resetPinned();
+      deactivateAll(); zeroAll(); neutralizeHoles();
+      const hd2 = g.debug.defs()[houseId];
+      const s2 = sim.state;
+      s2.entities[houseId].active = true;
+      s2.entities[houseId].respawnAt = 0;
+      const p2 = hole('player');
+      Object.assign(p2, { x: hd2.x, z: hd2.z, vx: 0, vz: 0, r: 3.0, alive: true, respawnAt: 0, shieldUntil: 0, score: 0, combo: 0, comboUntil: 0, doubleUntil: 0 });
+      s2.goldRushTriggered = true; s2.goldRushActive = true; s2.goldRushEndsAt = s2.now + 10;
+      let baseEv = null;
+      for (let i = 0; i < 4 && !baseEv; i++) for (const e of sim.step(DT, {})) if (e.type === 'eat' && e.entityId === houseId) baseEv = { points: e.points, multiplier: e.multiplier };
+      return { houseId, ev, after, baseEv };
+    };
+    out.cap = { player: runCapProbe('player'), ai: runCapProbe('ai_pink') };
+
+    // --- 6. late-game public objective rules (race only, telegraphed, fair) ----
+    resetPinned();
+    const L0 = sim.layout;
+    const s6 = sim.state;
+    deactivateAll();
+    neutralizeHoles();
+    Object.assign(hole('player'), { x: 0, z: 0, vx: 0, vz: 0, r: 0.92, alive: true, respawnAt: 0, shieldUntil: 0, score: 0, combo: 0, comboUntil: 0, magnetUntil: 0, boostUntil: 0, doubleUntil: 0 });
+    s6.goldRushTriggered = true;
+    s6.goldRushActive = false;
+    s6.now = 83.85;
+    s6.timeLeft = s6.duration - s6.now;
+    const lateEv = [];
+    let activeBefore90 = 0;
+    let activeAt90 = 0;
+    let warnDrops = [];
+    let dropEvDrops = [];
+    for (let i = 0; i < 400; i++) {
+      const evs = sim.step(DT, {});
+      for (const e of evs) {
+        if (e.type === 'lateWarn') { lateEv.push({ type: e.type, t: +sim.state.now.toFixed(2), spawnAt: e.spawnAt, n: e.drops.length }); warnDrops = e.drops; }
+        if (e.type === 'lateDrop') { lateEv.push({ type: e.type, t: +sim.state.now.toFixed(2), n: e.drops.length }); dropEvDrops = e.drops; }
+      }
+      if (sim.state.now < 89.95) activeBefore90 = Math.max(activeBefore90, Object.values(sim.state.entities).filter((e) => e.id.startsWith('cargo_') || e.id.startsWith('drop_')).filter((e) => e.active).length);
+      if (sim.state.now >= 90 && i > 0 && activeAt90 === 0) activeAt90 = Object.values(sim.state.entities).filter((e) => e.id.startsWith('cargo_') || e.id.startsWith('drop_')).filter((e) => e.active).length;
     }
-    out.botRace = runBot('race');
-    out.botLandmark = runBot('landmark');
+    const lateDefs = L0.late.drops.map((d) => ({ ...d, def: L0.entityMap[d.entityId] }));
+    const lateActive = Object.values(sim.state.entities).filter((e) => e.id.startsWith('cargo_') || e.id.startsWith('drop_')).filter((e) => e.active).map((e) => e.id);
+    const minSpawnClearance = Math.min(...lateDefs.map((d) => Math.min(...L0.holes.map((h) => Math.hypot(d.x - h.spawnX, d.z - h.spawnZ)))));
+    // (a) a freshly respawned-size hole (r=1.05) can eat a small drop
+    const dropDef = L0.entityMap[lateDefs.find((d) => d.kind === 'drop').entityId];
+    const cargoDef = L0.entityMap[lateDefs.find((d) => d.kind === 'cargo').entityId];
+    const cargoDef2 = L0.entityMap[lateDefs.filter((d) => d.kind === 'cargo')[1].entityId];
+    Object.assign(hole('player'), { x: dropDef.x, z: dropDef.z, r: 1.05, vx: 0, vz: 0, combo: 0, comboUntil: 0, doubleUntil: 0, score: 0 });
+    let smallDropEv = null;
+    for (let i = 0; i < 4 && !smallDropEv; i++) for (const e of sim.step(DT, {})) if (e.type === 'eat' && e.holeId === 'player') smallDropEv = { kind: e.kind, entityId: e.entityId, base: e.basePoints, points: e.points };
+    // (b) same size cannot eat cargo; a grown hole (r=4.0) can
+    Object.assign(hole('player'), { x: cargoDef.x, z: cargoDef.z, r: 1.05, vx: 0, vz: 0, combo: 0, comboUntil: 0, score: 0 });
+    let smallCargoEv = null;
+    for (let i = 0; i < 4 && !smallCargoEv; i++) for (const e of sim.step(DT, {})) if (e.type === 'eat' && e.entityId === cargoDef.id) smallCargoEv = e;
+    const smallCargoStillActive = sim.state.entities[cargoDef.id].active;
+    Object.assign(hole('player'), { x: cargoDef.x, z: cargoDef.z, r: 4.0, vx: 0, vz: 0, combo: 0, comboUntil: 0, score: 0 });
+    let bigCargoEv = null;
+    for (let i = 0; i < 4 && !bigCargoEv; i++) for (const e of sim.step(DT, {})) if (e.type === 'eat' && e.holeId === 'player' && e.entityId === cargoDef.id) bigCargoEv = { kind: e.kind, base: e.basePoints, points: e.points };
+    // (c) an independent AI walks over and eats a late drop/cargo on its own
+    Object.assign(hole('player'), { x: 0, z: 0, r: 0.92, vx: 0, vz: 0, shieldUntil: sim.state.now + 30 });
+    Object.assign(hole('ai_pink'), { x: cargoDef2.x + 7.5, z: cargoDef2.z + 2.0, r: 4.0, alive: true, respawnAt: 0, shieldUntil: 0, vx: 0, vz: 0, score: 0 });
+    hole('ai_pink').ai.thinkAt = 0;
+    const aiLateEvs = [];
+    for (let i = 0; i < 240 && aiLateEvs.length === 0; i++) {
+      for (const e of sim.step(DT, {})) if (e.type === 'eat' && e.holeId === 'ai_pink' && (e.kind === 'cargo' || e.kind === 'drop')) aiLateEvs.push({ kind: e.kind, entityId: e.entityId, base: e.basePoints, points: e.points, t: +sim.state.now.toFixed(2) });
+    }
+    out.late = {
+      lateEv, warnDrops: warnDrops.length, dropEvDrops: dropEvDrops.length, activeBefore90, activeAt90, lateActiveCount: lateActive.length,
+      warnAt: L0.late.warnAt, spawnAt: L0.late.spawnAt, minSpawnClearance: +minSpawnClearance.toFixed(2),
+      zones: L0.late.zones.length, dropCoordsMatch: dropEvDrops.every((d) => { const f = L0.entityMap[d.entityId]; return f && Math.abs(f.x - d.x) < 1e-6 && Math.abs(f.z - d.z) < 1e-6; }),
+      smallDropEv, smallCargoEv: smallCargoEv ? smallCargoEv.points : null, smallCargoStillActive, bigCargoEv, aiLateEvs,
+    };
+    // (d) landmark mode never spawns the late objective
+    resetPinned('landmark');
+    const s7 = sim.state;
+    for (const st of Object.values(s7.entities)) st.active = false;
+    neutralizeHoles();
+    Object.assign(hole('player'), { x: 0, z: 0, vx: 0, vz: 0, r: 0.92, alive: true, respawnAt: 0, shieldUntil: 0, score: 0 });
+    s7.goldRushTriggered = true;
+    s7.now = 95;
+    s7.timeLeft = s7.duration - s7.now;
+    let landmarkLateEvents = 0;
+    for (let i = 0; i < 90; i++) for (const e of sim.step(DT, {})) if (e.type === 'lateWarn' || e.type === 'lateDrop') landmarkLateEvents += 1;
+    out.late.landmarkLateEvents = landmarkLateEvents;
+    out.late.landmarkCargoActive = Object.values(s7.entities).filter((e) => e.id.startsWith('cargo_') || e.id.startsWith('drop_')).filter((e) => e.active).length;
 
-    // deterministic AI snapshot replay check: same seed → same final scores
-    sim.reset('race', 'playing');
-    const seed = sim.state.rngState;
-    for (let i = 0; i < 300; i++) sim.step(DT, {});
-    const score1 = sim.state.holes.map((h) => h.score).join(',');
-    const state2 = sim.state;
-    // restoring is not a public API yet, but snapshots carry rngState for a server/replay layer.
-    out.deterministicSeed = { seed: seed >>> 0, scoresAfter300: score1, rngAfter: state2.rngState >>> 0, roundId: state2.roundId };
-
+    out.seeds = SEEDS;
     return out;
   });
-  const { ai, flee, chase, shield, playerEatsAI, snapshot, botRace, botLandmark } = report;
 
+  const { ai, flee, chase, shield, playerEatsAI, snapshot, cap, late } = report;
   ok(ai.eat10.ai_pink >= 3 && ai.eat10.ai_mint >= 3 && ai.eat10.ai_grape >= 3, 'all three AI holes forage and eat independently in the first 10s', ai.eat10);
   ok(ai.snap10.every((h) => h.r > 1.0 && h.score > 0), 'every AI is visibly growing by 10s', ai.snap10);
+  ok(ai.secondHalf.ai_pink >= 10 && ai.secondHalf.ai_mint >= 10 && ai.secondHalf.ai_grape >= 10, 'all three AIs keep independently eating in the second half of a passive round', ai.secondHalf);
   ok(ai.ended && Math.abs(ai.elapsed - 120) < 0.05 && ai.ranking.length === 4, 'passive 120s race ends at exactly 120s with 4 ranked holes', { elapsed: ai.elapsed, ranking: ai.ranking });
   ok(ai.end.some((h) => h.r >= 4.0 && h.score >= 5000), 'at least one autonomous AI reaches building-eating scale on its own', ai.end);
   ok(ai.ranking.every((r, i) => i === 0 || ai.ranking[i - 1].score >= r.score), 'final ranking is sorted by score');
+  ok(ai.result && ai.result.outcome === 'lose' && ai.result.rank === 4, 'a passive player reproducibly loses the race (loss path covered)', ai.result);
 
   ok(flee.end > flee.start + 2.2 && flee.mintAlive && flee.events === 0, 'a smaller AI flees from a much bigger hole and survives', flee);
   const eatEv = chase.chaseEvents.find((e) => e.type === 'holeEat');
   const deathEv = chase.chaseEvents.find((e) => e.type === 'playerDeath');
-  ok(!!eatEv && eatEv.eater === 'ai_pink' && eatEv.victim === 'player' && eatEv.victimWasHuman, 'a bigger AI hunts and swallows the smaller player hole', chase.chaseEvents);
-  ok(!!deathEv && deathEv.killer === '桃桃' && Math.round(deathEv.respawnAt * 60) >= 1, 'player death emits a named killer and a respawn timer', deathEv);
-  ok(chase.deadState.alive === false && chase.deadState.score === 800 && Math.abs(chase.deadState.r - 2.0 * 0.68) < 0.03, 'player death applies 20% score loss and radius ×0.68', chase.deadState);
-  ok(chase.respawnEvents.some((e) => e.type === 'playerRespawn') && chase.respawned.alive && chase.respawned.shieldLeft > 3.0, 'player respawns with a fresh protection shield', { events: chase.respawnEvents, respawned: chase.respawned });
+  ok(!!eatEv && eatEv.eater === 'ai_pink' && eatEv.victim === 'player' && eatEv.victimWasHuman, 'a clearly bigger AI hunts and swallows the smaller player hole', chase.chaseEvents);
+  ok(!!deathEv && deathEv.killer === '桃桃' && Math.abs(deathEv.penalty - 120) < 1e-6, 'player death emits a named killer and the 12% score penalty', deathEv);
+  ok(chase.deadState.alive === false && chase.deadState.score === 880 && Math.abs(chase.deadState.r - 2.0 * 0.8) < 0.03, 'player death costs 12% score and radius ×0.8 (1000→880, r 2.0→1.6)', chase.deadState);
+  ok(chase.respawnEvents.some((e) => e.type === 'playerRespawn') && chase.respawned.alive && chase.respawned.shieldLeft > 3.8, 'player respawns after the 2s delay with a fresh 5s protection shield', { events: chase.respawnEvents, respawned: chase.respawned });
   ok(shield.deaths === 0 && shield.playerAlive && shield.separation > 2.6, 'shielded player cannot be swallowed and is kept separate from larger holes', shield);
 
   const peEat = playerEatsAI.events.find((e) => e.type === 'holeEat');
   const peResp = playerEatsAI.events.find((e) => e.type === 'holeRespawn');
-  ok(!!peEat && peEat.eater === 'player' && peEat.victim === 'ai_grape' && peEat.points >= 360, 'player can swallow a smaller AI for bonus points', peEat);
-  ok(playerEatsAI.player.r > playerEatsAI.player.rBefore && playerEatsAI.player.score >= 360, 'eating an AI hole also grows the player', playerEatsAI.player);
-  ok(!!peResp && (peResp.holeId ?? peResp.victim) === 'ai_grape' && peResp.t > 5 && peResp.r > 1.0 && peResp.shieldLeft > 3.0, 'swallowed AI respawns later, smaller and shielded', peResp);
+  ok(!!peEat && peEat.eater === 'player' && peEat.victim === 'ai_grape' && peEat.points === 480, 'player can swallow a smaller AI using the shared base formula (360 + 12% of 1000 = 480)', peEat);
+  ok(playerEatsAI.player.r > playerEatsAI.player.rBefore && playerEatsAI.player.score === 480, 'eating an AI hole also grows the player and pays its points', playerEatsAI.player);
+  ok(!!peResp && (peResp.holeId ?? peResp.victim) === 'ai_grape' && peResp.t > 5 && peResp.r >= 1.1 && peResp.shieldLeft > 3.0, 'swallowed AI respawns later, smaller (min 1.1) and shielded', peResp);
   ok(playerEatsAI.grape.score === 880, 'swallowed AI loses 12% score (1000 → 880)', playerEatsAI.grape);
-  ok(JSON.parse(JSON.stringify(playerEatsAI.grape)).alive === true, 'AI state is plain JSON data');
 
-  ok(snapshot.bytes > 5000 && snapshot.entityCount > 200 && snapshot.holeIds.join(',') === 'player,ai_pink,ai_mint,ai_grape' && snapshot.pickupIds.join(',') === 'pickup_0,pickup_1,pickup_2,pickup_3,pickup_4,pickup_5,pickup_6,pickup_7' && snapshot.hasRoundId && snapshot.mode === 'race' && (snapshot.phase === 'playing' || snapshot.phase === 'ended'), 'getSnapshot() returns a JSON-safe, stable-ID state snapshot', { bytes: snapshot.bytes, entityCount: snapshot.entityCount, holeIds: snapshot.holeIds, hasRoundId: snapshot.hasRoundId });
+  ok(snapshot.bytes > 5000 && snapshot.entityCount === snapshot.layoutEntityCount && snapshot.entityCount > 200 && snapshot.holeIds.join(',') === 'player,ai_pink,ai_mint,ai_grape' && snapshot.pickupIds.join(',') === 'pickup_0,pickup_1,pickup_2,pickup_3,pickup_4,pickup_5,pickup_6,pickup_7' && snapshot.hasRoundId && snapshot.mode === 'race' && (snapshot.phase === 'playing' || snapshot.phase === 'ended'), 'getSnapshot() returns a JSON-safe state snapshot with every layout entity', { bytes: snapshot.bytes, entityCount: snapshot.entityCount, layout: snapshot.layoutEntityCount, holeIds: snapshot.holeIds });
+  ok(snapshot.mapSeed === snapshot.layoutSeed && snapshot.mapVersion === snapshot.layoutVersion && snapshot.rngState !== 0 && snapshot.lateWarned === false && snapshot.lateSpawned === false, 'snapshot carries mapSeed, mapVersion and the independent gameplay RNG state', { mapSeed: snapshot.mapSeed, mapVersion: snapshot.mapVersion, rng: snapshot.rngState });
 
-  // Bot feasibility & pacing
-  const br = botRace;
-  const bl = botLandmark;
-  console.log('  botRace debug:', JSON.stringify({ log: br.log, holes: br.holes, player: br.player, result: br.result }));
-  ok(br.ended && br.phase === 'ended' && Math.abs(br.elapsed - 120) < 0.1 && br.result && br.result.reason === 'timeout' && br.result.rank === 1, 'race bot finishes a full 120s round and wins', { elapsed: br.elapsed, result: br.result, player: br.player });
-  ok(br.log.eats.building >= 3 && (br.log.eats.tall || 0) >= 1, 'greedy but human-speed bot reaches and swallows multiple buildings in one round', br.log.eats);
-  const brLevel4 = br.log.levelUps.find((l) => l.level === 4);
-  const brLevel3 = br.log.levelUps.find((l) => l.level === 3);
-  ok(brLevel3 && brLevel4 && brLevel3.t >= 14 && brLevel4.t >= 22 && brLevel4.t <= 70, 'progression is neither instant nor unreachable (building tier ≈ mid-game, not first 20s)', br.log.levelUps);
-  ok(br.finite, 'no NaN / infinite coordinates or scores after a full round');
-  ok(br.log.deaths <= 3, 'a competent run is not chain-killed by AI', { deaths: br.log.deaths });
+  ok(cap.player.ev && cap.player.ev.multiplier === 4 && cap.player.ev.points === 1040 && cap.ai.ev && cap.ai.ev.multiplier === 4 && cap.ai.ev.points === 1040, 'combo × double × gold is capped at ×4 for BOTH player and AI (260 → 1040)', cap);
+  ok(cap.player.baseEv && cap.player.baseEv.multiplier === 2 && cap.player.baseEv.points === 520, 'a fresh combo during gold rush pays ×2 (260 → 520 on a house)', cap.player.baseEv);
 
-  ok(bl.ended && bl.result && bl.result.outcome === 'win' && bl.result.reason === 'landmarks' && bl.result.landmarksEaten === 3, 'landmark challenge is winnable before the timer by swallowing all three landmarks', { result: bl.result, elapsed: bl.elapsed });
-  ok(bl.elapsed < 100 && bl.log.landmarks.length === 3 && bl.log.landmarks.every((l) => l.t > 20), 'landmark clears happen after a real growth phase, with comfortable time left for humans', { elapsed: bl.elapsed, landmarks: bl.log.landmarks, levels: bl.log.levelUps });
-  const blLevel4 = bl.log.levelUps.find((l) => l.level === 4);
-  ok(blLevel4 && blLevel4.t >= 20 && blLevel4.t <= 70, 'landmark bot reaches city-ruler size in a realistic mid-game window', blLevel4);
-  ok(bl.finite && bl.remaining.landmarks === 0, 'landmark round ends with finite state and zero remaining landmarks');
-  ok(report.deterministicSeed.seed !== 0 && report.deterministicSeed.scoresAfter300.length > 0, 'RNG seed and state are carried inside the JSON-safe state', report.deterministicSeed);
-  if (errors.length) ok(false, 'rule page has no page exceptions', errors);
-  console.log('  botRace summary:', JSON.stringify({ levels: br.log.levelUps, eats: br.log.eats, score: br.player.score, holes: br.holes }));
-  console.log('  botLandmark summary:', JSON.stringify({ levels: bl.log.levelUps, landmarks: bl.log.landmarks, elapsed: bl.elapsed, score: bl.player.score }));
-  console.log('  AI passive 120s:', JSON.stringify(ai.end));
+  const warnEv = late.lateEv.find((e) => e.type === 'lateWarn');
+  const dropEv = late.lateEv.find((e) => e.type === 'lateDrop');
+  ok(!!warnEv && !!dropEv && Math.abs(warnEv.t - 84) < 0.15 && Math.abs(warnEv.spawnAt - late.spawnAt) < 1e-6 && Math.abs(dropEv.t - 90) < 0.15, 'race telegraphs the late drop at 84s and lands it at 90s', late.lateEv);
+  ok(late.warnDrops === 9 && late.dropEvDrops === 9 && late.dropCoordsMatch && late.activeBefore90 === 0 && late.activeAt90 === 9 && late.lateActiveCount === 9, '9 late drops (3 cargo + 6 small) stay hidden before 90s, then appear at their generated positions', late);
+  ok(late.zones === 3 && late.minSpawnClearance >= 2.5, 'late drops land in three zones away from every hole spawn (never under a fresh spawn)', { zones: late.zones, clearance: late.minSpawnClearance });
+  ok(late.smallDropEv && late.smallDropEv.kind === 'drop' && late.smallDropEv.base === 160 && late.smallDropEv.points === 160, 'a freshly respawned-size hole (r=1.05) can swallow a small drop for 160', late.smallDropEv);
+  ok(late.smallCargoEv === null && late.smallCargoStillActive === true && late.bigCargoEv && late.bigCargoEv.kind === 'cargo' && late.bigCargoEv.base === 900 && late.bigCargoEv.points === 900, 'freight cargo (size 3.05) resists a small hole but is swallowed by a grown hole for 900', late);
+  ok(late.aiLateEvs.length >= 1 && late.aiLateEvs[0].points >= 160, 'an autonomous AI walks over and competes for the late public objective', late.aiLateEvs);
+  ok(late.landmarkLateEvents === 0 && late.landmarkCargoActive === 0, 'landmark mode never triggers the race-only late drop', late);
+
+  // --- 7. scripted walk styles: not every round is a guaranteed win ---------
+  const raceWin = await page.evaluate(runScriptInPage, { mode: 'race', mapSeed: 4024384143, strategy: 'value' });
+  const raceLoss = await page.evaluate(runScriptInPage, { mode: 'race', mapSeed: 4024384143, strategy: 'nearest' });
+  const lmWin = await page.evaluate(runScriptInPage, { mode: 'landmark', mapSeed: 4024384143, strategy: 'value' });
+  const lmLoss = await page.evaluate(runScriptInPage, { mode: 'landmark', mapSeed: 2144502216, strategy: 'nearest' });
+  ok(raceWin.ended && raceWin.finite && raceWin.won && raceWin.finalRank === 1, 'value script wins a reproducible race seed (seed 4024384143)', { rank: raceWin.finalRank, score: raceWin.playerScore, ai: raceWin.topAIScore });
+  ok(raceWin.houseAt !== null && raceWin.houseAt >= 15 && raceWin.houseAt <= 45 && raceWin.levelTimes['4'] !== null && raceWin.levelTimes['4'] >= 30 && raceWin.levelTimes['4'] <= 95, 'skilled script reaches its first house and top tier inside the intended broad windows', { houseAt: raceWin.houseAt, lv4: raceWin.levelTimes['4'], buildingAt: raceWin.buildingAt });
+  ok(raceWin.eats.building + raceWin.eats.tall >= 3 && raceWin.pickupsBy.player >= 1, 'skilled script actually swallows buildings and picks up at least one power-up', raceWin.eats);
+  ok(raceLoss.ended && raceLoss.finite && !raceLoss.won && raceLoss.finalRank > 1 && raceLoss.margin < 0, 'nearest-only script reproducibly loses the same seed while still playing a full round (loss path covered)', { rank: raceLoss.finalRank, score: raceLoss.playerScore, ai: raceLoss.topAIScore, margin: raceLoss.margin });
+  ok(raceLoss.eats.house + raceLoss.eats.building + raceLoss.eats.tall >= 3 && raceLoss.playerR >= 2.3, 'the losing script still grows and eats buildings (not an idle/no-op loss)', { eats: raceLoss.eats, r: raceLoss.playerR });
+  ok(lmWin.ended && lmWin.finite && lmWin.won && lmWin.result && lmWin.result.reason === 'landmarks' && lmWin.eats.landmark === 3 && lmWin.elapsed < 110, 'value script clears all 3 landmarks on a reproducible seed', { elapsed: lmWin.elapsed, landmarks: lmWin.eats.landmark });
+  ok(lmWin.levelTimes['4'] !== null && lmWin.houseAt !== null, 'landmark win comes after real growth (house + top tier reached)', { houseAt: lmWin.houseAt, lv4: lmWin.levelTimes['4'] });
+  ok(lmLoss.ended && lmLoss.finite && !lmLoss.won && lmLoss.result && lmLoss.result.reason === 'timeout' && (lmLoss.eats.landmark || 0) < 3, 'landmark mode keeps a reproducible timeout loss (nearest-only script on seed 2144502216)', { elapsed: lmLoss.elapsed, landmarks: lmLoss.eats.landmark || 0, rank: lmLoss.finalRank });
+  // late-event data on the scripted race run
+  ok(raceWin.rank90 === 1 && raceWin.finalRank === 1, 'value script is already leading at the 90s late-event check', { rank90: raceWin.rank90 });
+  ok(raceWin.latePlayerCargo + raceWin.latePlayerDrop >= 1 && raceWin.lateAiCargo + raceWin.lateAiDrop >= 1, 'both the script and the AIs actually contest the late drops in live play', { playerCargo: raceWin.latePlayerCargo, playerDrop: raceWin.latePlayerDrop, aiCargo: raceWin.lateAiCargo, aiDrop: raceWin.lateAiDrop });
+
+  if (errors.length) ok(false, 'rule page has no page exceptions', errors.slice(0, 6));
+  console.log('  race script:', JSON.stringify({ value: { win: raceWin.won, score: raceWin.playerScore, ai: raceWin.topAIScore, houseAt: raceWin.houseAt, lv4: raceWin.levelTimes['4'], late: [raceWin.latePlayerCargo, raceWin.latePlayerDrop, raceWin.lateAiCargo, raceWin.lateAiDrop] }, nearest: { win: raceLoss.won, rank: raceLoss.finalRank, score: raceLoss.playerScore, ai: raceLoss.topAIScore, houseAt: raceLoss.houseAt, lv4: raceLoss.levelTimes['4'] } }));
+  console.log('  landmark script:', JSON.stringify({ value: { win: lmWin.won, elapsed: lmWin.elapsed, lv4: lmWin.levelTimes['4'] }, nearest: { win: lmLoss.won, elapsed: lmLoss.elapsed, landmarks: lmLoss.eats.landmark || 0 } }));
   await context.close();
 }
 
@@ -1206,6 +1596,7 @@ async function mobileFlow() {
       scroll: [document.documentElement.scrollWidth, document.documentElement.scrollHeight],
       brand: rect('.menu-brand'), title: rect('.title'), modes: rect('.mode-switch'), actions: rect('.menu-actions'), record: rect('.menu-record'), hint: rect('.menu-hint'),
       hintTouchDisplay: getComputedStyle(hintTouch).display, hintDeskDisplay: getComputedStyle(hintDesk).display,
+      isTouch: document.getElementById('app').classList.contains('is-touch'),
       start: rect('#btn-start'),
       canvas: rect('#game'),
       fpsHint: document.querySelector('.lb-mini') ? getComputedStyle(document.querySelector('.lb-mini')).display : null,
@@ -1213,7 +1604,7 @@ async function mobileFlow() {
   });
   ok(menu.inner[0] === 390 && menu.inner[1] === 844, 'mobile viewport matches 390×844');
   ok(menu.scroll[0] <= 390, 'mobile menu has no horizontal overflow', menu.scroll);
-  ok(menu.hintTouchDisplay !== 'none' && menu.hintDeskDisplay === 'none', 'mobile menu shows the touch hint instead of WASD');
+  ok(menu.isTouch && menu.hintTouchDisplay !== 'none' && menu.hintDeskDisplay === 'none', 'mobile menu shows the touch hint instead of WASD');
   for (const key of ['brand', 'title', 'modes', 'actions', 'record', 'hint', 'start']) {
     const r = menu[key];
     ok(r && r.x >= -1 && r.right <= 391 && r.bottom <= 844 && r.y >= 0, `mobile menu ${key} stays inside the viewport`, r);
@@ -1234,6 +1625,8 @@ async function mobileFlow() {
       scroll: [document.documentElement.scrollWidth, window.innerWidth],
       timerText: q('#hud-timer').textContent, levelText: q('#hud-level').textContent,
       powerups: rect('#powerups'),
+      toast: rect('#toast'),
+      toastVisible: !q('#toast').classList.contains('is-hidden'),
       startVisible: !q('#screen-menu').classList.contains('is-hidden'),
     };
   });
@@ -1245,13 +1638,18 @@ async function mobileFlow() {
   }
   ok(hud.score.right <= hud.timer.x + 0.5 && hud.timer.right <= hud.lb.x + 0.5, 'score, timer and rank columns do not overlap in portrait', { score: hud.score.right, timer: [hud.timer.x, hud.timer.right], lb: hud.lb.x });
   ok(hud.growth.bottom < 170 && hud.timer.bottom < 150, 'top HUD stays compact above the playfield', { growthBottom: hud.growth.bottom, timerBottom: hud.timer.bottom });
+  // Portrait toast must sit below the stacked score + growth cards so it never hides "下一阶".
+  const toastOverlap = hud.toastVisible && hud.toast.y < hud.growth.bottom && hud.toast.x < hud.growth.right && hud.toast.right > hud.growth.x;
+  ok(hud.toastVisible && !toastOverlap && hud.toast.bottom <= 220, 'portrait opening toast clears the growth card instead of covering 下一阶', { toast: hud.toast, growth: hud.growth, timer: hud.timer });
   await page.screenshot({ path: path.join(OUT, 'play-mobile.png') });
 
   // real touch drag through CDP
   const cdp = await context.newCDPSession(page);
   async function touchDrag(start, end, holdMs = 360) {
     await page.evaluate(() => {
-      window.__game.debug.setPlayer(0, 0, 0.92);
+      // Use a car-sized hole so passing traffic cannot bump the hole mid-drag;
+      // this check only verifies the touch → screen-axis steering mapping.
+      window.__game.debug.setPlayer(0, 0, 2.2);
       window.__game.debug.setHole('player', { vx: 0, vz: 0 });
     });
     await page.waitForTimeout(110);
@@ -1372,9 +1770,16 @@ async function landscapeFlow() {
     const content = document.querySelector('.menu-content').getBoundingClientRect();
     const items = {}; const add = (name, sel) => { const r = document.querySelector(sel).getBoundingClientRect(); items[name] = { x: r.x, y: r.y, w: r.width, h: r.height, right: r.right, bottom: r.bottom }; };
     add('brand', '.menu-brand'); add('title', '.title'); add('modes', '.mode-switch'); add('actions', '.menu-actions'); add('record', '.menu-record'); add('hint', '.menu-hint');
-    return { content: { x: content.x, y: content.y, right: content.right, bottom: content.bottom }, items, vw: window.innerWidth, vh: window.innerHeight, scrollW: document.documentElement.scrollWidth };
+    return {
+      content: { x: content.x, y: content.y, right: content.right, bottom: content.bottom },
+      items, vw: window.innerWidth, vh: window.innerHeight, scrollW: document.documentElement.scrollWidth,
+      isTouch: document.getElementById('app').classList.contains('is-touch'),
+      hintTouchDisplay: getComputedStyle(document.querySelector('.hint-touch')).display,
+      hintDeskDisplay: getComputedStyle(document.querySelector('.hint-desktop')).display,
+    };
   });
   ok(menu.scrollW <= 844, 'landscape menu has no horizontal overflow');
+  ok(menu.isTouch && menu.hintTouchDisplay !== 'none' && menu.hintDeskDisplay === 'none', 'landscape touch devices see the drag hint instead of irrelevant WASD keys', { touch: menu.isTouch, touchHint: menu.hintTouchDisplay, deskHint: menu.hintDeskDisplay });
   for (const key of ['brand', 'title', 'modes', 'actions', 'record', 'hint']) {
     const r = menu.items[key];
     ok(r.x >= 0 && r.right <= 844 && r.y >= 0 && r.bottom <= 390, `landscape menu ${key} fits the short viewport`, r);
@@ -1388,6 +1793,8 @@ async function landscapeFlow() {
     return { score: rect('.score-card'), growth: rect('.growth-card'), timer: rect('.timer-wrap'), actions: rect('.top-actions'), lb: rect('.leaderboard'), powerups: rect('#powerups'), vw: window.innerWidth, vh: window.innerHeight };
   });
   ok(hud.score.right < hud.timer.x && hud.timer.right < hud.actions.x && hud.score.bottom <= 390 && hud.timer.bottom <= 390, 'landscape HUD top row fits without overlaps', hud);
+  const hudHintLandscape = await page.evaluate(() => getComputedStyle(document.querySelector('.hud-hint')).display);
+  ok(hudHintLandscape === 'none', 'touch landscape hides the desktop control hint', hudHintLandscape);
   await page.screenshot({ path: path.join(OUT, 'play-landscape.png') });
   ok(errors.length === 0, 'landscape session has no page exceptions', errors);
   await context.close();

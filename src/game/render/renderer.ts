@@ -1,20 +1,21 @@
 import * as THREE from 'three';
 import type {
   EntityDef,
+  MapLayout,
   PickupType,
   SimEvent,
   SimState,
 } from '../sim/types';
-import { ENTITY_DEFS, PICKUP_DEFS } from '../sim/layout';
 import { surfaceY } from '../sim/layout';
 import { createBaseWorld, type BaseWorldHandle } from './baseWorld';
 import { createEntityView } from './entityViews';
 import { FxSystem } from './fx';
-import { GHOST_MAT, VERTEX_MAT } from './geom';
+import { GHOST_MAT, VERTEX_MAT, makeSprite } from './geom';
+import { landmarkLabelTexture } from './textures';
 import { HoleView } from './holeView';
+import { holeEatShakeAmount, isOnlineRound, localHoleIdOf } from './holeEatFeedback';
 import { PICKUP_COLORS, PickupView } from './pickupView';
 import type { EntityView } from './viewKit';
-import { HOLE_DEFS } from '../sim/layout';
 
 export type RenderQuality = 'high' | 'medium' | 'low';
 
@@ -121,6 +122,12 @@ export class GameRenderer {
   readonly camera: THREE.PerspectiveCamera;
 
   private readonly baseWorld: BaseWorldHandle;
+  private layout: MapLayout | null = null;
+  private lateMarkerGroup: THREE.Group | null = null;
+  private readonly lateMarkerPulse: THREE.Mesh[] = [];
+  private onlineGoldGroup: THREE.Group | null = null;
+  private readonly onlineGoldPulse: THREE.Mesh[] = [];
+  private onlineGoldKey = '';
   private readonly fx: FxSystem;
   private readonly objectsLayer = new THREE.Group();
   private readonly holesLayer = new THREE.Group();
@@ -205,13 +212,8 @@ export class GameRenderer {
     this.scene.add(this.fx.group);
     this.holesLayer.name = 'holes';
     this.scene.add(this.holesLayer);
-
-    for (const def of HOLE_DEFS) {
-      const hv = new HoleView(def);
-      this.holeViews.set(def.id, hv);
-      this.holesLayer.add(hv.container);
-      hv.setHidden(true);
-    }
+    // Hole views are created per round from the active SimState (single-player 4 holes,
+    // online 2–8 seats with server-assigned ids, names, colors and self highlight).
   }
 
   setQuality(q: RenderQuality): void {
@@ -246,8 +248,21 @@ export class GameRenderer {
     this.fx.setPointScale(scale);
   }
 
-  /** Rebuilds all round-owned views from stable entity IDs. */
-  loadRound(state: SimState): void {
+  /** Bind the round's city layout (rebuilds the theme/pad layer of the base world when it changes). */
+  setLayout(layout: MapLayout): void {
+    if (this.layout === layout) return;
+    this.layout = layout;
+    this.baseWorld.applyLayout(layout);
+  }
+
+  /** Rebuilds all round-owned views from stable entity IDs of the current layout. */
+  loadRound(state: SimState, layout?: MapLayout): void {
+    if (layout) {
+      this.layout = layout;
+      this.baseWorld.applyLayout(layout);
+    }
+    const L = this.layout;
+    if (!L) return;
     this.disposeRoundObjects();
     this.fx.clear();
     this.views.clear();
@@ -255,6 +270,8 @@ export class GameRenderer {
     this.pickupViews.clear();
     this.landmarkViews.length = 0;
     this.landingMarkers.length = 0;
+    this.lateMarkerPulse.length = 0;
+    this.lateMarkerGroup = null;
     this.occluderBoxes = [];
     this.occludedUntil.clear();
     this.holeAnims.clear();
@@ -264,7 +281,7 @@ export class GameRenderer {
     this.shake = 0;
     this.occlCheckAt = 0;
 
-    for (const def of ENTITY_DEFS) {
+    for (const def of L.entities) {
       const view = createEntityView(def);
       this.views.set(def.id, view);
       this.objectsLayer.add(view.group);
@@ -297,25 +314,156 @@ export class GameRenderer {
           maxZ: def.z + d / 2 + 0.25,
         });
       }
-      view.update?.(0, 0);
+      view.resetVisual?.();
+      view.update?.(0, 0, st, state);
     }
 
-    for (const pdef of PICKUP_DEFS) {
+    for (const pdef of L.pickups) {
       const pv = new PickupView(pdef);
       this.pickupViews.set(pdef.id, pv);
       this.objectsLayer.add(pv.group);
       pv.sync(state.pickups[pdef.id].active, 0);
     }
 
-    // Holes are persistent views; reset them for this round.
+    // Telegraphed late-game drop markers (world beacons shown before landing).
+    const mg = new THREE.Group();
+    mg.name = 'late-drop-markers';
+    mg.visible = false;
+    for (const d of L.late.drops) {
+      const isCargo = d.kind === 'cargo';
+      const color = isCargo ? 0xffa53d : 0x4fe1ff;
+      const gy = surfaceY(d.x, d.z) + 0.14;
+      const ring = new THREE.Mesh(
+        new THREE.TorusGeometry(isCargo ? 2.35 : 0.95, isCargo ? 0.14 : 0.085, 8, 40),
+        new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.9, toneMapped: false }),
+      );
+      ring.rotation.x = Math.PI / 2;
+      ring.position.set(d.x, gy, d.z);
+      ring.renderOrder = 7;
+      mg.add(ring);
+      this.lateMarkerPulse.push(ring);
+      const beam = new THREE.Mesh(
+        new THREE.CylinderGeometry(isCargo ? 0.55 : 0.28, isCargo ? 1.25 : 0.55, isCargo ? 13 : 7, 14, 1, true),
+        new THREE.MeshBasicMaterial({
+          color, transparent: true, opacity: 0.22, depthWrite: false, side: THREE.DoubleSide,
+          blending: THREE.AdditiveBlending, toneMapped: false,
+        }),
+      );
+      beam.position.set(d.x, gy + (isCargo ? 6.5 : 3.5), d.z);
+      beam.renderOrder = 6;
+      mg.add(beam);
+      if (isCargo) {
+        const badge = makeSprite(landmarkLabelTexture('尾盘空投'), 4.4, 1.21, false);
+        badge.position.set(d.x, gy + 12.6, d.z);
+        mg.add(badge);
+      }
+    }
+    this.lateMarkerGroup = mg;
+    this.objectsLayer.add(mg);
+
+    // Rebuild hole views for the active roster (ids / names / colors can change between rounds and rooms).
+    this.disposeHoleViews();
     for (const hole of state.holes) {
-      const hv = this.holeViews.get(hole.id);
-      if (!hv) continue;
+      const hv = new HoleView({
+        id: hole.id,
+        name: hole.name,
+        isHuman: hole.isHuman,
+        colorA: hole.colorA,
+        colorB: hole.colorB,
+        colorC: hole.colorC,
+        spawnX: hole.x,
+        spawnZ: hole.z,
+      });
+      this.holeViews.set(hole.id, hv);
+      this.holesLayer.add(hv.container);
       const attract = state.phase === 'ready' ? (hole.isHuman ? 2.85 : 1.35) : 1;
       hv.setAttractScale(attract);
       hv.resetForRound(hole.x, hole.z, hole.r * attract, surfaceY(hole.x, hole.z) + 0.03);
     }
+    // Online / single-player gold telegraph markers never carry across rounds.
+    if (this.onlineGoldGroup) this.onlineGoldGroup.visible = false;
+    this.onlineGoldKey = '';
     this.snapCamera(state);
+  }
+
+  private disposeHoleViews(): void {
+    for (const hv of this.holeViews.values()) {
+      this.holesLayer.remove(hv.container);
+      hv.container.traverse((obj) => {
+        const mesh = obj as THREE.Mesh;
+        if (mesh.geometry) mesh.geometry.dispose();
+        const mat = mesh.material as THREE.Material | THREE.MeshBasicMaterial | undefined;
+        if (mat && mat !== VERTEX_MAT && mat !== GHOST_MAT) {
+          const tex = (mat as THREE.MeshBasicMaterial).map;
+          if (tex) tex.dispose();
+          mat.dispose();
+        }
+      });
+    }
+    this.holeViews.clear();
+  }
+
+  /**
+   * Telegraphed online gold-crate landing markers (3 shared crates, frames 1700–1799).
+   * Separate from the single-player late-drop cargo markers. Pass null (or after goldActive) to hide.
+   */
+  setOnlineGoldPreview(positions: Array<{ id?: string; x: number; z: number }> | null): void {
+    const list = (positions ?? []).filter((p) => Number.isFinite(p.x) && Number.isFinite(p.z));
+    if (!list.length) {
+      if (this.onlineGoldGroup) this.onlineGoldGroup.visible = false;
+      return;
+    }
+    const key = list.map((p) => `${p.x.toFixed(2)},${p.z.toFixed(2)}`).join('|');
+    if (!this.onlineGoldGroup) {
+      this.onlineGoldGroup = new THREE.Group();
+      this.onlineGoldGroup.name = 'online-gold-preview';
+      this.onlineGoldGroup.visible = false;
+      this.scene.add(this.onlineGoldGroup);
+    }
+    if (key !== this.onlineGoldKey) {
+      this.onlineGoldKey = key;
+      while (this.onlineGoldGroup.children.length > 0) {
+        const child = this.onlineGoldGroup.children[this.onlineGoldGroup.children.length - 1];
+        child.traverse((obj) => {
+          const mesh = obj as THREE.Mesh;
+          if (mesh.geometry) mesh.geometry.dispose();
+          const mat = mesh.material as THREE.Material | THREE.MeshBasicMaterial | undefined;
+          if (mat && mat !== VERTEX_MAT && mat !== GHOST_MAT) {
+            const tex = (mat as THREE.MeshBasicMaterial).map;
+            if (tex) tex.dispose();
+            mat.dispose();
+          }
+        });
+        this.onlineGoldGroup.remove(child);
+      }
+      this.onlineGoldPulse.length = 0;
+      for (const p of list) {
+        const gy = surfaceY(p.x, p.z) + 0.13;
+        const ring = new THREE.Mesh(
+          new THREE.TorusGeometry(1.7, 0.11, 8, 40),
+          new THREE.MeshBasicMaterial({ color: 0xffd23f, transparent: true, opacity: 0.92, toneMapped: false }),
+        );
+        ring.rotation.x = Math.PI / 2;
+        ring.position.set(p.x, gy, p.z);
+        ring.renderOrder = 7;
+        this.onlineGoldGroup.add(ring);
+        this.onlineGoldPulse.push(ring);
+        const beam = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.42, 0.95, 9.5, 14, 1, true),
+          new THREE.MeshBasicMaterial({
+            color: 0xffc83d, transparent: true, opacity: 0.24, depthWrite: false, side: THREE.DoubleSide,
+            blending: THREE.AdditiveBlending, toneMapped: false,
+          }),
+        );
+        beam.position.set(p.x, gy + 4.75, p.z);
+        beam.renderOrder = 6;
+        this.onlineGoldGroup.add(beam);
+        const badge = makeSprite(landmarkLabelTexture('金箱预告'), 3.4, 0.94, false);
+        badge.position.set(p.x, gy + 10.0, p.z);
+        this.onlineGoldGroup.add(badge);
+      }
+    }
+    this.onlineGoldGroup.visible = true;
   }
 
   private readonly landmarkViews: EntityView[] = [];
@@ -395,6 +543,16 @@ export class GameRenderer {
       depth = 1.8;
       spin = 8.5;
       tip = 0.6;
+    } else if (e.kind === 'cargo') {
+      dur = 0.72;
+      depth = 4.6;
+      spin = 3.1;
+      tip = 0.62;
+    } else if (e.kind === 'drop') {
+      dur = 0.46;
+      depth = 1.9;
+      spin = 8.2;
+      tip = 0.7;
     } else if (e.kind === 'prop') {
       dur = 0.38;
       depth = 1.4 + Math.min(1.4, e.size * 0.35);
@@ -425,7 +583,7 @@ export class GameRenderer {
     view.group.rotation.z = 0;
   }
 
-  private spawnEatFx(e: Extract<SimEvent, { type: 'eat' }>, state: SimState): void {
+  private spawnEatFx(e: Extract<SimEvent, { type: 'eat' }>, state: SimState, localHoleId: string): void {
     const hole = state.holes.find((h) => h.id === e.holeId);
     if (!hole) return;
     const colors = [e.color, e.color2 ?? '#fff1c0', '#fff6dc'];
@@ -438,10 +596,12 @@ export class GameRenderer {
     else if (e.kind === 'tall') count = 28;
     else if (e.kind === 'landmark') count = 50;
     else if (e.kind === 'gold') count = 28;
+    else if (e.kind === 'cargo') count = 30;
+    else if (e.kind === 'drop') count = 18;
     else if (e.kind === 'prop') count = Math.min(14, 5 + Math.round(e.size * 4));
 
     const gy = surfaceY(hole.x, hole.z);
-    const sizeBase = e.kind === 'landmark' ? 0.42 : e.kind === 'gold' ? 0.36 : Math.min(0.34, 0.14 + e.size * 0.07);
+    const sizeBase = e.kind === 'landmark' ? 0.42 : e.kind === 'gold' || e.kind === 'cargo' || e.kind === 'drop' ? 0.36 : Math.min(0.34, 0.14 + e.size * 0.07);
     this.fx.burst(e.x, surfaceY(e.x, e.z) + 0.2, e.z, colors, count, {
       speed: e.kind === 'landmark' ? 8 : 2.8 + e.size * 1.1,
       up: 2.8 + Math.min(3.4, e.size * 1.0),
@@ -462,14 +622,16 @@ export class GameRenderer {
     const ringFrom = Math.max(0.35, hole.r * 0.55);
     const ringTo = hole.r + Math.max(0.7, e.size * 0.85);
     this.fx.ring(hole.x, gy + 0.08, hole.z, e.color, ringFrom, ringTo, 0.42, 0.85);
+    // Online: only the local player's own eats shake this camera; remote eats keep world FX only.
+    const allowShake = !isOnlineRound(state) || e.holeId === localHoleId;
     if (e.kind === 'landmark') {
       this.fx.ring(e.x, surfaceY(e.x, e.z) + 0.15, e.z, '#ffe066', Math.max(1.2, e.size * 0.5), e.size * 2.6, 0.85, 0.9);
       this.fx.ring(e.x, surfaceY(e.x, e.z) + 0.15, e.z, '#ff7a9c', Math.max(1.0, e.size * 0.35), e.size * 2.0, 0.65, 0.8);
-      this.shake = Math.max(this.shake, 0.26);
+      if (allowShake) this.shake = Math.max(this.shake, 0.26);
     } else if (e.kind === 'tall' || e.kind === 'building') {
-      this.shake = Math.max(this.shake, 0.12 + e.size * 0.02);
+      if (allowShake) this.shake = Math.max(this.shake, 0.12 + e.size * 0.02);
     } else if (e.kind === 'house') {
-      this.shake = Math.max(this.shake, 0.07);
+      if (allowShake) this.shake = Math.max(this.shake, 0.07);
     }
   }
 
@@ -492,7 +654,7 @@ export class GameRenderer {
     this.fx.ring(x, gy + 0.1, z, '#ffffff', 0.4, 1.9, 0.34, 0.8);
   }
 
-  private startHoleAbsorb(holeId: string, toX: number, toZ: number, ev: Extract<SimEvent, { type: 'holeEat' }>): void {
+  private startHoleAbsorb(holeId: string, toX: number, toZ: number, ev: Extract<SimEvent, { type: 'holeEat' }>, localHoleId: string): void {
     const hv = this.holeViews.get(holeId);
     const state = this.state;
     if (!hv || !state) return;
@@ -519,7 +681,8 @@ export class GameRenderer {
     });
     this.fx.ring(ev.x, surfaceY(ev.x, ev.z) + 0.1, ev.z, ev.color, Math.max(0.7, h.r * 0.5), Math.max(2.4, h.r * 2.3), 0.6, 0.9);
     this.fx.ring(ev.x, surfaceY(ev.x, ev.z) + 0.12, ev.z, ev.color2, Math.max(0.5, h.r * 0.3), Math.max(1.8, h.r * 1.6), 0.42, 0.85);
-    this.shake = Math.max(this.shake, ev.victimWasHuman ? 0.32 : 0.16);
+    const shake = holeEatShakeAmount(ev, localHoleId, isOnlineRound(state));
+    if (shake > 0) this.shake = Math.max(this.shake, shake);
   }
 
   /** Per-frame sync: events trigger transient effects; rendering always reads sim state. */
@@ -529,20 +692,22 @@ export class GameRenderer {
     this.ambientTime += ambientDt;
     this.worldTime += worldDt;
     const t = this.ambientTime;
+    // Local player's hole id: 'player' offline, the server-assigned playerId online (never hard-code 'player').
+    const localHoleId = localHoleIdOf(state);
 
     // ---- events -> animations & particles ---------------------------------
     for (const ev of events) {
       if (ev.type === 'eat') {
         const view = this.views.get(ev.entityId);
         if (view) this.startSink(view, ev);
-        this.spawnEatFx(ev, state);
-        if (ev.holeId === 'player') this.holeViews.get('player')?.triggerPulse();
+        this.spawnEatFx(ev, state, localHoleId);
+        if (ev.holeId === localHoleId) this.holeViews.get(localHoleId)?.triggerPulse();
       } else if (ev.type === 'holeEat') {
-        this.startHoleAbsorb(ev.victimId, ev.toX, ev.toZ, ev);
+        this.startHoleAbsorb(ev.victimId, ev.toX, ev.toZ, ev, localHoleId);
         this.holeViews.get(ev.eaterId)?.triggerPulse();
       } else if (ev.type === 'pickup') {
         this.spawnPickupFx(ev.pickupType, ev.x, ev.z, state.holes.find((h) => h.isHuman)?.r ?? 1);
-        this.holeViews.get('player')?.triggerPulse();
+        if (ev.holeId === localHoleId) this.holeViews.get(localHoleId)?.triggerPulse();
       } else if (ev.type === 'levelUp') {
         const h = state.holes.find((x) => x.id === ev.holeId);
         if (h) {
@@ -560,12 +725,13 @@ export class GameRenderer {
             gravity: 9,
             radius: h.r * 0.7,
           });
-          this.shake = Math.max(this.shake, 0.2);
+          // Online: remote player / fill-in AI level-ups keep their world light FX but never shake locally.
+          if (!isOnlineRound(state) || ev.holeId === localHoleId) this.shake = Math.max(this.shake, 0.2);
         }
       } else if (ev.type === 'tooBig') {
         const h = state.holes.find((x) => x.isHuman);
         if (h) {
-          const def = ENTITY_DEFS.find((d) => d.id === ev.entityId);
+          const def = this.layout?.entityMap[ev.entityId];
           const gy = surfaceY(h.x, h.z);
           this.fx.burst((h.x + ev.x) / 2, gy + 0.45, (h.z + ev.z) / 2, ['#ffffff', '#ffe4b0', '#d8e4f2'], 5, {
             speed: 1.8,
@@ -579,7 +745,7 @@ export class GameRenderer {
           this.shake = Math.max(this.shake, 0.06);
         }
       } else if (ev.type === 'playerRespawn' || ev.type === 'holeRespawn') {
-        const id = ev.type === 'playerRespawn' ? 'player' : ev.holeId;
+        const id = ev.type === 'playerRespawn' ? localHoleId : ev.holeId;
         const h = state.holes.find((x) => x.id === id);
         const hv = this.holeViews.get(id);
         this.holeAnims.delete(id);
@@ -600,6 +766,18 @@ export class GameRenderer {
         }
       } else if (ev.type === 'goldRushStart') {
         this.fx.ring(state.holes[0].x, surfaceY(state.holes[0].x, state.holes[0].z) + 0.1, state.holes[0].z, '#ffe066', 1, 7, 0.8, 0.9);
+      } else if (ev.type === 'lateWarn') {
+        this.fx.ring(state.holes[0].x, surfaceY(state.holes[0].x, state.holes[0].z) + 0.1, state.holes[0].z, '#ffb347', 1, 6, 0.7, 0.9);
+      } else if (ev.type === 'lateDrop') {
+        for (const d of ev.drops) {
+          const gy = surfaceY(d.x, d.z);
+          const cargo = d.kind === 'cargo';
+          this.fx.ring(d.x, gy + 0.1, d.z, cargo ? '#ffb347' : '#4fe1ff', 0.5, cargo ? 4.6 : 2.2, 0.65, 0.9);
+          this.fx.burst(d.x, gy + 0.5, d.z, cargo ? ['#ffb347', '#fff1c1', '#ff7a6e'] : ['#4fe1ff', '#ffffff', '#ffd166'], cargo ? 20 : 10, {
+            speed: cargo ? 5.2 : 3.6, up: cargo ? 5.6 : 4.2, size: cargo ? 0.28 : 0.2, life: 0.65, gravity: 10, radius: cargo ? 1.6 : 0.6,
+          });
+        }
+        this.shake = Math.max(this.shake, 0.14);
       } else if (ev.type === 'goldRushEnd') {
         for (const id of [...this.views.keys()]) {
           if (!id.startsWith('gold_')) continue;
@@ -616,7 +794,7 @@ export class GameRenderer {
     }
 
     // ---- entities ---------------------------------------------------------
-    for (const def of ENTITY_DEFS) {
+    for (const def of this.layout?.entities ?? []) {
       const view = this.views.get(def.id);
       const rt = this.entityRuntime.get(def.id);
       if (!view || !rt) continue;
@@ -655,6 +833,7 @@ export class GameRenderer {
           view.group.scale.setScalar(0.05);
           // y snaps to the new spawn surface when reactivated
           rt.ySmooth = surfaceY(st.x, st.z);
+          view.resetVisual?.();
         } else if (!view.group.visible) {
           view.group.visible = true;
         }
@@ -662,7 +841,7 @@ export class GameRenderer {
         view.group.position.z = st.z;
         const targetY = surfaceY(st.x, st.z);
         rt.ySmooth += (targetY - rt.ySmooth) * Math.min(1, Math.max(0, worldDt) * 14);
-        view.group.position.y = rt.ySmooth + (def.kind === 'ped' ? Math.abs(Math.sin((st.dist ?? 0) * 3.1)) * 0.07 : 0);
+        view.group.position.y = rt.ySmooth;
         view.group.rotation.y = st.rotY;
         if (rt.pop > 0) {
           rt.pop = Math.max(0, rt.pop - Math.max(0, worldDt));
@@ -678,7 +857,7 @@ export class GameRenderer {
           view.group.rotation.x = 0;
           view.group.rotation.z = 0;
         }
-        view.update?.(t, worldDt);
+        view.update?.(t, worldDt, st, state);
         if (view.target) {
           view.setTargetVisible?.(state.mode === 'landmark' && state.phase === 'playing' && def.kind === 'landmark');
         }
@@ -700,7 +879,7 @@ export class GameRenderer {
     }
 
     // ---- pickups ----------------------------------------------------------
-    for (const pdef of PICKUP_DEFS) {
+    for (const pdef of this.layout?.pickups ?? []) {
       const pv = this.pickupViews.get(pdef.id);
       if (pv) pv.sync(state.pickups[pdef.id].active, t);
     }
@@ -735,6 +914,24 @@ export class GameRenderer {
       }
     }
 
+    // ---- late-drop telegraph markers ----------------------------------------
+    if (this.lateMarkerGroup) {
+      const show = state.mode === 'race' && state.phase === 'playing' && state.lateWarned && !state.lateSpawned;
+      this.lateMarkerGroup.visible = show;
+      if (show) {
+        for (let i = 0; i < this.lateMarkerPulse.length; i++) {
+          const sc = 1 + 0.1 * Math.sin(t * 4.2 + i * 1.3);
+          this.lateMarkerPulse[i].scale.setScalar(sc);
+        }
+      }
+    }
+
+    if (this.onlineGoldGroup && this.onlineGoldGroup.visible) {
+      for (let i = 0; i < this.onlineGoldPulse.length; i++) {
+        this.onlineGoldPulse[i].scale.setScalar(1 + 0.1 * Math.sin(t * 4.4 + i * 1.7));
+      }
+    }
+
     // ---- ambient extras ---------------------------------------------------
     this.fx.update(worldDt);
     this.baseWorld.update(t, ambientDt);
@@ -742,7 +939,7 @@ export class GameRenderer {
     // golden sparkles drifting from crates during gold rush
     if (state.goldRushActive && state.phase === 'playing' && t >= this.goldSparkAt) {
       this.goldSparkAt = t + 0.05;
-      const crates = ENTITY_DEFS.filter((d) => d.kind === 'gold' && state.entities[d.id].active);
+      const crates = (this.layout?.entities ?? []).filter((d) => d.kind === 'gold' && state.entities[d.id].active);
       if (crates.length > 0) {
         const def = crates[Math.floor(Math.random() * crates.length)];
         const st = state.entities[def.id];
@@ -939,5 +1136,24 @@ export class GameRenderer {
 
   getHoleView(id: string): HoleView | undefined {
     return this.holeViews.get(id);
+  }
+
+  /** Scene-graph audit for restart/leak checks: what round-owned views are currently loaded. */
+  getDebugAudit(): { viewIds: string[]; pickupIds: string[]; objectsChildren: number; lateMarkers: number; onlineGoldMarkers: { visible: boolean; count: number } } {
+    return {
+      viewIds: [...this.views.keys()].sort(),
+      pickupIds: [...this.pickupViews.keys()].sort(),
+      objectsChildren: this.objectsLayer.children.length,
+      lateMarkers: this.lateMarkerPulse.length,
+      onlineGoldMarkers: {
+        visible: Boolean(this.onlineGoldGroup && this.onlineGoldGroup.visible),
+        count: this.onlineGoldPulse.length,
+      },
+    };
+  }
+
+  /** Read-only rig values of a pedestrian animation, used by automated pose checks. */
+  getPedDebug(id: string): ReturnType<NonNullable<EntityView['pedDebug']>> | null {
+    return this.views.get(id)?.pedDebug?.() ?? null;
   }
 }

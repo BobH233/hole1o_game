@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { EntityDef } from '../sim/types';
+import type { EntityDef, EntityState, SimState } from '../sim/types';
 import { makeSprite } from './geom';
 import { landmarkLabelTexture, numberBadgeTexture } from './textures';
 
@@ -10,8 +10,26 @@ export interface EntityView {
   occluder: boolean;
   occluded: boolean;
   setOccluded(v: boolean): void;
-  /** Optional per-frame animation (ferris wheel, landmark markers, gold crates…). */
-  update?: (ambientTime: number, dt: number) => void;
+  /** Reset transient visual animation when a view is (re)activated or spawned. */
+  resetVisual?: () => void;
+  /** Optional per-frame animation (ferris wheel, landmark markers, gold crates, pedestrians…). */
+  update?: (ambientTime: number, dt: number, state?: EntityState, simState?: SimState) => void;
+  /** Read-only rig values for deterministic animation tests. */
+  pedDebug?: () => {
+    mode: string;
+    phase: number;
+    speed: number;
+    legL: number;
+    legR: number;
+    armL: number;
+    armR: number;
+    headYaw: number;
+    rigY: number;
+    upperLean: number;
+    runBlend: number;
+    reactBlend: number;
+    grabBlend: number;
+  };
   /** Landmark target overlay. */
   target?: THREE.Group;
   targetBadge?: THREE.Sprite;

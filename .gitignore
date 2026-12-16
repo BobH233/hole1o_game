@@ -11,3 +11,11 @@ playwright-report/
 .env.*
 !.env.example
 .DS_Store
+# generated test artifacts (keep test sources and markdown reports)
+tests/online-client-screens/
+tests/online-e2e-screens/
+tests/online-e2e-tmp/
+tests/*-report.json
+tests/online-client-weak-report.json
+tests/balance-report.json
+tests/.tmp/

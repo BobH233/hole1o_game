@@ -1,11 +1,10 @@
 import {
+  AI_DEATH_SCORE_PENALTY,
   AI_RESPAWN_DELAY,
   AI_RESPAWN_FACTOR,
   AI_SHIELD_TIME,
   BOOST_FACTOR,
-  BOOST_DURATION,
   COMBO_WINDOW,
-  DOUBLE_DURATION,
   EAT_RATIO,
   GOLD_RUSH_DURATION,
   GOLD_RUSH_START,
@@ -15,15 +14,16 @@ import {
   HOLE_EAT_SCORE_PCT,
   HOLE_GROWTH_FACTOR,
   LEVELS,
-  MAGNET_DURATION,
   MAGNET_RANGE_BASE,
   MAGNET_RANGE_PER_RADIUS,
   MAX_RADIUS,
   MIN_RADIUS,
   PICKUP_COLLECT_RADIUS,
+  PICKUP_DURATION,
   PICKUP_RESPAWN_DELAY,
   PLAYER_ACCEL,
   PLAYER_BASE_SPEED,
+  PLAYER_DEATH_SCORE_PENALTY,
   PLAYER_DECEL,
   PLAYER_RADIUS_SPEED,
   PLAYER_RESPAWN_DELAY,
@@ -31,31 +31,31 @@ import {
   PLAYER_SHIELD_TIME,
   ROUND_DURATION,
   START_RADIUS,
-  comboMultiplier,
   growthArea,
   levelForRadius,
+  scoreMultiplier,
 } from './constants';
 import {
-  AI_SAFE_SPAWNS,
-  ENTITY_DEFS,
-  ENTITY_DEF_MAP,
-  ENTITY_IDS,
-  GOLD_IDS,
   HOLE_DEFS,
   LANDMARK_IDS,
-  PICKUP_DEFS,
   PLAY_BOUNDS,
-  PLAYER_SAFE_SPAWNS,
-  initialEntityPose,
+  ROUTES,
+  projectRoute,
+  routeEntityPose,
   sampleRoute,
   surfaceY,
 } from './layout';
+import { generateMap } from './mapgen';
 import type {
   AIState,
   EntityDef,
   EntityState,
   GameMode,
+  HoleDef,
   HoleState,
+  MapLayout,
+  PedMode,
+  PickupDef,
   PickupType,
   PlayerCommand,
   RoundResult,
@@ -71,17 +71,75 @@ const PICKUP_UNTIL = {
   boost: 'boostUntil',
   double: 'doubleUntil',
 } as const;
-const PICKUP_DURATIONS: Record<PickupType, number> = {
-  magnet: MAGNET_DURATION,
-  boost: BOOST_DURATION,
-  double: DOUBLE_DURATION,
-};
 
-const HOLE_DEF_MAP = new Map(HOLE_DEFS.map((d) => [d.id, d]));
 /** After eating a hole, an AI ignores that same prey for a while so respawns are not spawn-camped. */
-const AI_PREY_COOLDOWN = 13;
-const ROUTE_DEFS = ENTITY_DEFS.filter((d) => Boolean(d.routeId));
+const AI_PREY_COOLDOWN = 26;
 const VEHICLE_OR_PED_KINDS = new Set(['ped', 'car']);
+
+export interface RoundOptions {
+  /** Fixed city seed (same seed + MAPGEN_VERSION → identical layout). Omit for a fresh random city. */
+  mapSeed?: number;
+  /** Fixed gameplay/AI random stream seed. Omit to derive from the round counter. */
+  rngSeed?: number;
+}
+
+// ---------------------------------------------------------------------------
+// Pedestrian traits & local obstacle field
+// ---------------------------------------------------------------------------
+
+interface PedTraits {
+  walkSpeed: number;
+  fleeSpeed: number;
+  reaction: number;
+  vision: number;
+  avoidSide: 1 | -1;
+}
+
+interface PedObstacle {
+  id: string;
+  shape: 'aabb' | 'circle';
+  hx: number;
+  hz: number;
+  r: number;
+}
+
+const PED_RADIUS = 0.23;
+const PED_LOOKAHEAD = 1.15;
+const PED_AVOID_STEP = 0.82;
+const PED_AVOID_MARGIN = 0.08;
+const PED_TRIGGER_BASE = 2.75;
+const PED_TRIGGER_PER_RADIUS = 1.1;
+const PED_TRIGGER_MAX_RADIUS = 4.2;
+const PED_KEEP_FACTOR = 1.34;
+
+function pedTriggerRadius(holeRadius: number, traits: PedTraits): number {
+  return (PED_TRIGGER_BASE + Math.min(holeRadius, PED_TRIGGER_MAX_RADIUS) * PED_TRIGGER_PER_RADIUS) * traits.vision;
+}
+
+function wrapAngle(a: number): number {
+  return Math.atan2(Math.sin(a), Math.cos(a));
+}
+
+function turnToward(current: number, target: number, maxDelta: number): number {
+  const delta = wrapAngle(target - current);
+  return current + clamp(delta, -maxDelta, maxDelta);
+}
+
+function approachEntity(st: EntityState, tvx: number, tvz: number, maxDelta: number): void {
+  const vx = st.vx ?? 0;
+  const vz = st.vz ?? 0;
+  const dvx = tvx - vx;
+  const dvz = tvz - vz;
+  const dl = Math.hypot(dvx, dvz);
+  if (dl <= maxDelta || dl < 1e-6) {
+    st.vx = tvx;
+    st.vz = tvz;
+    return;
+  }
+  const k = maxDelta / dl;
+  st.vx = vx + dvx * k;
+  st.vz = vz + dvz * k;
+}
 
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
@@ -109,7 +167,7 @@ function approach(h: HoleState, tvx: number, tvz: number, maxDelta: number): voi
   h.vz += dvz * k;
 }
 
-function makeAI(def: (typeof HOLE_DEFS)[number]): AIState {
+function makeAI(def: HoleDef): AIState {
   return {
     targetId: null,
     wanderX: def.spawnX,
@@ -126,6 +184,7 @@ function makeAI(def: (typeof HOLE_DEFS)[number]): AIState {
     pushing: false,
     lastPreyId: null,
     lastPreyAt: -100,
+    pickupId: null,
   };
 }
 
@@ -136,26 +195,95 @@ function makeAI(def: (typeof HOLE_DEFS)[number]): AIState {
  */
 export class Simulation {
   state: SimState;
+  /** City layout owned by the current round (same object is handed to the renderer). */
+  layout!: MapLayout;
   private roundCounter = 0;
-  private readonly routeDefs = ROUTE_DEFS;
+  private lastMapSeed = 0;
+  private routeDefs: EntityDef[] = [];
+  private vehicleRouteDefs: EntityDef[] = [];
+  private pedRouteDefs: EntityDef[] = [];
+  private holeDefMap = new Map<string, HoleDef>();
+  private pedTraits = new Map<string, PedTraits>();
+  private pedObstacles: PedObstacle[] = [];
 
-  constructor(mode: GameMode = 'race', phase: SimPhase = 'playing') {
-    this.state = this.makeRound(mode, phase);
+  constructor(mode: GameMode = 'race', phase: SimPhase = 'playing', opts?: RoundOptions) {
+    this.state = this.makeRound(mode, phase, opts);
   }
 
-  reset(mode: GameMode, phase: SimPhase = 'playing'): void {
-    this.state = this.makeRound(mode, phase);
+  /**
+   * Start a new round. Without `opts.mapSeed` every reset/restart produces a fresh
+   * random city; with it the same mapSeed reproduces the exact same layout.
+   */
+  reset(mode: GameMode, phase: SimPhase = 'playing', opts?: RoundOptions): void {
+    this.state = this.makeRound(mode, phase, opts);
   }
 
-  private makeRound(mode: GameMode, phase: SimPhase): SimState {
+  private nextMapSeed(): number {
+    let seed = 0;
+    for (let i = 0; i < 8; i++) {
+      seed = (Math.floor(Math.random() * 0xffffffff) ^ (Date.now() & 0xffffffff)) >>> 0;
+      if (seed !== 0 && seed !== this.lastMapSeed) break;
+    }
+    if (seed === 0 || seed === this.lastMapSeed) seed = (this.lastMapSeed + 0x9e3779b9) >>> 0 || 1;
+    return seed;
+  }
+
+  /** Rebuild the per-round pedestrian traits & obstacle field from the round layout. */
+  private prepareLayout(): void {
+    const L = this.layout;
+    this.routeDefs = L.entities.filter((d) => Boolean(d.routeId));
+    this.vehicleRouteDefs = this.routeDefs.filter((d) => d.kind !== 'ped');
+    this.pedRouteDefs = this.routeDefs.filter((d) => d.kind === 'ped');
+    this.holeDefMap = new Map(L.holes.map((d) => [d.id, d]));
+    this.pedTraits = new Map();
+    this.pedObstacles = [];
+    for (const def of this.pedRouteDefs) {
+      if (def.kind !== 'ped') continue;
+      const n = parseInt(def.id.replace(/\D+/g, ''), 10) || 1;
+      this.pedTraits.set(def.id, {
+        walkSpeed: def.speed ?? 1.3,
+        // Sprinting is deliberately much slower than every hole (player starts at 8.8+).
+        fleeSpeed: 2.9 + ((n * 3) % 5) * 0.12,
+        // Startled pause varies per pedestrian so a crowd never snaps at the same tick.
+        reaction: 0.17 + ((n * 7) % 5) * 0.055,
+        vision: 0.94 + ((n * 11) % 5) * 0.03,
+        avoidSide: n % 2 === 0 ? 1 : -1,
+      });
+    }
+    for (const def of L.entities) {
+      if (def.routeId) continue;
+      if (def.kind === 'house' || def.kind === 'building' || def.kind === 'tall' || def.kind === 'cargo') {
+        this.pedObstacles.push({ id: def.id, shape: 'aabb', hx: (def.w ?? 4) / 2, hz: (def.d ?? 4) / 2, r: 0 });
+      } else if (def.kind === 'landmark') {
+        const r = def.variant === 'landmark_ferris' ? 3.5 : def.variant === 'landmark_cupcake' ? 3.2 : 2.95;
+        this.pedObstacles.push({ id: def.id, shape: 'circle', hx: 0, hz: 0, r });
+      } else if (def.kind === 'tree') {
+        this.pedObstacles.push({ id: def.id, shape: 'circle', hx: 0, hz: 0, r: 0.24 });
+      } else if (def.kind === 'car') {
+        // Static parked cars and the boardwalk ice-cream truck; moving cars are handled by traffic lanes.
+        this.pedObstacles.push({ id: def.id, shape: 'circle', hx: 0, hz: 0, r: def.solidR });
+      } else if (def.kind === 'drop') {
+        this.pedObstacles.push({ id: def.id, shape: 'circle', hx: 0, hz: 0, r: 0.42 });
+      }
+    }
+  }
+
+  private makeRound(mode: GameMode, phase: SimPhase, opts?: RoundOptions): SimState {
     this.roundCounter += 1;
-    const seed = (0x9e3779b9 ^ Math.imul(this.roundCounter, 0x85ebca6b) ^ (mode === 'race' ? 0x1234 : 0xabcd)) >>> 0;
+    const mapSeed = opts?.mapSeed !== undefined ? opts.mapSeed >>> 0 : this.nextMapSeed();
+    this.lastMapSeed = mapSeed;
+    this.layout = generateMap(mapSeed);
+    this.prepareLayout();
+    const L = this.layout;
+    const seed = opts?.rngSeed !== undefined
+      ? (opts.rngSeed >>> 0)
+      : ((0x9e3779b9 ^ Math.imul(this.roundCounter, 0x85ebca6b) ^ (mode === 'race' ? 0x1234 : 0xabcd)) >>> 0);
     const entities: Record<string, EntityState> = {};
-    for (const def of ENTITY_DEFS) {
-      const pose = initialEntityPose(def);
-      entities[def.id] = {
+    for (const def of L.entities) {
+      const pose = routeEntityPose(def);
+      const st: EntityState = {
         id: def.id,
-        active: def.kind !== 'gold',
+        active: def.kind !== 'gold' && def.kind !== 'cargo' && def.kind !== 'drop',
         x: pose.x,
         z: pose.z,
         rotY: pose.rotY,
@@ -165,8 +293,10 @@ export class Simulation {
         dist: def.routeId ? def.startDist ?? 0 : undefined,
         dir: 1,
       };
+      entities[def.id] = st;
+      if (def.kind === 'ped') this.initPedState(def, st, false);
     }
-    const holes: HoleState[] = HOLE_DEFS.map((d) => ({
+    const holes: HoleState[] = L.holes.map((d) => ({
       id: d.id,
       name: d.name,
       isHuman: d.isHuman,
@@ -192,7 +322,7 @@ export class Simulation {
       ai: d.isHuman ? undefined : makeAI(d),
     }));
     const pickups: SimState['pickups'] = {};
-    for (const p of PICKUP_DEFS) pickups[p.id] = { id: p.id, active: true, respawnAt: 0 };
+    for (const p of L.pickups) pickups[p.id] = { id: p.id, active: true, respawnAt: 0 };
     return {
       roundId: `local-${this.roundCounter}`,
       mode,
@@ -212,7 +342,38 @@ export class Simulation {
       result: null,
       rngState: seed || 0x1a2b3c4d,
       lastTickSecond: 99,
+      mapSeed: L.mapSeed,
+      mapVersion: L.version,
+      lateWarned: false,
+      lateSpawned: false,
+      lateWarnAt: L.late.warnAt,
+      lateSpawnAt: L.late.spawnAt,
     };
+  }
+
+  /** (Re)initialise a pedestrian's continuous state from its route definition. */
+  private initPedState(def: EntityDef, st: EntityState, resetToRouteStart: boolean): void {
+    const traits = this.pedTraits.get(def.id);
+    if (!traits || !def.routeId) return;
+    st.dir = 1;
+    if (resetToRouteStart) st.dist = def.startDist ?? 0;
+    const pose = sampleRoute(def.routeId, st.dist ?? def.startDist ?? 0);
+    if (resetToRouteStart) {
+      st.x = pose.x;
+      st.z = pose.z;
+    }
+    st.pedMode = 'walk';
+    st.reactUntil = 0;
+    st.alertX = undefined;
+    st.alertZ = undefined;
+    st.threatHoleId = null;
+    st.avoidSide = traits.avoidSide;
+    st.vx = pose.dx * traits.walkSpeed;
+    st.vz = pose.dz * traits.walkSpeed;
+    st.fleeDirX = pose.dx;
+    st.fleeDirZ = pose.dz;
+    st.rotY = Math.atan2(st.vx, st.vz);
+    st.grabbed = false;
   }
 
   private rand(): number {
@@ -238,6 +399,7 @@ export class Simulation {
     if (s.phase === 'ready') {
       s.now += dt;
       this.advanceRoutes(dt);
+      this.updatePedestrians(dt, s.now, true);
       return [];
     }
 
@@ -267,7 +429,7 @@ export class Simulation {
       const st = s.entities[def.id];
       if (!st.active && st.respawnAt > 0 && st.respawnAt <= now) this.reactivateRouteEntity(def, st);
     }
-    for (const p of PICKUP_DEFS) {
+    for (const p of this.layout.pickups) {
       const ps = s.pickups[p.id];
       if (!ps.active && ps.respawnAt > 0 && ps.respawnAt <= now) {
         ps.active = true;
@@ -280,9 +442,9 @@ export class Simulation {
       s.goldRushTriggered = true;
       s.goldRushActive = true;
       s.goldRushEndsAt = now + s.goldRushDuration;
-      for (const id of GOLD_IDS) {
+      for (const id of this.layout.goldIds) {
         const st = s.entities[id];
-        const def = ENTITY_DEF_MAP[id];
+        const def = this.layout.entityMap[id];
         st.active = true;
         st.x = def.x;
         st.z = def.z;
@@ -295,7 +457,7 @@ export class Simulation {
     }
     if (s.goldRushActive && now >= s.goldRushEndsAt) {
       s.goldRushActive = false;
-      for (const id of GOLD_IDS) {
+      for (const id of this.layout.goldIds) {
         const st = s.entities[id];
         if (st.respawnAt === 0) {
           st.active = false;
@@ -303,6 +465,35 @@ export class Simulation {
         }
       }
       events.push({ type: 'goldRushEnd' });
+    }
+
+    // --- late-game public objective (race, final 30 seconds) -----------------
+    if (s.mode === 'race' && !s.lateWarned && now >= this.layout.late.warnAt) {
+      s.lateWarned = true;
+      events.push({
+        type: 'lateWarn',
+        spawnAt: this.layout.late.spawnAt,
+        drops: this.layout.late.drops.map((d) => ({ entityId: d.entityId, kind: d.kind, zone: d.zone, x: d.x, z: d.z, size: d.size })),
+      });
+    }
+    if (s.mode === 'race' && !s.lateSpawned && now >= this.layout.late.spawnAt) {
+      s.lateSpawned = true;
+      for (const d of this.layout.late.drops) {
+        const st = s.entities[d.entityId];
+        const def = this.layout.entityMap[d.entityId];
+        if (!st || !def) continue;
+        st.active = true;
+        st.x = def.x;
+        st.z = def.z;
+        st.rotY = def.rotY;
+        st.grabbed = false;
+        st.bumpAt = 0;
+        st.respawnAt = 0;
+      }
+      events.push({
+        type: 'lateDrop',
+        drops: this.layout.late.drops.map((d) => ({ entityId: d.entityId, kind: d.kind, zone: d.zone, x: d.x, z: d.z, size: d.size })),
+      });
     }
 
     // --- movement ----------------------------------------------------------
@@ -322,6 +513,8 @@ export class Simulation {
     }
     this.resolveHoleSeparation(now);
     this.checkAIStuck(now);
+    // Pedestrians react after the holes have moved this tick, then the magnet may pull them.
+    this.updatePedestrians(dt, now, false);
     this.applyMagnet(dt, now);
 
     // --- eating ------------------------------------------------------------
@@ -349,7 +542,7 @@ export class Simulation {
 
   private advanceRoutes(dt: number): void {
     const s = this.state;
-    for (const def of this.routeDefs) {
+    for (const def of this.vehicleRouteDefs) {
       const st = s.entities[def.id];
       if (!st.active || st.grabbed) continue;
       st.dist = (st.dist ?? def.startDist ?? 0) + (def.speed ?? 1) * dt;
@@ -370,6 +563,397 @@ export class Simulation {
     st.x = pose.x;
     st.z = pose.z;
     st.rotY = Math.atan2(pose.dx, pose.dz);
+    if (def.kind === 'ped') this.initPedState(def, st, true);
+  }
+
+  // -------------------------------------------------------------------------
+  // Street pedestrians: stroll → startle → sprint → calm return
+  // -------------------------------------------------------------------------
+
+  private pedPointFree(x: number, z: number): boolean {
+    const s = this.state;
+    if (
+      x < PLAY_BOUNDS.minX + 0.3 ||
+      x > PLAY_BOUNDS.maxX - 0.3 ||
+      z < PLAY_BOUNDS.minZ + 0.3 ||
+      z > PLAY_BOUNDS.maxZ - 0.3
+    ) {
+      return false;
+    }
+    const clear = PED_RADIUS + PED_AVOID_MARGIN;
+    for (const ob of this.pedObstacles) {
+      const os = s.entities[ob.id];
+      if (!os.active) continue;
+      const dx = x - os.x;
+      const dz = z - os.z;
+      if (ob.shape === 'aabb') {
+        const ex = ob.hx + clear;
+        const ez = ob.hz + clear;
+        if (dx > -ex && dx < ex && dz > -ez && dz < ez) return false;
+      } else {
+        const rr = ob.r + clear;
+        if (dx * dx + dz * dz < rr * rr) return false;
+      }
+    }
+    return true;
+  }
+
+  private pedPathFree(x: number, z: number, dx: number, dz: number, dist: number): boolean {
+    const half = dist * 0.5;
+    return (
+      this.pedPointFree(x + dx * half, z + dz * half) &&
+      this.pedPointFree(x + dx * dist, z + dz * dist)
+    );
+  }
+
+  /**
+   * Pick a travel direction close to `desired`, rotating around blocked obstacles on a
+   * persistent side so pedestrians never dither between left and right.
+   */
+  private choosePedDir(st: EntityState, traits: PedTraits, desiredX: number, desiredZ: number, reach: number): { x: number; z: number } {
+    const dl = Math.hypot(desiredX, desiredZ);
+    if (dl < 1e-5) return { x: 0, z: 0 };
+    const dx = desiredX / dl;
+    const dz = desiredZ / dl;
+    if (this.pedPathFree(st.x, st.z, dx, dz, reach)) return { x: dx, z: dz };
+    const side = st.avoidSide ?? traits.avoidSide;
+    const base = [0.42, 0.78, 1.1, 1.4, 1.75, 2.1, 2.5, 3.05];
+    const angles: number[] = [];
+    for (const a of base) angles.push(a * side);
+    for (const a of base) angles.push(-a * side);
+    angles.push(Math.PI);
+    for (const a of angles) {
+      const c = Math.cos(a);
+      const s = Math.sin(a);
+      const cx = dx * c - dz * s;
+      const cz = dx * s + dz * c;
+      if (this.pedPathFree(st.x, st.z, cx, cz, reach)) return { x: cx, z: cz };
+    }
+    return { x: -dx, z: -dz };
+  }
+
+  /** Push a pedestrian out of buildings, landmarks, trunks and parked cars and cancel into-wall velocity. */
+  private resolvePedObstacles(st: EntityState): void {
+    const s = this.state;
+    const minX = PLAY_BOUNDS.minX + 0.2;
+    const maxX = PLAY_BOUNDS.maxX - 0.2;
+    const minZ = PLAY_BOUNDS.minZ + 0.2;
+    const maxZ = PLAY_BOUNDS.maxZ - 0.2;
+    st.x = clamp(st.x, minX, maxX);
+    st.z = clamp(st.z, minZ, maxZ);
+    for (let iter = 0; iter < 2; iter++) {
+      for (const ob of this.pedObstacles) {
+        const os = s.entities[ob.id];
+        if (!os.active) continue;
+        const dx = st.x - os.x;
+        const dz = st.z - os.z;
+        if (ob.shape === 'aabb') {
+          const ex = ob.hx + PED_RADIUS;
+          const ez = ob.hz + PED_RADIUS;
+          if (Math.abs(dx) < ex && Math.abs(dz) < ez) {
+            const px = ex - Math.abs(dx);
+            const pz = ez - Math.abs(dz);
+            if (px < pz) {
+              const sign = dx >= 0 ? 1 : -1;
+              st.x = os.x + sign * ex;
+              if ((st.vx ?? 0) * sign < 0) st.vx = 0;
+            } else {
+              const sign = dz >= 0 ? 1 : -1;
+              st.z = os.z + sign * ez;
+              if ((st.vz ?? 0) * sign < 0) st.vz = 0;
+            }
+          }
+        } else {
+          const rr = ob.r + PED_RADIUS;
+          const d2 = dx * dx + dz * dz;
+          if (d2 < rr * rr) {
+            const d = Math.sqrt(d2);
+            let nx: number;
+            let nz: number;
+            if (d < 1e-4) {
+              nx = 1;
+              nz = 0;
+            } else {
+              nx = dx / d;
+              nz = dz / d;
+            }
+            st.x = os.x + nx * rr;
+            st.z = os.z + nz * rr;
+            const vn = (st.vx ?? 0) * nx + (st.vz ?? 0) * nz;
+            if (vn < 0) {
+              st.vx = (st.vx ?? 0) - vn * nx;
+              st.vz = (st.vz ?? 0) - vn * nz;
+            }
+          }
+        }
+      }
+      st.x = clamp(st.x, minX, maxX);
+      st.z = clamp(st.z, minZ, maxZ);
+    }
+  }
+
+  private movePedByVelocity(st: EntityState, dt: number): void {
+    st.x += (st.vx ?? 0) * dt;
+    st.z += (st.vz ?? 0) * dt;
+    this.resolvePedObstacles(st);
+  }
+
+  private findPedThreat(st: EntityState, traits: PedTraits, keep: boolean, preferredId?: string | null): HoleState | null {
+    const s = this.state;
+    if (preferredId) {
+      const preferred = s.holes.find((h) => h.id === preferredId);
+      if (preferred && preferred.alive) {
+        const radius = pedTriggerRadius(preferred.r, traits) * (keep ? PED_KEEP_FACTOR : 1);
+        if (dist2D(st.x, st.z, preferred.x, preferred.z) < radius) return preferred;
+      }
+    }
+    let best: HoleState | null = null;
+    let bestD = Infinity;
+    for (const h of s.holes) {
+      if (!h.alive) continue;
+      const radius = pedTriggerRadius(h.r, traits) * (keep ? PED_KEEP_FACTOR : 1);
+      const d = dist2D(st.x, st.z, h.x, h.z);
+      if (d < radius && d < bestD) {
+        bestD = d;
+        best = h;
+      }
+    }
+    return best;
+  }
+
+  /**
+   * Weighted repulsion from every hole inside its panic radius, biased toward the previous
+   * flee direction for hysteresis and steered around obstacles. Returns a zero vector if clear.
+   */
+  private computeFleeSteer(st: EntityState, traits: PedTraits, initial: boolean): { x: number; z: number; any: boolean } {
+    const s = this.state;
+    let sumX = 0;
+    let sumZ = 0;
+    let nearest: HoleState | null = null;
+    let nearestD = Infinity;
+    for (const h of s.holes) {
+      if (!h.alive) continue;
+      const keep = pedTriggerRadius(h.r, traits) * PED_KEEP_FACTOR;
+      const dx = st.x - h.x;
+      const dz = st.z - h.z;
+      const d = Math.hypot(dx, dz);
+      if (d >= keep) continue;
+      if (d < nearestD) {
+        nearestD = d;
+        nearest = h;
+      }
+      const w = (keep - d) / keep;
+      const w2 = Math.max(0.02, w * w);
+      if (d > 1e-3) {
+        sumX += (dx / d) * w2;
+        sumZ += (dz / d) * w2;
+      } else {
+        sumX += 0.25 * (st.avoidSide ?? traits.avoidSide);
+      }
+    }
+    if (!nearest) return { x: 0, z: 0, any: false };
+    st.alertX = nearest.x;
+    st.alertZ = nearest.z;
+    st.threatHoleId = nearest.id;
+
+    let dx = sumX;
+    let dz = sumZ;
+    let dl = Math.hypot(dx, dz);
+    if (dl < 0.02) {
+      // Opposing threats cancel out: escape perpendicular to the nearest threat, picking the side
+      // closest to the current travel direction (ties use the persistent avoidSide) and never dither.
+      const ax = st.x - nearest.x;
+      const az = st.z - nearest.z;
+      const al = Math.hypot(ax, az) || 1;
+      const ux = ax / al;
+      const uz = az / al;
+      let tx = -uz;
+      let tz = ux;
+      const rx = st.fleeDirX ?? st.vx ?? 0;
+      const rz = st.fleeDirZ ?? st.vz ?? 0;
+      const dot = tx * rx + tz * rz;
+      if (Math.abs(dot) < 1e-3) {
+        const side = st.avoidSide ?? traits.avoidSide;
+        if (side < 0) {
+          tx = -tx;
+          tz = -tz;
+        }
+      } else if (dot < 0) {
+        tx = -tx;
+        tz = -tz;
+      }
+      dx = tx;
+      dz = tz;
+      dl = 1;
+    }
+    dx /= Math.max(dl, 1e-4);
+    dz /= Math.max(dl, 1e-4);
+    if (!initial && st.fleeDirX !== undefined && st.fleeDirZ !== undefined) {
+      dx += st.fleeDirX * 0.32;
+      dz += st.fleeDirZ * 0.32;
+      const l = Math.hypot(dx, dz) || 1;
+      dx /= l;
+      dz /= l;
+    }
+    const steer = this.choosePedDir(st, traits, dx, dz, PED_AVOID_STEP);
+    const sl = Math.hypot(steer.x, steer.z);
+    if (sl < 1e-5) return { x: dx, z: dz, any: true };
+    return { x: steer.x / sl, z: steer.z / sl, any: true };
+  }
+
+  /** Start a startled pause when a hole gets close. Shared by initial detection and re-detection. */
+  /** True if (x,z) lies inside (dangerFactor × trigger radius) of any living hole. */
+  private pedPointDangerous(x: number, z: number, traits: PedTraits, dangerFactor = 0.9): boolean {
+    const s = this.state;
+    for (const h of s.holes) {
+      if (!h.alive) continue;
+      const r = pedTriggerRadius(h.r, traits) * dangerFactor;
+      const dx = x - h.x;
+      const dz = z - h.z;
+      if (dx * dx + dz * dz < r * r) return true;
+    }
+    return false;
+  }
+
+  private startPedReact(st: EntityState, traits: PedTraits, threat: HoleState, now: number, dt: number): void {
+    st.pedMode = 'react';
+    st.reactUntil = now + traits.reaction;
+    st.threatHoleId = threat.id;
+    st.alertX = threat.x;
+    st.alertZ = threat.z;
+    st.vx = 0;
+    st.vz = 0;
+    st.rotY = turnToward(st.rotY, Math.atan2(threat.x - st.x, threat.z - st.z), 12 * dt);
+  }
+
+  private updatePedestrians(dt: number, now: number, ambient: boolean): void {
+    const s = this.state;
+    for (const def of this.pedRouteDefs) {
+      const st = s.entities[def.id];
+      if (!st.active) continue;
+      const traits = this.pedTraits.get(def.id);
+      if (!traits || !def.routeId) continue;
+      // While a magnetic vortex drags a pedestrian, its position is owned by applyMagnet().
+      if (st.grabbed) continue;
+      if (st.pedMode === undefined) this.initPedState(def, st, false);
+
+      let mode: PedMode = st.pedMode ?? 'walk';
+      if (!ambient && (mode === 'walk' || mode === 'calm')) {
+        const threat = this.findPedThreat(st, traits, false);
+        if (threat) {
+          this.startPedReact(st, traits, threat, now, dt);
+          continue;
+        }
+      }
+
+      if (mode === 'react') {
+        const primary = ambient ? null : this.findPedThreat(st, traits, true, st.threatHoleId);
+        if (primary) {
+          st.alertX = primary.x;
+          st.alertZ = primary.z;
+          st.threatHoleId = primary.id;
+        }
+        st.vx = 0;
+        st.vz = 0;
+        if (st.alertX !== undefined && st.alertZ !== undefined) {
+          st.rotY = turnToward(st.rotY, Math.atan2(st.alertX - st.x, st.alertZ - st.z), 13 * dt);
+        }
+        if ((st.reactUntil ?? 0) > now && !ambient) continue;
+        if (!ambient && primary) {
+          st.pedMode = 'flee';
+          mode = 'flee';
+          const steer = this.computeFleeSteer(st, traits, true);
+          st.fleeDirX = steer.x;
+          st.fleeDirZ = steer.z;
+        } else {
+          st.pedMode = 'calm';
+          mode = 'calm';
+        }
+      }
+
+      if (mode === 'flee') {
+        const steer = this.computeFleeSteer(st, traits, false);
+        if (steer.any) {
+          st.fleeDirX = steer.x;
+          st.fleeDirZ = steer.z;
+          approachEntity(st, steer.x * traits.fleeSpeed, steer.z * traits.fleeSpeed, 26 * dt);
+          this.movePedByVelocity(st, dt);
+          const speed = Math.hypot(st.vx ?? 0, st.vz ?? 0);
+          if (speed > 0.25) st.rotY = turnToward(st.rotY, Math.atan2(st.vx ?? 0, st.vz ?? 0), 11.5 * dt);
+          continue;
+        }
+        // Threat gone: keep current velocity and ease into the calm return below.
+        st.pedMode = 'calm';
+        mode = 'calm';
+      }
+
+      if (mode === 'calm') {
+        if (!ambient) {
+          const threat = this.findPedThreat(st, traits, false);
+          if (threat) {
+            this.startPedReact(st, traits, threat, now, dt);
+            continue;
+          }
+        }
+        const proj = projectRoute(def.routeId, st.x, st.z);
+        const ahead = sampleRoute(def.routeId, proj.dist + (st.dir ?? 1) * PED_LOOKAHEAD);
+        const ahead2 = sampleRoute(def.routeId, proj.dist + (st.dir ?? 1) * (PED_LOOKAHEAD + 1.25));
+        let dx = ahead.x - st.x;
+        let dz = ahead.z - st.z;
+        let dl = Math.hypot(dx, dz);
+        if (dl < 1e-4) {
+          dx = ahead.dx * (st.dir ?? 1);
+          dz = ahead.dz * (st.dir ?? 1);
+          dl = 1;
+        }
+        // Don't walk back into a stationary hole guarding the way onto the route: wait at a
+        // safe distance instead of looping through react → flee → calm forever.
+        const guarded =
+          !ambient &&
+          (this.pedPointDangerous(ahead.x, ahead.z, traits, 1.02) ||
+            this.pedPointDangerous(ahead2.x, ahead2.z, traits, 1.02) ||
+            this.pedPointDangerous((st.x + ahead.x) * 0.5, (st.z + ahead.z) * 0.5, traits, 1.02));
+        if (guarded) {
+          approachEntity(st, 0, 0, 16 * dt);
+          this.movePedByVelocity(st, dt);
+          const speed = Math.hypot(st.vx ?? 0, st.vz ?? 0);
+          if (speed > 0.1) st.rotY = turnToward(st.rotY, Math.atan2(dx, dz), 6 * dt);
+          continue;
+        }
+        if (proj.distToPath < 0.34) {
+          st.dist = proj.dist;
+          st.pedMode = 'walk';
+          mode = 'walk';
+        } else {
+          const steer = this.choosePedDir(st, traits, dx / dl, dz / dl, PED_AVOID_STEP);
+          approachEntity(st, steer.x * traits.walkSpeed, steer.z * traits.walkSpeed, 14 * dt);
+          this.movePedByVelocity(st, dt);
+          const speed = Math.hypot(st.vx ?? 0, st.vz ?? 0);
+          if (speed > 0.12) st.rotY = turnToward(st.rotY, Math.atan2(st.vx ?? 0, st.vz ?? 0), 8.5 * dt);
+          continue;
+        }
+      }
+
+      if (mode === 'walk') {
+        // Projection-based route following keeps the look-ahead bounded and never teleports.
+        const proj = projectRoute(def.routeId, st.x, st.z);
+        st.dist = proj.dist;
+        const ahead = sampleRoute(def.routeId, proj.dist + (st.dir ?? 1) * PED_LOOKAHEAD);
+        let dx = ahead.x - st.x;
+        let dz = ahead.z - st.z;
+        let dl = Math.hypot(dx, dz);
+        if (dl < 1e-4) {
+          dx = ahead.dx * (st.dir ?? 1);
+          dz = ahead.dz * (st.dir ?? 1);
+          dl = 1;
+        }
+        const steer = this.choosePedDir(st, traits, dx / dl, dz / dl, PED_AVOID_STEP);
+        approachEntity(st, steer.x * traits.walkSpeed, steer.z * traits.walkSpeed, 16 * dt);
+        this.movePedByVelocity(st, dt);
+        const speed = Math.hypot(st.vx ?? 0, st.vz ?? 0);
+        if (speed > 0.12) st.rotY = turnToward(st.rotY, Math.atan2(st.vx ?? 0, st.vz ?? 0), 8.5 * dt);
+      }
+    }
   }
 
   private moveHuman(dt: number, cmd: PlayerCommand | undefined, now: number): void {
@@ -408,7 +992,8 @@ export class Simulation {
       return;
     }
     const s = this.state;
-    const base = HOLE_DEF_MAP.get(h.id)?.speed ?? 6.1;
+    const L = this.layout;
+    const base = this.holeDefMap.get(h.id)?.speed ?? 6.1;
     let speed = base + Math.min(h.r, MAX_RADIUS) * 0.28;
 
     // Threat scan with hysteresis (flee things that can currently eat you).
@@ -447,43 +1032,62 @@ export class Simulation {
       speed *= 1.13;
     }
 
-    // Think: choose food or a weaker hole to hunt.
+    // Think: choose food, a pickup pad, or a weaker hole to hunt (shared rules with the player).
     if (now >= ai.thinkAt) {
-      ai.thinkAt = now + 0.3 + this.rand() * 0.24;
+      ai.thinkAt = now + 0.6 + this.rand() * 0.45;
       let bestId: string | null = null;
       let bestValue = 0;
-      const seekRange = 30 + h.r * 3.2;
-      for (let i = 0; i < ENTITY_IDS.length; i++) {
-        const id = ENTITY_IDS[i];
-        const def = ENTITY_DEF_MAP[id];
+      const seekRange = 17 + h.r * 1.9;
+      for (let i = 0; i < L.entityIds.length; i++) {
+        const id = L.entityIds[i];
+        const def = L.entityMap[id];
         if (def.kind === 'landmark' && s.mode === 'landmark') continue;
         if (def.size > h.r * EAT_RATIO * 0.985) continue;
         const st = s.entities[id];
         if (!st.active) continue;
+        const isLate = def.kind === 'cargo' || def.kind === 'drop';
         const d = dist2D(st.x, st.z, h.x, h.z);
-        if (d > seekRange) continue;
-        let value = (def.score + def.size * 22) / (d + 5);
-        if (d < h.r + 1.5) value *= 1.45;
-        if (def.kind === 'gold') value *= 1.45;
-        if (id === ai.targetId) value *= 1.12;
+        if (d > (isLate ? 88 : seekRange)) continue;
+        let value = (def.score + def.size * 15) / (d + 9);
+        if (d < h.r + 1.5) value *= 1.3;
+        if (def.kind === 'gold') value *= 1.2;
+        if (isLate) value *= 2.2;
+        if (id === ai.targetId) value *= 1.06;
         if (value > bestValue) {
           bestValue = value;
           bestId = id;
         }
       }
+      // Pickup pads: every hole can grab them, so AIs actively contest them too.
+      let bestPickupId: string | null = null;
+      let bestPickupValue = 0;
+      const pickupRange = 4 + h.r * 0.5;
+      for (const pd of L.pickups) {
+        const ps = s.pickups[pd.id];
+        if (!ps || !ps.active) continue;
+        const d = dist2D(pd.x, pd.z, h.x, h.z);
+        if (d > pickupRange) continue;
+        const weight = pd.type === 'double' ? 110 : pd.type === 'magnet' ? 70 : 60;
+        let val = weight / (d + 5);
+        if (pd.id === ai.pickupId) val *= 1.15;
+        if (val > bestPickupValue) {
+          bestPickupValue = val;
+          bestPickupId = pd.id;
+        }
+      }
       let chaseId: string | null = null;
       let chaseValue = 0;
-      if (ai.aggression > 0.45) {
+      if (ai.aggression > 0.45 && !(ai.lastPreyAt > 0 && now - ai.lastPreyAt < 10)) {
         for (const o of s.holes) {
           if (o === h || !o.alive || o.shieldUntil > now) continue;
-          if (h.r < o.r * 1.2) continue;
+          if (h.r < o.r * 1.55) continue;
           // Don't farm tiny, recently respawned holes: they get room to grow back.
-          if (o.r < h.r * 0.32) continue;
+          if (o.r < h.r * 0.48) continue;
           if (o.id === ai.lastPreyId && now - ai.lastPreyAt < AI_PREY_COOLDOWN) continue;
           const d = dist2D(h.x, h.z, o.x, o.z);
-          if (d > 15 + h.r * 2.4) continue;
-          let value = (280 + o.score * 0.2) / (d + 6);
-          if (o.score > h.score * 1.2) value *= 1.25;
+          if (d > 6.5 + h.r * 1.3) continue;
+          let value = ((105 + o.score * 0.07) / (d + 10)) * ai.aggression;
+          if (o.score > h.score * 1.2) value *= 1.15;
           if (o.id === ai.chaseId) value *= 1.1;
           if (value > chaseValue) {
             chaseValue = value;
@@ -491,17 +1095,24 @@ export class Simulation {
           }
         }
       }
-      if (chaseId && chaseValue >= bestValue * 1.02) {
+      if (chaseId && chaseValue >= Math.max(bestValue, bestPickupValue) * 1.02) {
         ai.chaseId = chaseId;
         ai.targetId = null;
+        ai.pickupId = null;
+      } else if (bestPickupId && bestPickupValue >= bestValue) {
+        ai.pickupId = bestPickupId;
+        ai.targetId = null;
+        ai.chaseId = null;
       } else if (bestId) {
         ai.targetId = bestId;
         ai.chaseId = null;
+        ai.pickupId = null;
       } else {
         ai.targetId = null;
         ai.chaseId = null;
+        ai.pickupId = null;
         if (dist2D(h.x, h.z, ai.wanderX, ai.wanderZ) < 3.5) {
-          const p = this.randomPick(AI_SAFE_SPAWNS);
+          const p = this.randomPick(L.aiSpawns.length ? L.aiSpawns : [{ x: 0, z: 12 }]);
           ai.wanderX = p.x;
           ai.wanderZ = p.z;
         }
@@ -515,16 +1126,27 @@ export class Simulation {
       if (
         !chase.alive ||
         chase.shieldUntil > now ||
-        h.r < chase.r * 1.16 ||
-        d > 24 + h.r * 2.5
+        h.r < chase.r * 1.45 ||
+        d > 16 + h.r * 1.9
       ) {
         ai.chaseId = null;
         chase = null;
       }
     }
+    // Validate pickup target between think ticks.
+    let pickupTarget: PickupDef | null = null;
+    if (ai.pickupId) {
+      const ps = s.pickups[ai.pickupId];
+      const pd = L.pickups.find((p) => p.id === ai.pickupId) ?? null;
+      if (!ps || !ps.active || !pd) {
+        ai.pickupId = null;
+      } else {
+        pickupTarget = pd;
+      }
+    }
     if (!chase && ai.targetId) {
       const st = s.entities[ai.targetId];
-      const def = ENTITY_DEF_MAP[ai.targetId];
+      const def = L.entityMap[ai.targetId];
       const invalid =
         !st ||
         !st.active ||
@@ -547,6 +1169,13 @@ export class Simulation {
     } else if (chase) {
       const tx = chase.x + chase.vx * 0.22 - h.x;
       const tz = chase.z + chase.vz * 0.22 - h.z;
+      const d = Math.hypot(tx, tz) || 1;
+      dx = tx / d;
+      dz = tz / d;
+      hasDir = true;
+    } else if (pickupTarget) {
+      const tx = pickupTarget.x - h.x;
+      const tz = pickupTarget.z - h.z;
       const d = Math.hypot(tx, tz) || 1;
       dx = tx / d;
       dz = tz / d;
@@ -586,11 +1215,12 @@ export class Simulation {
     h.x = clamp(h.x, PLAY_BOUNDS.minX, PLAY_BOUNDS.maxX);
     h.z = clamp(h.z, PLAY_BOUNDS.minZ, PLAY_BOUNDS.maxZ);
     for (let iter = 0; iter < 2; iter++) {
-      for (let i = 0; i < ENTITY_IDS.length; i++) {
-        const id = ENTITY_IDS[i];
-        const def = ENTITY_DEF_MAP[id];
+      for (let i = 0; i < this.layout.entityIds.length; i++) {
+        const id = this.layout.entityIds[i];
+        const def = this.layout.entityMap[id];
         if (!def.solidR) continue;
-        if (def.size <= h.r * EAT_RATIO) continue;
+        const edible = def.size <= h.r * EAT_RATIO && !(def.kind === 'landmark' && !h.isHuman && s.mode === 'landmark');
+        if (edible) continue;
         const st = s.entities[id];
         if (!st.active) continue;
         const dx = h.x - st.x;
@@ -689,9 +1319,11 @@ export class Simulation {
       let nx = 0;
       let nz = 0;
       let nearest = Infinity;
-      for (const id of ENTITY_IDS) {
-        const def = ENTITY_DEF_MAP[id];
-        if (!def.solidR || def.size <= h.r * EAT_RATIO) continue;
+      for (const id of this.layout.entityIds) {
+        const def = this.layout.entityMap[id];
+        if (!def.solidR) continue;
+        const edible = def.size <= h.r * EAT_RATIO && !(def.kind === 'landmark' && !h.isHuman && s.mode === 'landmark');
+        if (edible) continue;
         const st = s.entities[id];
         if (!st.active) continue;
         const dx = h.x - st.x;
@@ -722,41 +1354,66 @@ export class Simulation {
     }
   }
 
+  private releaseGrabbedEntity(st: EntityState): void {
+    if (!st.grabbed) return;
+    st.grabbed = false;
+    if (st.pedMode !== undefined) {
+      // A dragged pedestrian stays where it was released and calmly walks back to its route.
+      st.pedMode = 'calm';
+      st.reactUntil = 0;
+      st.vx = 0;
+      st.vz = 0;
+      st.alertX = undefined;
+      st.alertZ = undefined;
+    }
+  }
+
   private applyMagnet(dt: number, now: number): void {
     const s = this.state;
-    const p = s.holes.find((h) => h.isHuman);
-    if (!p || !p.alive || p.magnetUntil <= now) {
-      if (p && p.magnetUntil <= now) {
-        for (const id of ENTITY_IDS) {
-          const st = s.entities[id];
-          if (st.grabbed) st.grabbed = false;
+    const L = this.layout;
+    const pulled = new Set<string>();
+    for (const h of s.holes) {
+      if (!h.alive || h.magnetUntil <= now) continue;
+      const range = MAGNET_RANGE_BASE + h.r * MAGNET_RANGE_PER_RADIUS;
+      for (let i = 0; i < L.entityIds.length; i++) {
+        const id = L.entityIds[i];
+        if (pulled.has(id)) continue;
+        const def = L.entityMap[id];
+        const st = s.entities[id];
+        if (def.size > h.r * EAT_RATIO || !st.active) continue;
+        const dx = h.x - st.x;
+        const dz = h.z - st.z;
+        const d = Math.hypot(dx, dz);
+        if (d > range) continue;
+        if (d < 0.02) {
+          if (def.kind === 'ped') {
+            st.grabbed = true;
+            pulled.add(id);
+          }
+          continue;
+        }
+        const pullSpeed = 10.5 + 15 * (1 - d / range) + h.r * 0.45;
+        const step = Math.min(d, pullSpeed * dt);
+        st.x += (dx / d) * step;
+        st.z += (dz / d) * step;
+        st.grabbed = true;
+        pulled.add(id);
+        if (def.kind === 'ped') {
+          st.pedMode = 'flee';
+          st.reactUntil = 0;
+          st.vx = 0;
+          st.vz = 0;
+          st.alertX = h.x;
+          st.alertZ = h.z;
+          this.resolvePedObstacles(st);
         }
       }
-      return;
     }
-    const range = MAGNET_RANGE_BASE + p.r * MAGNET_RANGE_PER_RADIUS;
-    for (let i = 0; i < ENTITY_IDS.length; i++) {
-      const id = ENTITY_IDS[i];
-      const def = ENTITY_DEF_MAP[id];
-      if (def.size > p.r * EAT_RATIO) continue;
+    // Release anything no longer held by a living vortex (includes holders that died).
+    for (let i = 0; i < L.entityIds.length; i++) {
+      const id = L.entityIds[i];
       const st = s.entities[id];
-      if (!st.active) {
-        if (st.grabbed) st.grabbed = false;
-        continue;
-      }
-      const dx = p.x - st.x;
-      const dz = p.z - st.z;
-      const d = Math.hypot(dx, dz);
-      if (d > range) {
-        if (st.grabbed) st.grabbed = false;
-        continue;
-      }
-      if (d < 0.02) continue;
-      const pullSpeed = 10.5 + 15 * (1 - d / range) + p.r * 0.45;
-      const step = Math.min(d, pullSpeed * dt);
-      st.x += (dx / d) * step;
-      st.z += (dz / d) * step;
-      st.grabbed = true;
+      if (st.grabbed && !pulled.has(id)) this.releaseGrabbedEntity(st);
     }
   }
 
@@ -775,11 +1432,12 @@ export class Simulation {
 
   private resolveEntityEating(now: number, events: SimEvent[]): boolean {
     const s = this.state;
+    const L = this.layout;
     for (const h of s.holes) {
       if (!h.alive) continue;
-      for (let i = 0; i < ENTITY_IDS.length; i++) {
-        const id = ENTITY_IDS[i];
-        const def = ENTITY_DEF_MAP[id];
+      for (let i = 0; i < L.entityIds.length; i++) {
+        const id = L.entityIds[i];
+        const def = L.entityMap[id];
         if (def.kind === 'landmark' && !h.isHuman && s.mode === 'landmark') continue;
         if (def.size > h.r * EAT_RATIO) continue;
         const st = s.entities[id];
@@ -812,20 +1470,12 @@ export class Simulation {
     }
 
     const basePoints = def.score;
-    let multiplier: number;
-    let combo = 0;
-    if (h.isHuman) {
-      combo = now <= h.comboUntil ? h.combo + 1 : 1;
-      h.combo = combo;
-      h.comboUntil = now + COMBO_WINDOW;
-      multiplier =
-        comboMultiplier(combo) *
-        (h.doubleUntil > now ? 2 : 1) *
-        (s.goldRushActive ? 2 : 1);
-    } else {
-      multiplier = s.goldRushActive ? 2 : 1;
-    }
-    const points = basePoints * multiplier;
+    // Shared scoring: every hole builds the same combo and uses the same capped multiplier.
+    const combo = now <= h.comboUntil ? h.combo + 1 : 1;
+    h.combo = combo;
+    h.comboUntil = now + COMBO_WINDOW;
+    const multiplier = scoreMultiplier(combo, h.doubleUntil > now, s.goldRushActive);
+    const points = Math.round(basePoints * multiplier);
     h.score += points;
     h.eaten += 1;
 
@@ -900,20 +1550,11 @@ export class Simulation {
     const base = round10(
       Math.min(HOLE_EAT_POINTS_CAP, HOLE_EAT_BASE_POINTS + victim.score * HOLE_EAT_SCORE_PCT),
     );
-    let multiplier: number;
-    let combo = 0;
-    if (eater.isHuman) {
-      combo = now <= eater.comboUntil ? eater.combo + 1 : 1;
-      eater.combo = combo;
-      eater.comboUntil = now + COMBO_WINDOW;
-      multiplier =
-        comboMultiplier(combo) *
-        (eater.doubleUntil > now ? 2 : 1) *
-        (s.goldRushActive ? 2 : 1);
-    } else {
-      multiplier = s.goldRushActive ? 2 : 1;
-    }
-    const points = base * multiplier;
+    const combo = now <= eater.comboUntil ? eater.combo + 1 : 1;
+    eater.combo = combo;
+    eater.comboUntil = now + COMBO_WINDOW;
+    const multiplier = scoreMultiplier(combo, eater.doubleUntil > now, s.goldRushActive);
+    const points = Math.round(base * multiplier);
     eater.score += points;
 
     events.push({
@@ -934,7 +1575,7 @@ export class Simulation {
     this.emitLevelIfNeeded(eater, events);
 
     if (victim.isHuman) {
-      const penalty = Math.min(victim.score, round10(victim.score * 0.2));
+      const penalty = Math.min(victim.score, round10(victim.score * PLAYER_DEATH_SCORE_PENALTY));
       victim.score = Math.max(0, victim.score - penalty);
       victim.r = Math.max(MIN_RADIUS, victim.r * PLAYER_RESPAWN_FACTOR);
       victim.level = levelForRadius(victim.r);
@@ -956,14 +1597,19 @@ export class Simulation {
         respawnAt: victim.respawnAt,
       });
     } else {
-      const penalty = Math.min(victim.score, round10(victim.score * 0.12));
+      const penalty = Math.min(victim.score, round10(victim.score * AI_DEATH_SCORE_PENALTY));
       victim.score = Math.max(0, victim.score - penalty);
       victim.r = Math.max(1.1, victim.r * AI_RESPAWN_FACTOR);
+      victim.combo = 0;
+      victim.comboUntil = 0;
+      victim.level = levelForRadius(victim.r);
+      for (const p of PICKUP_TYPES) victim[PICKUP_UNTIL[p]] = 0;
       const ai = victim.ai;
       if (ai) {
         ai.targetId = null;
         ai.chaseId = null;
         ai.threatId = null;
+        ai.pickupId = null;
         ai.stuckTime = 0;
         ai.pushing = false;
       }
@@ -972,26 +1618,28 @@ export class Simulation {
 
   private collectPickups(now: number, events: SimEvent[]): void {
     const s = this.state;
-    const p = s.holes.find((h) => h.isHuman);
-    if (!p || !p.alive) return;
-    for (const def of PICKUP_DEFS) {
-      const ps = s.pickups[def.id];
-      if (!ps.active) continue;
-      const d = dist2D(def.x, def.z, p.x, p.z);
-      if (d > p.r + PICKUP_COLLECT_RADIUS) continue;
-      ps.active = false;
-      ps.respawnAt = now + PICKUP_RESPAWN_DELAY;
-      const dur = PICKUP_DURATIONS[def.type];
-      p[PICKUP_UNTIL[def.type]] = now + dur;
-      events.push({
-        type: 'pickup',
-        holeId: p.id,
-        pickupId: def.id,
-        pickupType: def.type,
-        x: def.x,
-        z: def.z,
-        duration: dur,
-      });
+    const L = this.layout;
+    for (const h of s.holes) {
+      if (!h.alive) continue;
+      for (const def of L.pickups) {
+        const ps = s.pickups[def.id];
+        if (!ps.active) continue;
+        const d = dist2D(def.x, def.z, h.x, h.z);
+        if (d > h.r + PICKUP_COLLECT_RADIUS) continue;
+        ps.active = false;
+        ps.respawnAt = now + PICKUP_RESPAWN_DELAY;
+        const dur = PICKUP_DURATION[def.type];
+        h[PICKUP_UNTIL[def.type]] = now + dur;
+        events.push({
+          type: 'pickup',
+          holeId: h.id,
+          pickupId: def.id,
+          pickupType: def.type,
+          x: def.x,
+          z: def.z,
+          duration: dur,
+        });
+      }
     }
   }
 
@@ -1001,17 +1649,20 @@ export class Simulation {
 
   private chooseSpawn(h: HoleState): { x: number; z: number } {
     const s = this.state;
-    const points = h.isHuman ? PLAYER_SAFE_SPAWNS : AI_SAFE_SPAWNS;
-    let best = points[0];
+    const points = h.isHuman ? this.layout.playerSpawns : this.layout.aiSpawns;
+    const pool = points.length ? points : [{ x: 10, z: 0 }];
+    let best = pool[0];
     let bestScore = -Infinity;
-    for (const p of points) {
+    for (const p of pool) {
       let score = this.rand() * 2.2;
       for (const o of s.holes) {
         if (o === h || !o.alive) continue;
         const d = dist2D(p.x, p.z, o.x, o.z);
         const dangerous = o.r >= h.r * HOLE_EAT_RATIO * 0.98;
-        score += Math.min(d, 46) * (dangerous ? 1 : 0.35);
+        score += Math.min(d, 46) * (dangerous ? 1.25 : 0.35);
         if (d < 4 + o.r * 0.55) score -= 60;
+        // Extra safety margin from bigger holes so a fresh respawn is not chain-eaten.
+        if (dangerous && d < 10 + o.r * 0.8) score -= 190;
       }
       if (score > bestScore) {
         bestScore = score;
@@ -1035,6 +1686,7 @@ export class Simulation {
       h.ai.targetId = null;
       h.ai.chaseId = null;
       h.ai.threatId = null;
+      h.ai.pickupId = null;
       h.ai.wanderX = h.x;
       h.ai.wanderZ = h.z;
       h.ai.thinkAt = now + 0.25;
@@ -1109,6 +1761,10 @@ export class Simulation {
       goldRushEndsAt: s.goldRushEndsAt,
       landmarksEaten: s.landmarksEaten,
       rngState: s.rngState,
+      mapSeed: s.mapSeed,
+      mapVersion: s.mapVersion,
+      lateWarned: s.lateWarned,
+      lateSpawned: s.lateSpawned,
       holes: s.holes.map((h) => ({
         id: h.id,
         x: h.x,
@@ -1127,7 +1783,7 @@ export class Simulation {
         doubleUntil: h.doubleUntil,
         level: h.level,
       })),
-      entities: ENTITY_IDS.map((id) => {
+      entities: this.layout.entityIds.map((id) => {
         const e = s.entities[id];
         return {
           id: e.id,
@@ -1138,9 +1794,15 @@ export class Simulation {
           respawnAt: Number.isFinite(e.respawnAt) ? e.respawnAt : -1,
           grabbed: e.grabbed,
           dist: e.dist,
+          vx: e.vx,
+          vz: e.vz,
+          pedMode: e.pedMode,
+          reactUntil: e.reactUntil,
+          alertX: e.alertX,
+          alertZ: e.alertZ,
         };
       }),
-      pickups: PICKUP_DEFS.map((p) => {
+      pickups: this.layout.pickups.map((p) => {
         const ps = s.pickups[p.id];
         return { id: ps.id, active: ps.active, respawnAt: ps.respawnAt };
       }),

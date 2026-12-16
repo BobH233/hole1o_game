@@ -6,12 +6,54 @@ import {
   LEVELS,
   MAX_LEVEL,
   ROUND_DURATION,
+  bonusMultiplier,
   comboMultiplier,
   levelForRadius,
 } from './sim/constants';
-import { ENTITY_DEF_MAP, HOLE_DEFS, LANDMARK_IDS } from './sim/layout';
+import { LANDMARK_IDS } from './sim/layout';
 import { formatElapsed, formatScore, formatTime, type ModeRecord, type RecordUpdate, type Records } from './records';
 import type { JoystickFrame } from './input';
+import { PICKUP_DURATION_FRAMES, TICK_RATE } from '../../shared/protocol';
+
+export interface OnlineSeatHud {
+  playerId: string;
+  seat: number;
+  name: string;
+  isAiFill: boolean;
+  aiControlled: boolean;
+  isSelf: boolean;
+}
+
+export interface OnlineHudContext {
+  roomCode: string;
+  seats: OnlineSeatHud[];
+  spectator: boolean;
+}
+
+export interface OnlineStatusInfo {
+  roomCode: string;
+  rttMs: number | null;
+  connection: string;
+  spectator: boolean;
+}
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (ch) => {
+    switch (ch) {
+      case '&': return '&amp;';
+      case '<': return '&lt;';
+      case '>': return '&gt;';
+      case '"': return '&quot;';
+      default: return '&#39;';
+    }
+  });
+}
+
+const ONLINE_PU_DURATION: Record<PickupType, number> = {
+  magnet: PICKUP_DURATION_FRAMES.magnet / TICK_RATE,
+  boost: PICKUP_DURATION_FRAMES.boost / TICK_RATE,
+  double: PICKUP_DURATION_FRAMES.double / TICK_RATE,
+};
 
 export interface UiHandlers {
   onStart(): void;
@@ -49,7 +91,6 @@ const PU_KEYS: Record<PickupType, 'magnetUntil' | 'boostUntil' | 'doubleUntil'> 
 };
 const PU_ORDER: PickupType[] = ['magnet', 'boost', 'double'];
 const MODE_LABEL: Record<GameMode, string> = { race: '争霸赛', landmark: '地标挑战' };
-const HOLE_NAME = Object.fromEntries(HOLE_DEFS.map((h) => [h.id, h.name]));
 
 function $(id: string): HTMLElement {
   const el = document.getElementById(id);
@@ -74,6 +115,9 @@ export class GameUI {
   private readonly hud = $('hud');
   private readonly menu = $('screen-menu');
   private readonly pause = $('screen-pause');
+  private readonly onlinePause = $('screen-online-pause');
+  private readonly onlinePauseRoom = $('online-pause-room');
+  private readonly onlinePauseScore = $('online-pause-score');
   private readonly result = $('screen-result');
   private readonly fxLayer = $('fx-layer');
   private readonly toastEl = $('toast');
@@ -93,7 +137,10 @@ export class GameUI {
   private readonly growthFill = $('hud-growth-fill');
   private readonly scoreEl = $('hud-score');
   private readonly multEl = $('hud-mult');
+  private readonly bestLabelEl = $('hud-best-label');
   private readonly bestEl = $('hud-best');
+  private readonly onlineEl = $('hud-online');
+  private readonly onlineTextEl = $('hud-online-text');
   private readonly levelEl = $('hud-level');
   private readonly radiusEl = $('hud-radius');
   private readonly nextEl = $('hud-next');
@@ -112,8 +159,6 @@ export class GameUI {
   private muted = false;
 
   constructor() {
-    const h = this.hud;
-    void h;
     this.showMenu();
   }
 
@@ -141,8 +186,10 @@ export class GameUI {
   // -----------------------------------------------------------------------
 
   showMenu(): void {
+    this.app.classList.remove('is-online');
     this.menu.classList.remove('is-hidden');
     this.pause.classList.add('is-hidden');
+    this.onlinePause.classList.add('is-hidden');
     this.result.classList.add('is-hidden');
     this.hud.classList.add('is-hidden');
     this.hideJoystick();
@@ -150,22 +197,113 @@ export class GameUI {
     this.hideToast();
     this.hideRespawn();
     this.clearLandmarkPointers();
+    this.hideOnlineStatus();
   }
 
   enterGameplay(): void {
+    this.app.classList.remove('is-online');
     this.menu.classList.add('is-hidden');
     this.pause.classList.add('is-hidden');
+    this.onlinePause.classList.add('is-hidden');
     this.result.classList.add('is-hidden');
     this.hud.classList.remove('is-hidden');
     this.hideJoystick();
     this.clearPopups();
     this.hideToast();
     this.hideRespawn();
+    this.hideOnlineStatus();
     this.cache.clear();
     this.powerupSignature = '';
     this.powerupsEl.innerHTML = '';
     this.pointersEl.innerHTML = '';
     this.pointerSignature = '';
+  }
+
+  /** Enter the live online HUD (lobby overlay hides itself once the server round is running). */
+  enterOnlineGameplay(): void {
+    this.app.classList.add('is-online');
+    this.menu.classList.add('is-hidden');
+    this.pause.classList.add('is-hidden');
+    this.onlinePause.classList.add('is-hidden');
+    this.result.classList.add('is-hidden');
+    this.hud.classList.remove('is-hidden');
+    this.hideJoystick();
+    this.clearPopups();
+    this.hideToast();
+    this.hideRespawn();
+    this.clearLandmarkPointers();
+    this.cache.clear();
+    this.powerupSignature = '';
+    this.powerupsEl.innerHTML = '';
+    this.pointersEl.innerHTML = '';
+    this.pointerSignature = '';
+  }
+
+  /** Leave online round visuals and return to the single-player backdrop under the lobby. */
+  leaveOnlineGameplay(): void {
+    this.app.classList.remove('is-online');
+    this.onlinePause.classList.add('is-hidden');
+    this.pause.classList.add('is-hidden');
+    this.result.classList.add('is-hidden');
+    this.hud.classList.add('is-hidden');
+    this.hideJoystick();
+    this.hideRespawn();
+    this.clearPopups();
+    this.hideToast();
+    this.clearLandmarkPointers();
+    this.hideOnlineStatus();
+  }
+
+  /** Hide the live HUD while the lobby shows the authoritative online result panel. */
+  showOnlineBackdropResult(): void {
+    // A refreshed tab can restore directly into an ended match before ever entering the online HUD,
+    // so clear every single-player overlay (menu/pause/result) as well.
+    this.menu.classList.add('is-hidden');
+    this.pause.classList.add('is-hidden');
+    this.result.classList.add('is-hidden');
+    this.hud.classList.add('is-hidden');
+    this.onlinePause.classList.add('is-hidden');
+    this.hideJoystick();
+    this.hideRespawn();
+    this.clearPopups();
+    this.clearLandmarkPointers();
+  }
+
+  showOnlinePause(roomCode: string, score: number): void {
+    this.menu.classList.add('is-hidden');
+    this.pause.classList.add('is-hidden');
+    this.result.classList.add('is-hidden');
+    this.onlinePauseRoom.textContent = roomCode || '------';
+    this.onlinePauseScore.textContent = formatScore(score);
+    this.onlinePause.classList.remove('is-hidden');
+    this.toastEl.classList.add('is-hidden');
+    this.hideJoystick();
+    this.clearPopups();
+  }
+
+  hideOnlinePause(): void {
+    this.onlinePause.classList.add('is-hidden');
+  }
+
+  isOnlinePauseOpen(): boolean {
+    return !this.onlinePause.classList.contains('is-hidden');
+  }
+
+  updateOnlineStatus(info: OnlineStatusInfo): void {
+    // The room code already sits in the top-left score card; the bottom-left chip only carries
+    // the connection lamp + latency (or reconnect / spectator state).
+    const parts: string[] = [];
+    if (info.spectator) parts.push('观战中');
+    if (info.connection !== 'connected') parts.push('重连中');
+    else if (info.rttMs !== null) parts.push(`${Math.max(0, Math.round(info.rttMs))} ms`);
+    else parts.push('已连接');
+    const text = parts.join(' · ');
+    if (this.setCached('onlineStatus', text)) this.onlineTextEl.textContent = text;
+    this.onlineEl.classList.toggle('is-warn', info.connection !== 'connected' || info.spectator);
+  }
+
+  hideOnlineStatus(): void {
+    this.onlineEl.classList.remove('is-warn');
   }
 
   showPause(state: SimState): void {
@@ -176,6 +314,7 @@ export class GameUI {
     this.hideJoystick();
     this.hud.classList.add('is-hidden');
     this.clearLandmarkPointers();
+    this.clearPopups();
   }
 
   hidePause(): void {
@@ -190,6 +329,7 @@ export class GameUI {
     this.hideRespawn();
     this.hideToast();
     this.clearLandmarkPointers();
+    this.clearPopups();
     const win = result.outcome === 'win';
     const panel = $('result-panel');
     panel.classList.toggle('is-win', win);
@@ -227,7 +367,7 @@ export class GameUI {
         `<div class="res-row${r.isHuman ? ' is-me' : ''}" data-rank="${rank}">` +
           `<span class="res-rank">${rank}</span>` +
           `<span class="res-dot" style="--c:${r.colorA}"></span>` +
-          `<span class="res-name">${r.name}</span>` +
+          `<span class="res-name">${escapeHtml(r.name)}</span>` +
           `<span class="res-score">${formatScore(r.score)}</span>` +
           `</div>`,
       );
@@ -236,10 +376,6 @@ export class GameUI {
     this.result.classList.remove('is-hidden');
     const btn = $('btn-again');
     btn.textContent = '再来一局';
-  }
-
-  toggleHomeButtonLabel(): void {
-    // reserved for future mode-specific copy
   }
 
   setMenuMode(mode: GameMode, records: Records): void {
@@ -278,6 +414,8 @@ export class GameUI {
       btn.setAttribute('aria-pressed', muted ? 'true' : 'false');
     }
     this.pauseMuteLabel.textContent = muted ? '声音已关' : '声音开启';
+    const onlineMute = document.getElementById('btn-online-mute');
+    if (onlineMute) onlineMute.textContent = muted ? '开启声音' : '静音';
   }
 
   isMuted(): boolean {
@@ -288,7 +426,7 @@ export class GameUI {
   // HUD live values
   // -----------------------------------------------------------------------
 
-  updateHud(state: SimState, records: Records): void {
+  updateHud(state: SimState, records: Records, online: OnlineHudContext | null = null): void {
     const player = state.holes.find((h) => h.isHuman);
     if (!player) return;
     const now = state.now;
@@ -303,10 +441,12 @@ export class GameUI {
     // score + best + multiplier tag
     const scoreText = formatScore(player.score);
     if (this.setCached('score', scoreText)) this.scoreEl.textContent = scoreText;
-    const bestText = formatScore(records[state.mode].best);
+    const bestLabel = online ? '房间' : '本地最佳';
+    if (this.setCached('bestLabel', bestLabel)) this.bestLabelEl.textContent = bestLabel;
+    const bestText = online ? online.roomCode : formatScore(records[state.mode].best);
     if (this.setCached('best', bestText)) this.bestEl.textContent = bestText;
     const doubleActive = player.doubleUntil > now;
-    const mult = (doubleActive ? 2 : 1) * (state.goldRushActive ? 2 : 1);
+    const mult = bonusMultiplier(doubleActive, state.goldRushActive);
     if (this.setCached('mult', String(mult))) {
       this.multEl.classList.toggle('is-hidden', mult <= 1);
       this.multEl.classList.toggle('x4', mult >= 4);
@@ -336,16 +476,39 @@ export class GameUI {
     if (this.setCached('next', nextText)) this.nextEl.textContent = nextText;
 
     // ranking + leaderboard
-    const ranked = rankHoles(state.holes);
-    const rank = ranked.findIndex((h) => h.isHuman) + 1;
+    // Online: competition ranking (1 + number of strictly higher scores → ties share a rank, matching
+    // the server result rule) and ties are listed by the server's fixed seat order (never local-first).
+    // Offline keeps the original single-player ranking unchanged.
+    const seatMap = online ? new Map(online.seats.map((seat) => [seat.playerId, seat])) : null;
+    let ranked: HoleState[];
+    if (online) {
+      const seatOf = (id: string): number => seatMap?.get(id)?.seat ?? Number.MAX_SAFE_INTEGER;
+      ranked = [...state.holes].sort((a, b) => {
+        if (b.score !== a.score) return b.score - a.score;
+        const sa = seatOf(a.id);
+        const sb = seatOf(b.id);
+        if (sa !== sb) return sa - sb;
+        return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+      });
+    } else {
+      ranked = rankHoles(state.holes);
+    }
+    const onlineRanks = online ? ranked.map((h) => 1 + ranked.reduce((n, o) => n + (o.score > h.score ? 1 : 0), 0)) : null;
+    const rankOfIndex = (i: number): number => (onlineRanks ? onlineRanks[i] : i + 1);
+    const playerIdx = ranked.findIndex((h) => h.isHuman);
+    const rank = playerIdx >= 0 ? rankOfIndex(playerIdx) : 1;
     if (this.setCached('rankMini', String(rank))) this.rankMiniEl.textContent = `第 ${rank} 名`;
     const lbHtml = ranked
       .map((h, i) => {
+        const seat = seatMap?.get(h.id);
+        const aiTag = seat && (seat.isAiFill || seat.aiControlled) ? '<span class="lb-ai">AI</span>' : '';
+        const rowRank = rankOfIndex(i);
+        // Nicknames are user-supplied text: always escape before inserting into innerHTML.
         return (
-          `<div class="lb-row${h.isHuman ? ' is-me' : ''}${h.alive ? '' : ' is-dead'}" data-rank="${i + 1}">` +
-          `<span class="lb-rank">${i + 1}</span>` +
-          `<span class="lb-dot" style="--c:${h.colorA}"></span>` +
-          `<span class="lb-name">${h.name}</span>` +
+          `<div class="lb-row${h.isHuman ? ' is-me' : ''}${h.alive ? '' : ' is-dead'}" data-rank="${rowRank}" data-hole="${escapeHtml(h.id)}">` +
+          `<span class="lb-rank">${rowRank}</span>` +
+          `<span class="lb-dot" style="--c:${escapeHtml(h.colorA)}"></span>` +
+          `<span class="lb-name">${escapeHtml(h.name)}${aiTag}</span>` +
           `<span class="lb-score">${formatScore(h.score)}</span>` +
           `</div>`
         );
@@ -373,7 +536,29 @@ export class GameUI {
       const secs = Math.max(0, Math.ceil(state.goldRushEndsAt - now));
       badges += `<span class="event-badge gold">金潮 ×2<i>${secs}s</i></span>`;
     }
-    if (player.combo >= 2 && now < player.comboUntil) {
+    if (online) {
+      // Online late objective = the server's three shared gold crates (telegraph 85.05s → spawn 90.05s).
+      if (state.mode === 'race' && state.lateWarned && !state.lateSpawned) {
+        const secs = Math.max(0, Math.ceil(state.lateSpawnAt - now));
+        badges += `<span class="event-badge gold">金箱预告<i>${secs}s</i></span>`;
+      } else if (state.mode === 'race' && state.lateSpawned) {
+        let remaining = 0;
+        for (const id of Object.keys(state.entities)) {
+          if (id.startsWith('gold_') && state.entities[id].active) remaining += 1;
+        }
+        if (remaining > 0) badges += `<span class="event-badge gold">金箱<i>剩 ${remaining}</i></span>`;
+      }
+    } else if (state.mode === 'race' && state.lateWarned && !state.lateSpawned) {
+      const secs = Math.max(0, Math.ceil(state.lateSpawnAt - now));
+      badges += `<span class="event-badge drop">空投预告<i>${secs}s</i></span>`;
+    } else if (state.mode === 'race' && state.lateSpawned) {
+      let remaining = 0;
+      for (const id of Object.keys(state.entities)) {
+        if ((id.startsWith('cargo_') || id.startsWith('drop_')) && state.entities[id].active) remaining += 1;
+      }
+      if (remaining > 0) badges += `<span class="event-badge drop">尾盘空投<i>剩 ${remaining}</i></span>`;
+    }
+    if (player.combo >= 2 && now < player.comboUntil && comboMultiplier(player.combo) >= 2) {
       const cm = comboMultiplier(player.combo);
       badges += `<span class="event-badge combo">连吞 ×${cm}<i>${player.combo} 连</i></span>`;
     }
@@ -402,11 +587,31 @@ export class GameUI {
       const timeEl = chip.querySelector<HTMLElement>('.pu-time');
       const barEl = chip.querySelector<HTMLElement>('.pu-bar span');
       if (timeEl) timeEl.textContent = `${remaining.toFixed(1)}s`;
-      if (barEl) barEl.style.width = `${Math.min(100, (remaining / PU_DURATION[type]) * 100).toFixed(1)}%`;
+      const duration = online ? ONLINE_PU_DURATION[type] : PU_DURATION[type];
+      if (barEl) barEl.style.width = `${Math.min(100, (remaining / duration) * 100).toFixed(1)}%`;
     }
 
     // respawn banner countdown
-    if (this.respawnInfo) {
+    if (online) {
+      if (player.alive) {
+        if (this.respawnInfo) this.hideRespawn();
+      } else {
+        const respawnAt = player.respawnAt;
+        if (Number.isFinite(respawnAt) && respawnAt > 0) {
+          // Refresh / full-snapshot reconnect during death does not replay playerDeath, and a same-round
+          // reconnect may find a second death: sync to the latest authoritative respawnAt with a neutral
+          // countdown, never carrying over an earlier killer/penalty or stale deadline.
+          if (!this.respawnInfo || this.respawnInfo.respawnAt !== respawnAt) this.showRespawnNeutral(respawnAt);
+          const info = this.respawnInfo;
+          if (info) {
+            const left = Math.max(0, info.respawnAt - now);
+            if (this.respawnCountEl) this.respawnCountEl.textContent = `${left.toFixed(1)}s`;
+          }
+        } else if (this.respawnInfo) {
+          this.hideRespawn();
+        }
+      }
+    } else if (this.respawnInfo) {
       if (player.alive) {
         this.hideRespawn();
       } else {
@@ -438,9 +643,23 @@ export class GameUI {
       el.style.left = `${item.x.toFixed(1)}px`;
       el.style.top = `${item.y.toFixed(1)}px`;
       const arrow = el.querySelector<HTMLElement>('.lm-arrow');
-      if (arrow) arrow.style.transform = `rotate(${item.angle.toFixed(1)}deg)`;
       const dist = el.querySelector<HTMLElement>('.lm-dist');
-      if (dist) dist.textContent = `${Math.max(1, Math.round(item.distance))}m`;
+      const narrow = window.innerWidth <= 760;
+      const arrowOff = narrow ? 25 : 29;
+      const distOff = narrow ? 25 : 31;
+      const ry = Math.sin(((item.angle - 90) * Math.PI) / 180);
+      if (arrow) {
+        const rad = ((item.angle - 90) * Math.PI) / 180;
+        const ox = Math.cos(rad) * arrowOff;
+        const oy = Math.sin(rad) * arrowOff;
+        arrow.style.transform = `translate(-50%, -50%) translate(${ox.toFixed(1)}px, ${oy.toFixed(1)}px) rotate(${item.angle.toFixed(1)}deg)`;
+      }
+      if (dist) {
+        dist.textContent = `${Math.max(1, Math.round(item.distance))}m`;
+        // Keep the distance tag on the opposite side of the arrow so the two never overlap.
+        const dy = ry > 0.28 ? -distOff : distOff;
+        dist.style.transform = `translate(-50%, -50%) translateY(${dy}px)`;
+      }
     }
   }
 
@@ -464,9 +683,17 @@ export class GameUI {
   showRespawn(killerName: string, penalty: number, respawnAt: number): void {
     this.respawnInfo = { killerName, penalty, respawnAt };
     this.respawnTextEl.innerHTML =
-      `被 <b>${killerName}</b> 吞掉` +
+      `被 <b>${escapeHtml(killerName)}</b> 吞掉` +
       (penalty > 0 ? ` <span class="respawn-pen">-${formatScore(penalty)}</span>` : '') +
       ` · <em>0.0s</em> 后重生`;
+    this.respawnCountEl = this.respawnTextEl.querySelector('em');
+    this.respawnEl.classList.remove('is-hidden');
+  }
+
+  /** Neutral restart countdown restored from authoritative state (no killer name, no penalty). */
+  private showRespawnNeutral(respawnAt: number): void {
+    this.respawnInfo = { killerName: '', penalty: 0, respawnAt };
+    this.respawnTextEl.innerHTML = '重生中 · <em>0.0s</em> 后重生';
     this.respawnCountEl = this.respawnTextEl.querySelector('em');
     this.respawnEl.classList.remove('is-hidden');
   }
@@ -510,7 +737,7 @@ export class GameUI {
     const vh = window.innerHeight;
     const minY = vw <= 760 ? 156 : 182;
     return {
-      x: Math.max(64, Math.min(vw - 64, x)),
+      x: Math.max(96, Math.min(vw - 96, x)),
       y: Math.max(minY, Math.min(vh - 118, y)),
     };
   }
@@ -544,6 +771,7 @@ export class GameUI {
     else if (combo >= 2 && comboMultiplier(combo) >= 2) tag = `连吞 ×${comboMultiplier(combo)}`;
     if (opts.kind === 'landmark') tag = tag ? `${tag} · 地标` : '地标';
     if (opts.kind === 'gold') tag = tag ? `${tag} · 金潮` : '金潮';
+    if (opts.kind === 'gold_online') tag = tag ? `${tag} · 金箱` : '金箱';
     const el = document.createElement('div');
     el.className = `popup score ${tier}`;
     el.style.setProperty('--dur', '1.05s');
@@ -552,12 +780,13 @@ export class GameUI {
     this.appendPopup(el, x, y, 1080);
   }
 
-  popupPickup(x: number, y: number, type: PickupType, duration: number): void {
+  popupPickup(x: number, y: number, type: PickupType, duration: number, who?: string): void {
     const el = document.createElement('div');
     el.className = `popup pickup ${type}`;
     el.style.setProperty('--dur', '0.95s');
     el.style.setProperty('--rise', '66px');
-    el.innerHTML = `<span class="popup-main">${PU_NAME[type]} ${duration}s</span>`;
+    const label = who ? `${who} · ${PU_NAME[type]} ${duration.toFixed(1)}s` : `${PU_NAME[type]} ${duration.toFixed(1)}s`;
+    el.innerHTML = `<span class="popup-main">${escapeHtml(label)}</span>`;
     this.appendPopup(el, x, y, 980);
   }
 
@@ -593,10 +822,6 @@ export class GameUI {
 
   hideJoystick(): void {
     this.joystickEl.classList.add('is-hidden');
-  }
-
-  setHelpText(_kind: string): void {
-    // Hook kept for future onboarding; not used to keep the HUD uncluttered.
   }
 }
 

@@ -1,0 +1,1839 @@
+// OnlineSession: the single integration point for friend-room multiplayer.
+//
+//  - Implements LobbyController so LobbyUI can drive entry / room / countdown / result.
+//  - Connects to the same-origin /ws endpoint only after the player enters online mode
+//    (create, join, or restore of a tab-local reconnect credential).
+//  - Keeps the authoritative MatchView (shared/protocol.ts) strictly separate from the
+//    render-only prediction/interpolation layers.
+//  - Exposes the main-flow hook API: setMoveInput / setInputEnabled / sampleDisplay /
+//    leaveRoom / restore / destroy.
+import {
+  FRAME_COUNT,
+  MAX_MATCH_SEATS,
+  PROTOCOL_VERSION,
+  RECONNECT_GRACE_FRAMES,
+  TICK_MS,
+  applyDelta,
+  createViewFromFull,
+  type ClientMessage,
+  type DeltaMessage,
+  type ErrorMessage,
+  type FullSnapshot,
+  type GoldCratePosition,
+  type InputMessage,
+  type LeftMessage,
+  type MatchResult,
+  type MatchView,
+  type NetEvent,
+  type ReconnectMessage,
+  type ResultMessage,
+  type RoomState,
+  type ServerMessage,
+  type WelcomeMessage,
+} from '../../shared/protocol';
+import type { SimEvent, SimState } from '../../src/game/sim/types';
+import type { LobbyController } from '../lobby/controller';
+import {
+  buildResultView,
+  colorOption,
+  createInitialLobbyState,
+  sanitizeRoomCode,
+  saveProfile,
+  truncateNickname,
+  type ConnectionState,
+  type LobbyViewState,
+  type OnlinePhase,
+  type OnlineResultView,
+  type PlayerProfile,
+  type RoomView,
+} from '../lobby/model';
+import { InputScheduler } from './input';
+import {
+  LocalPredictor,
+  normalizeMove,
+  type AuthoritativeMotion,
+  type MoveInput,
+  type PhysicsConfig,
+  type PredictorDiagnostics,
+  type PredictorOptions,
+} from '../sync/predict';
+import { PoseTrack } from '../sync/interpolate';
+import {
+  WsTransport,
+  resolveWsUrl,
+  type TransportCallbacks,
+  type TransportCloseInfo,
+  type WsTransportOptions,
+} from './transport';
+import {
+  buildSimState,
+  errorTextFromServer,
+  isTerminalReconnectError,
+  mapInfoFromLayout,
+  mapNetEvents,
+  mapRoomState,
+  pedVisualFromNetEntity,
+  resultViewFromMatchResult,
+  seatInfos,
+  type OnlineMapInfo,
+  type OnlineSeatInfo,
+  type VisualEntityPose,
+  type VisualHolePose,
+  type VisualOverrides,
+  type VisualPedState,
+} from './worldView';
+import type { RttSample } from '../sync/clock';
+
+export const RECONNECT_GRACE_MS = RECONNECT_GRACE_FRAMES * TICK_MS; // 15 s
+const ENTRY_TIMEOUT_MS = 10000;
+const PED_TRACK_MAX_SAMPLES = 24;
+
+interface PedTrackSample {
+  at: number;
+  tick: number;
+  ped: VisualPedState | null;
+}
+
+/**
+ * Picks the pedestrian state belonging to the interpolated render time using the same rule as
+ * PoseTrack: the newest sample with at <= renderTime (the "from" sample of the active bracket),
+ * or the first sample when renderTime precedes the buffer, or the latest sample while holding.
+ * Discrete mode switches therefore happen exactly when the interpolated pose reaches that sample.
+ */
+function samplePedAt(samples: readonly PedTrackSample[], renderTimeMs: number): VisualPedState | null {
+  let pick = samples[0];
+  for (let i = samples.length - 1; i >= 0; i--) {
+    if (samples[i].at <= renderTimeMs) {
+      pick = samples[i];
+      break;
+    }
+  }
+  return pick.ped;
+}
+const RECONNECT_RESPONSE_TIMEOUT_MS = 5000;
+const FULL_REQUEST_THROTTLE_MS = 250;
+
+export interface ReconnectCredential {
+  v: 1;
+  roomId: string;
+  matchId: string;
+  playerId: string;
+  reconnectToken: string;
+  roundNumber: number;
+}
+
+export interface CredentialStore {
+  load(): ReconnectCredential | null;
+  save(credential: ReconnectCredential): void;
+  clear(): void;
+}
+
+export const RECONNECT_STORAGE_KEY = 'bh.online.reconnect.v1';
+
+function isValidCredential(v: unknown): v is ReconnectCredential {
+  if (!v || typeof v !== 'object') return false;
+  const c = v as Partial<ReconnectCredential>;
+  return (
+    c.v === 1 &&
+    typeof c.roomId === 'string' &&
+    c.roomId.length > 0 &&
+    typeof c.matchId === 'string' &&
+    c.matchId.length > 0 &&
+    typeof c.playerId === 'string' &&
+    c.playerId.length > 0 &&
+    typeof c.reconnectToken === 'string' &&
+    c.reconnectToken.length > 0
+  );
+}
+
+/** Per-tab (sessionStorage) credential store; falls back to memory when storage is unavailable. */
+export class SessionCredentialStore implements CredentialStore {
+  private memory: ReconnectCredential | null = null;
+  private readonly key: string;
+
+  constructor(key = RECONNECT_STORAGE_KEY) {
+    this.key = key;
+  }
+
+  load(): ReconnectCredential | null {
+    try {
+      const raw = sessionStorage.getItem(this.key);
+      if (raw) {
+        const parsed: unknown = JSON.parse(raw);
+        if (isValidCredential(parsed)) return { ...parsed, roundNumber: Number.isFinite(parsed.roundNumber) ? parsed.roundNumber : 1 };
+      }
+      return this.memory;
+    } catch {
+      return this.memory;
+    }
+  }
+
+  save(credential: ReconnectCredential): void {
+    this.memory = { ...credential };
+    try {
+      sessionStorage.setItem(this.key, JSON.stringify(credential));
+    } catch {
+      // storage blocked: memory copy still covers reload-free reconnects
+    }
+  }
+
+  clear(): void {
+    this.memory = null;
+    try {
+      sessionStorage.removeItem(this.key);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export class MemoryCredentialStore implements CredentialStore {
+  private value: ReconnectCredential | null = null;
+  load(): ReconnectCredential | null {
+    return this.value ? { ...this.value } : null;
+  }
+  save(credential: ReconnectCredential): void {
+    this.value = { ...credential };
+  }
+  clear(): void {
+    this.value = null;
+  }
+}
+
+export interface OnlineDisplayFrame {
+  roundId: string;
+  tick: number;
+  phase: 'playing' | 'ended';
+  /** Render-ready state. Local hole uses predicted display position; scores/radius/entities are authoritative. */
+  sim: SimState;
+  /** Local hole ID for this client (never assume 'player' or seat 0). */
+  selfHoleId: string;
+  selfSeat: number | null;
+  seats: OnlineSeatInfo[];
+  /** Server map initialisation data for this match. */
+  map: OnlineMapInfo;
+  /** One-shot mapped events since the previous sampleDisplay call. */
+  events: SimEvent[];
+  /** Raw authoritative events (incl. goldPreview / goldSpawn) since the previous call. */
+  netEvents: NetEvent[];
+  result: OnlineResultView | null;
+  spectator: boolean;
+  goldActive: boolean;
+  goldPreview: GoldCratePosition[] | null;
+  rttMs: number | null;
+  prediction: PredictorDiagnostics;
+  remoteHoldingMs: number;
+  interpDelayMs: number;
+}
+
+export interface OnlineRoundInfo {
+  roomId: string;
+  matchId: string;
+  roundNumber: number;
+  selfId: string;
+  selfSeat: number | null;
+  map: OnlineMapInfo;
+  seats: OnlineSeatInfo[];
+}
+
+export interface OnlineClientOptions {
+  /** Optional transport overrides (tests inject a fake socket factory / url / timeouts). */
+  transport?: Partial<WsTransportOptions>;
+  /** Monotonic clock in ms (defaults to performance.now). */
+  now?: () => number;
+  /** Wall clock in ms for UI countdown deadlines (defaults to Date.now). */
+  wallNow?: () => number;
+  interpDelayMs?: number;
+  physics?: Partial<PhysicsConfig>;
+  predictor?: Partial<PredictorOptions>;
+  /** Run the internal 25 ms timer for heartbeat / input pacing / reconnect backoff (default true). */
+  autoTick?: boolean;
+  tickIntervalMs?: number;
+  credentialStore?: CredentialStore;
+  onPhaseChange?: (phase: OnlinePhase, result: OnlineResultView | null) => void;
+  onRoundStart?: (info: OnlineRoundInfo) => void;
+  onRoundEnd?: (result: OnlineResultView) => void;
+}
+
+function defaultMonotonicNow(): number {
+  return typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+}
+
+function defaultWallNow(): number {
+  return Date.now();
+}
+
+export class OnlineSession implements LobbyController {
+  private readonly options: OnlineClientOptions;
+  private readonly now: () => number;
+  private readonly wallNow: () => number;
+  private readonly store: CredentialStore;
+  private readonly transport: WsTransport;
+  private readonly predictor: LocalPredictor;
+  private readonly scheduler: InputScheduler;
+  private readonly interpDelayMs: number;
+
+  private state: LobbyViewState;
+  private readonly listeners = new Set<(state: LobbyViewState) => void>();
+
+  // Identity / room
+  private selfId: string | null = null;
+  private credential: ReconnectCredential | null = null;
+  private room: RoomState | null = null;
+  private lastRoomId: string | null = null;
+  private roomRoundNumber = 0;
+  private lastFullMatchId: string | null = null;
+  private resultView: OnlineResultView | null = null;
+  private rematchPending = false;
+  private lastNotifiedPhase: OnlinePhase | null = null;
+  /**
+   * Sticky lobby error for a failed start (server: error START_FAILED, immediately followed by
+   * roomState(lobby, nobody ready)). Kept across those lobby snapshots so the reason stays visible
+   * and players can ready up again; cleared on the next local lobby interaction, a successful
+   * countdown/start, leaving the room, or switching rooms/rounds.
+   */
+  private lobbyFailure: string | null = null;
+
+  // Authoritative world (never mutated by prediction/interpolation)
+  private view: MatchView | null = null;
+  private lastWorldAt = 0;
+  private spectator = false;
+  private pendingEnded = false;
+  private pendingSimEvents: SimEvent[] = [];
+  private pendingRawEvents: NetEvent[] = [];
+  private readonly holeTracks = new Map<string, PoseTrack>();
+  private readonly entityTracks = new Map<string, PoseTrack>();
+  /** IDs of layout entities that have a routeId (periodic server pose updates: pedestrians / moving cars). */
+  private readonly routeEntityIds = new Set<string>();
+  /** Pedestrian animation-state samples kept in lockstep with each entity pose sample (same `at` clock). */
+  private readonly pedTracks = new Map<string, PedTrackSample[]>();
+  private fullRequestAt = -Infinity;
+
+  // Local input / prediction
+  private inputRaw = { x: 0, z: 0 };
+  private inputEnabled = true;
+  private pageActive = true;
+  private lastTickAt = 0;
+  private lastRttUiAt = -Infinity;
+
+  // Connection / reconnect
+  private pendingCommand: ClientMessage | null = null;
+  private pendingPurpose: 'entry' | 'reconnect' | null = null;
+  private entryTimeoutAt: number | null = null;
+  private reconnectActive = false;
+  private reconnectDeadlineMono = 0;
+  private reconnectNextAttemptAt = 0;
+  private reconnectAttempt = 0;
+  private awaitingReconnectFullSince = -1;
+  private reconnectCounter = 0;
+  private requestCounter = 0;
+
+  // Timer
+  private ticker: ReturnType<typeof setInterval> | null = null;
+  private destroyed = false;
+
+  constructor(options: OnlineClientOptions = {}) {
+    this.options = options;
+    this.now = options.now ?? defaultMonotonicNow;
+    this.wallNow = options.wallNow ?? defaultWallNow;
+    this.store = options.credentialStore ?? new SessionCredentialStore();
+    this.interpDelayMs = Math.max(0, options.interpDelayMs ?? 100);
+
+    const profile = this.loadInitialProfile();
+    this.state = createInitialLobbyState(profile);
+    this.predictor = new LocalPredictor({ physics: options.physics, ...(options.predictor ?? {}) });
+    this.scheduler = new InputScheduler({ sampleIntervalMs: 50 });
+
+    let url = options.transport?.url;
+    if (!url) {
+      url = typeof window !== 'undefined' && window.location ? resolveWsUrl(window.location) : 'ws://127.0.0.1:8080/ws';
+    }
+    const callbacks: TransportCallbacks = {
+      onOpen: (gen, nowMs) => this.handleOpen(gen, nowMs),
+      onMessage: (message, gen, nowMs) => this.handleMessage(message, gen, nowMs),
+      onClose: (info, nowMs) => this.handleClose(info, nowMs),
+      onRtt: (sample, gen) => this.handleRtt(sample, gen),
+    };
+    this.transport = new WsTransport(callbacks, { ...(options.transport ?? {}), url, now: this.now });
+    this.lastTickAt = this.now();
+    this.bindPageEvents();
+  }
+
+  private loadInitialProfile(): PlayerProfile {
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem('bh.online.profile.v1');
+        if (raw) {
+          const parsed = JSON.parse(raw) as Partial<PlayerProfile> | null;
+          if (parsed && typeof parsed.name === 'string') {
+            return { name: truncateNickname(parsed.name), colorId: colorOption(String(parsed.colorId ?? 'pink')).id };
+          }
+        }
+      }
+    } catch {
+      // storage unavailable
+    }
+    return { name: '', colorId: 'pink' };
+  }
+
+  // -------------------------------------------------------------------------
+  // LobbyController surface
+  // -------------------------------------------------------------------------
+
+  getViewState(): LobbyViewState {
+    return this.state;
+  }
+
+  subscribe(listener: (state: LobbyViewState) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  updateProfile(profile: PlayerProfile): void {
+    const next: PlayerProfile = {
+      name: truncateNickname(profile.name),
+      colorId: colorOption(profile.colorId).id,
+    };
+    this.state = { ...this.state, profile: next };
+    saveProfile(next);
+    this.emit();
+  }
+
+  createRoom(): void {
+    if (this.state.busy) return;
+    const name = this.sanitizeName(this.state.profile.name);
+    if (!name) {
+      this.showEntryError('先给自己起个昵称');
+      return;
+    }
+    this.beginEntryAttempt({
+      type: 'createRoom',
+      name,
+      color: this.state.profile.colorId,
+      requestId: `req-${++this.requestCounter}`,
+    });
+  }
+
+  joinRoom(code: string): void {
+    if (this.state.busy) return;
+    const name = this.sanitizeName(this.state.profile.name);
+    const cleanCode = sanitizeRoomCode(code);
+    if (!name) {
+      this.showEntryError('先给自己起个昵称');
+      return;
+    }
+    if (cleanCode.length !== 6) {
+      this.showEntryError('请输入六位房间码');
+      return;
+    }
+    this.beginEntryAttempt({
+      type: 'joinRoom',
+      code: cleanCode,
+      name,
+      color: this.state.profile.colorId,
+      requestId: `req-${++this.requestCounter}`,
+    });
+  }
+
+  setReady(ready: boolean): void {
+    const room = this.room;
+    if (!room || room.phase !== 'lobby') return;
+    this.lobbyFailure = null;
+    this.state = { ...this.state, error: null };
+    this.transport.send({ type: 'ready', roomId: room.roomId, ready: Boolean(ready) });
+    this.emit();
+  }
+
+  setAiFill(enabled: boolean): void {
+    const room = this.room;
+    if (!room || room.phase !== 'lobby' || !this.isSelfHost(room)) return;
+    this.lobbyFailure = null;
+    this.state = { ...this.state, error: null };
+    this.transport.send({ type: 'setAiFill', roomId: room.roomId, enabled: Boolean(enabled) });
+    this.emit();
+  }
+
+  startGame(): void {
+    const room = this.room;
+    if (!room || room.phase !== 'lobby' || !this.isSelfHost(room)) return;
+    this.lobbyFailure = null;
+    this.state = { ...this.state, error: null };
+    this.transport.send({ type: 'start', roomId: room.roomId });
+    this.emit();
+  }
+
+  rematch(): void {
+    const result = this.resultView;
+    if (!result || this.rematchPending) return;
+    const roomId = this.view?.roomId ?? this.credential?.roomId ?? this.room?.roomId ?? result.roomCode;
+    const matchId = this.view?.matchId ?? this.credential?.matchId ?? result.roundId;
+    this.lobbyFailure = null;
+    this.rematchPending = true;
+    this.resultView = { ...result, rematchPending: true };
+    this.state = { ...this.state, result: this.resultView, error: null };
+    this.transport.send({ type: 'rematch', roomId, matchId });
+    this.emit();
+  }
+
+  reconnectNow(): void {
+    if (!this.reconnectActive) return;
+    const now = this.now();
+    if (now >= this.reconnectDeadlineMono) {
+      this.failReconnect('重连超时，已退出对局');
+      return;
+    }
+    // Drop any in-flight attempt and retry immediately.
+    this.transport.close();
+    this.pendingPurpose = null;
+    this.awaitingReconnectFullSince = -1;
+    this.reconnectNextAttemptAt = now;
+    this.attemptReconnect(now);
+  }
+
+  leaveRoom(): void {
+    const roomId = this.view?.roomId ?? this.credential?.roomId ?? this.room?.roomId ?? null;
+    const matchId = this.view?.matchId ?? this.credential?.matchId ?? undefined;
+    if (this.transport.isOpen && roomId && (this.state.phase !== 'entry' || this.room)) {
+      this.transport.send({ type: 'leave', roomId, ...(matchId ? { matchId } : {}) });
+    }
+    this.resetToEntry(null);
+  }
+
+  closeEntry(): void {
+    if (this.state.phase !== 'entry') return;
+    if (this.state.busy || this.state.connection === 'connecting') {
+      this.clearEntryAttempt();
+      this.transport.close();
+      this.state = { ...this.state, busy: false, connection: 'idle', error: null };
+      this.stopTickerIfIdle();
+    } else if (this.state.error !== null) {
+      this.state = { ...this.state, error: null };
+    } else {
+      return;
+    }
+    this.emit();
+  }
+
+  // -------------------------------------------------------------------------
+  // Main-flow hook API
+  // -------------------------------------------------------------------------
+
+  /**
+   * Restores a round after a page refresh using the tab-local reconnect
+   * credential. Call once at app boot; returns false (and never opens a socket)
+   * when this tab has no stored credential.
+   */
+  restore(): boolean {
+    if (this.destroyed) return false;
+    if (this.reconnectActive || this.state.phase !== 'entry' || this.state.busy) return false;
+    const stored = this.credential ?? this.store.load();
+    if (!stored) return false;
+    this.credential = { ...stored };
+    this.selfId = stored.playerId;
+    this.roomRoundNumber = Math.max(1, stored.roundNumber || 1);
+    this.lastFullMatchId = null;
+    this.room = null;
+    const now = this.now();
+    this.reconnectActive = true;
+    this.reconnectDeadlineMono = now + RECONNECT_GRACE_MS;
+    this.reconnectNextAttemptAt = now;
+    this.reconnectAttempt = 0;
+    this.awaitingReconnectFullSince = -1;
+    this.state = {
+      ...this.state,
+      phase: 'entry',
+      connection: 'reconnecting',
+      busy: false,
+      room: null,
+      result: null,
+      error: null,
+      notice: null,
+      reconnectAttempt: 0,
+      reconnectDeadlineAt: this.wallNow() + RECONNECT_GRACE_MS,
+    };
+    this.lastNotifiedPhase = this.state.phase;
+    this.emit();
+    this.startTicker();
+    this.attemptReconnect(now);
+    return true;
+  }
+
+  /** True when this tab holds an unfinished round reconnect credential. */
+  hasStoredCredential(): boolean {
+    return this.credential !== null || this.store.load() !== null;
+  }
+
+  getCredential(): ReconnectCredential | null {
+    return this.credential ? { ...this.credential } : null;
+  }
+
+  /**
+   * Main loop feeds the local movement intent in world-space coordinates
+   * (e.g. the moveX/moveZ from InputController.sample()) every frame.
+   * Only sampled at ≤20 Hz while the round is live and input is enabled.
+   */
+  setMoveInput(moveX: number, moveZ: number): void {
+    const n = normalizeMove(moveX, moveZ);
+    const prev = this.inputRaw;
+    const changed = n.x !== prev.x || n.z !== prev.z;
+    this.inputRaw = { x: n.x, z: n.z };
+    if (!this.scheduler.isActive) {
+      this.predictor.setCurrentInput(0, 0);
+      return;
+    }
+    this.predictor.setCurrentInput(n.x, n.z);
+    this.scheduler.setDirection(n.x, n.z);
+    if (changed) {
+      // Evaluate once immediately on any intent change:
+      //  - rest → first non-zero: sent + predicted at once when the rate budget allows (no 0–50 ms wait);
+      //  - release: zero vector sent immediately (or as soon as a budget token is available);
+      //  - direction change while already moving: waits for the regular 50 ms sample slot;
+      //  - holding: the regular 20 Hz samples are driven by tick() only.
+      const now = this.now();
+      const msg = this.scheduler.update(now);
+      if (msg) this.sendInput(msg.input, now);
+    }
+  }
+
+  /** Stops/resumes local input without pausing the shared world (pause menu, menus). */
+  setInputEnabled(enabled: boolean): void {
+    if (this.inputEnabled === enabled) return;
+    this.inputEnabled = enabled;
+    const now = this.now();
+    if (!enabled) {
+      this.inputRaw = { x: 0, z: 0 };
+      this.stopSampling(now);
+    } else {
+      this.updateInputActivity(now);
+    }
+  }
+
+  /** Whether a live round view exists (playing or ended backdrop). */
+  hasRound(): boolean {
+    return this.view !== null;
+  }
+
+  /** Read-only access to the authoritative world (never contains predicted positions). */
+  getAuthoritativeView(): Readonly<MatchView> | null {
+    return this.view;
+  }
+
+  getPredictionDiagnostics(): PredictorDiagnostics {
+    return this.predictor.getDiagnostics();
+  }
+
+  /**
+   * Builds the display frame for the main loop (call once per rendered frame).
+   * Drains one-shot events; local hole position comes from the render-only
+   * predictor, remote holes/entities from timestamped interpolation buffers.
+   */
+  sampleDisplay(nowMs: number = this.now()): OnlineDisplayFrame | null {
+    const view = this.view;
+    if (!view) return null;
+    const localId = view.you.playerId;
+    const ended = view.phase === 'ended';
+    const holes = new Map<string, VisualHolePose>();
+    let remoteHoldingMs = 0;
+
+    for (const seat of view.seats) {
+      const h = view.holes[seat.playerId];
+      if (!h) continue;
+      if (seat.playerId === localId) {
+        const predicted = ended ? null : this.predictor.getDisplayPosition(nowMs);
+        holes.set(seat.playerId, predicted ? { x: predicted.x, z: predicted.z, vx: predicted.vx, vz: predicted.vz } : { x: h.x, z: h.z, vx: h.vx, vz: h.vz });
+      } else {
+        const track = this.holeTracks.get(seat.playerId);
+        if (track) {
+          const ev = track.evaluate(nowMs, this.interpDelayMs);
+          remoteHoldingMs = Math.max(remoteHoldingMs, ev.holdingMs);
+          if (ev.pose) {
+            holes.set(seat.playerId, { x: ev.pose.x, z: ev.pose.z, vx: h.vx, vz: h.vz });
+            continue;
+          }
+        }
+        holes.set(seat.playerId, { x: h.x, z: h.z, vx: h.vx, vz: h.vz });
+      }
+    }
+
+    const entities = new Map<string, VisualEntityPose>();
+    const renderTime = nowMs - this.interpDelayMs;
+    const expiredInactiveTracks: string[] = [];
+    for (const [id, track] of this.entityTracks) {
+      const ev = track.evaluate(nowMs, this.interpDelayMs);
+      const pedTrack = this.pedTracks.get(id);
+      if (ev.pose) {
+        // Only active route entities receive periodic poses every delta (peds / moving cars), so only
+        // they can indicate a stalled stream. Static samples (an unconsumed gold crate after its one
+        // spawn changedEntity, or a static building changed once) must never pollute remoteHoldingMs.
+        // Route lookup uses a per-full Set (plus the authoritative route `dist` field), never a layout scan.
+        if (this.routeEntityIds.has(id) || view.entities[id]?.dist !== undefined) {
+          remoteHoldingMs = Math.max(remoteHoldingMs, ev.holdingMs);
+        }
+        const pose: VisualEntityPose = { x: ev.pose.x, z: ev.pose.z, rotY: ev.pose.rot, dist: ev.pose.dist, active: true };
+        // Use the pedestrian state of the same sample the interpolated pose departs from
+        // (renderTime in [sample.at, next.at)); equals the newest sample while holding on a stall.
+        if (pedTrack && pedTrack.length > 0) pose.ped = samplePedAt(pedTrack, renderTime);
+        entities.set(id, pose);
+      } else {
+        if (!ev.empty) {
+          const pose: VisualEntityPose = { x: 0, z: 0, rotY: 0, active: false };
+          if (pedTrack) pose.ped = null;
+          entities.set(id, pose);
+        }
+        // Once the interpolation disappearance window has passed, drop the dead track. The
+        // authoritative view still keeps the entity inactive/hidden (and respawnAt), and a later
+        // same-ID spawn starts a fresh track exactly like any other inactive→active transition.
+        const last = track.latest;
+        if (last && last.present === false && renderTime >= last.at) expiredInactiveTracks.push(id);
+      }
+    }
+    for (const id of expiredInactiveTracks) {
+      this.entityTracks.delete(id);
+      this.pedTracks.delete(id);
+    }
+
+    const overrides: VisualOverrides = { holes, entities };
+    const sim = buildSimState(view, overrides);
+    const events = this.pendingSimEvents;
+    const netEvents = this.pendingRawEvents;
+    this.pendingSimEvents = [];
+    this.pendingRawEvents = [];
+
+    return {
+      roundId: view.matchId,
+      tick: view.tick,
+      phase: view.phase,
+      sim,
+      selfHoleId: localId,
+      selfSeat: view.seats.find((s) => s.playerId === localId)?.seat ?? null,
+      seats: seatInfos(view),
+      map: mapInfoFromLayout(view.layout),
+      events,
+      netEvents,
+      result: this.resultView,
+      spectator: this.spectator,
+      goldActive: view.goldActive,
+      goldPreview: view.goldPreview ? view.goldPreview.map((c) => ({ ...c })) : null,
+      rttMs: this.transport.rttMs ?? this.state.rttMs,
+      prediction: this.predictor.getDiagnostics(),
+      remoteHoldingMs,
+      interpDelayMs: this.interpDelayMs,
+    };
+  }
+
+  /**
+   * Network / input / reconnect pump. Called automatically every 25 ms when
+   * autoTick is on; tests may disable autoTick and call tick(nowMs) manually.
+   */
+  tick(nowMs: number = this.now()): void {
+    if (this.destroyed) return;
+    const now = nowMs;
+    const dt = Math.max(0, Math.min(0.25, (now - this.lastTickAt) / 1000));
+    this.lastTickAt = now;
+
+    // Heartbeat & connect/response timeouts (pause heartbeat timeout while hidden).
+    this.transport.tick(now, this.pageActive);
+
+    // Entry attempt timeout.
+    if (this.entryTimeoutAt !== null && now > this.entryTimeoutAt && (this.state.busy || this.pendingPurpose === 'entry')) {
+      this.clearEntryAttempt();
+      this.transport.close();
+      this.state = { ...this.state, busy: false, connection: 'idle', error: '连接超时，请检查网络后重试' };
+      this.stopTickerIfIdle();
+      this.emit();
+    }
+
+    // Reconnect scheduling.
+    if (this.reconnectActive) {
+      if (now >= this.reconnectDeadlineMono) {
+        this.failReconnect('重连超时，已退出对局');
+      } else if (this.awaitingReconnectFullSince >= 0) {
+        if (now - this.awaitingReconnectFullSince > RECONNECT_RESPONSE_TIMEOUT_MS) {
+          this.transport.abort(this.transport.generation, 4002, 'reconnect-timeout', now);
+        }
+      } else if (!this.transport.isOpen && !this.transport.isConnecting && now >= this.reconnectNextAttemptAt) {
+        this.attemptReconnect(now);
+      }
+    }
+
+    // Input sampling (≤20 Hz) + prediction smoothing.
+    if (this.view) {
+      this.updateInputActivity(now);
+      if (this.scheduler.isActive) {
+        const n = normalizeMove(this.inputRaw.x, this.inputRaw.z);
+        this.scheduler.setDirection(n.x, n.z);
+        this.predictor.setCurrentInput(n.x, n.z);
+        const out = this.scheduler.update(now);
+        if (out) this.sendInput(out.input, now);
+      }
+      this.predictor.frame(dt);
+    }
+
+    // RTT display updates (throttled).
+    const rtt = this.transport.rttMs;
+    if (rtt !== null && (this.state.rttMs === null || Math.abs(rtt - this.state.rttMs) >= 2) && now - this.lastRttUiAt >= 1000) {
+      this.lastRttUiAt = now;
+      this.state = { ...this.state, rttMs: Math.round(rtt) };
+      this.emit();
+    }
+
+    if (!this.hasActivity()) this.stopTicker();
+  }
+
+  destroy(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.unbindPageEvents();
+    this.stopTicker();
+    this.transport.close();
+    this.listeners.clear();
+  }
+
+  // -------------------------------------------------------------------------
+  // Entry (create / join) connection
+  // -------------------------------------------------------------------------
+
+  private sanitizeName(raw: string): string {
+    return truncateNickname(raw.replace(/\s+/g, ' ').trim());
+  }
+
+  private showEntryError(message: string): void {
+    this.state = { ...this.state, error: message };
+    this.emit();
+  }
+
+  private clearEntryAttempt(): void {
+    this.pendingCommand = null;
+    this.pendingPurpose = null;
+    this.entryTimeoutAt = null;
+  }
+
+  private beginEntryAttempt(command: ClientMessage): void {
+    this.transport.close();
+    this.clearReconnectLoop();
+    this.lobbyFailure = null;
+    this.credential = null;
+    this.store.clear();
+    this.room = null;
+    this.view = null;
+    this.resultView = null;
+    this.rematchPending = false;
+    this.pendingCommand = command;
+    this.pendingPurpose = 'entry';
+    this.entryTimeoutAt = this.now() + ENTRY_TIMEOUT_MS;
+    this.state = {
+      ...this.state,
+      phase: 'entry',
+      connection: 'connecting',
+      busy: true,
+      error: null,
+      notice: null,
+      room: null,
+      result: null,
+      reconnectAttempt: 0,
+      reconnectDeadlineAt: null,
+    };
+    this.startTicker();
+    this.emit();
+    this.transport.connect();
+  }
+
+  // -------------------------------------------------------------------------
+  // Transport callbacks
+  // -------------------------------------------------------------------------
+
+  private handleOpen(_gen: number, now: number): void {
+    if (this.pendingPurpose === 'entry' && this.pendingCommand) {
+      const cmd = this.pendingCommand;
+      this.pendingCommand = null;
+      this.transport.send(cmd);
+      return;
+    }
+    if (this.reconnectActive && this.credential) {
+      this.awaitingReconnectFullSince = now;
+      const cred = this.credential;
+      const msg: ReconnectMessage = {
+        type: 'reconnect',
+        roomId: cred.roomId,
+        matchId: cred.matchId,
+        playerId: cred.playerId,
+        reconnectToken: cred.reconnectToken,
+      };
+      this.transport.send(msg);
+      this.pendingPurpose = null;
+    }
+  }
+
+  private handleMessage(message: ServerMessage, gen: number, now: number): void {
+    // Belt-and-braces generation guard: messages from a replaced socket can never reach the session.
+    if (gen !== this.transport.generation) return;
+    switch (message.type) {
+      case 'welcome':
+        this.handleWelcome(message, now);
+        break;
+      case 'roomState':
+        this.handleRoomState(message, now);
+        break;
+      case 'error':
+        this.handleError(message, now);
+        break;
+      case 'full':
+        this.handleFull(message, now);
+        break;
+      case 'delta':
+        this.handleDelta(message, now);
+        break;
+      case 'result':
+        this.handleResult(message, now);
+        break;
+      case 'left':
+        this.handleLeft(message, now);
+        break;
+      default:
+        break;
+    }
+  }
+
+  private handleRtt(sample: RttSample, _gen: number): void {
+    const now = this.now();
+    const rounded = Math.round(sample.rttMs);
+    if (this.state.rttMs === null || Math.abs(rounded - this.state.rttMs) >= 2) {
+      if (now - this.lastRttUiAt >= 500 || this.state.rttMs === null) {
+        this.lastRttUiAt = now;
+        this.state = { ...this.state, rttMs: rounded };
+        if (this.state.phase === 'lobby' || this.state.phase === 'countdown') this.emit();
+      }
+    }
+  }
+
+  private handleClose(info: TransportCloseInfo, now: number): void {
+    if (this.destroyed || info.manual) return;
+
+    // Another tab reclaimed this seat: the server closes the old socket with 4001 'replaced'.
+    // Stop retrying, drop this tab's stale round/credential and return to entry with a notice.
+    // Never send 'leave' here: the seat now belongs to the new connection.
+    if (info.code === 4001 && info.reason === 'replaced') {
+      this.resetToEntry('对局已在其他页面接管');
+      return;
+    }
+
+    // Entry attempt failed before a room was joined.
+    if (this.pendingPurpose === 'entry' || (this.state.busy && this.state.phase === 'entry')) {
+      this.clearEntryAttempt();
+      this.state = {
+        ...this.state,
+        busy: false,
+        connection: 'idle',
+        error: info.reason === 'connect-timeout' ? '连接超时，请检查网络后重试' : '无法连接服务器，请稍后重试',
+      };
+      this.stopTickerIfIdle();
+      this.emit();
+      return;
+    }
+
+    if (this.reconnectActive) {
+      // A reconnect attempt failed; schedule the next one (deadline is enforced in tick()).
+      this.pendingPurpose = null;
+      this.scheduleNextReconnect(now);
+      return;
+    }
+
+    if ((this.state.phase === 'playing' || this.state.phase === 'result') && this.credential) {
+      this.beginReconnect(now);
+      return;
+    }
+
+    if (this.state.phase === 'lobby' || this.state.phase === 'countdown') {
+      // Lobby/countdown seats are vacated immediately on disconnect (no reconnect credential exists yet).
+      this.resetToEntry(this.state.phase === 'countdown' ? '连接已断开，倒计时已取消，请重新加入房间' : '连接已断开，请重新加入房间');
+      return;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Server messages
+  // -------------------------------------------------------------------------
+
+  private fatalProtocol(): void {
+    this.failReconnect('客户端版本不一致，请刷新页面');
+  }
+
+  private handleWelcome(msg: WelcomeMessage, _now: number): void {
+    if (msg.protocolVersion !== PROTOCOL_VERSION) {
+      this.fatalProtocol();
+      return;
+    }
+    if (this.room && msg.roomId !== this.room.roomId) return;
+    if (this.credential && msg.roomId !== this.credential.roomId && !this.pendingPurpose) return;
+    this.selfId = msg.playerId;
+    if (this.room && this.state.room) {
+      this.state = {
+        ...this.state,
+        room: mapRoomState(this.room, this.selfId, this.wallNow(), this.roomRoundNumber),
+      };
+      this.emit();
+    }
+  }
+
+  private isSelfHost(room: RoomState): boolean {
+    return this.selfId !== null && room.hostId === this.selfId;
+  }
+
+  private handleRoomState(room: RoomState, _now: number): void {
+    if (room.protocolVersion !== PROTOCOL_VERSION) {
+      this.fatalProtocol();
+      return;
+    }
+    const currentRoomId = this.room?.roomId ?? this.credential?.roomId ?? this.lastRoomId;
+    const enteringFromEntry = this.pendingPurpose === 'entry' || (this.state.phase === 'entry' && !this.reconnectActive);
+    if (currentRoomId && room.roomId !== currentRoomId && !enteringFromEntry) {
+      return; // message for another room
+    }
+    if (this.pendingPurpose === 'entry') {
+      this.pendingPurpose = null;
+      this.entryTimeoutAt = null;
+    }
+    this.room = room;
+    const prevPhase = this.state.phase;
+
+    // Round-controlling state arrives through full / delta / result snapshots.
+    if (room.phase === 'playing' || room.phase === 'ended') {
+      if (this.state.room && this.state.room.code === room.roomId) {
+        this.state = { ...this.state, room: mapRoomState(room, this.selfId, this.wallNow(), this.roomRoundNumber) };
+      }
+      return;
+    }
+
+    if (room.roomId !== this.lastRoomId) {
+      this.lastRoomId = room.roomId;
+      this.roomRoundNumber = 1;
+      this.lastFullMatchId = null;
+      this.resultView = null;
+      // A start failure belongs to the room it happened in; never carry it into another room.
+      this.lobbyFailure = null;
+    }
+
+    if (room.phase === 'lobby') {
+      if (this.reconnectActive) {
+        this.clearReconnectLoop();
+        this.pendingPurpose = null;
+        if (this.selfId === null || !room.members.some((m) => m.playerId === this.selfId)) {
+          this.resetToEntry('房间已结束，请重新创建或加入房间');
+          return;
+        }
+      }
+      if (prevPhase === 'result' || prevPhase === 'playing' || prevPhase === 'countdown' || this.view) {
+        if (prevPhase === 'result') this.roomRoundNumber += 1;
+        // A start failure reported while in countdown (async layout worker failed after the countdown
+        // broadcast) must survive the countdown → lobby reset so the reason stays visible.
+        const keepFailure = prevPhase === 'countdown' ? this.lobbyFailure : null;
+        this.resetRoundState();
+        if (keepFailure !== null) this.lobbyFailure = keepFailure;
+        this.roomRoundNumber = Math.max(1, this.roomRoundNumber);
+      }
+      this.clearCredential();
+      this.clearReconnectLoop();
+      this.resultView = null;
+      this.rematchPending = false;
+      this.state = {
+        ...this.state,
+        phase: 'lobby',
+        connection: 'connected',
+        busy: false,
+        // Keep a START_FAILED reason across the roomState(lobby, all unready) that immediately follows it.
+        error: this.lobbyFailure ?? null,
+        notice: null,
+        result: null,
+        room: mapRoomState(room, this.selfId, this.wallNow(), this.roomRoundNumber),
+        rttMs: this.transport.rttMs !== null ? Math.round(this.transport.rttMs) : this.state.rttMs,
+        reconnectAttempt: 0,
+        reconnectDeadlineAt: null,
+      };
+      this.emit();
+      return;
+    }
+
+    // countdown: a successful start supersedes any previous lobby start failure.
+    this.lobbyFailure = null;
+    if (prevPhase !== 'countdown' && prevPhase !== 'lobby') {
+      this.resetRoundState();
+      this.resultView = null;
+      this.rematchPending = false;
+    }
+    this.state = {
+      ...this.state,
+      phase: 'countdown',
+      connection: 'connected',
+      busy: false,
+      error: null,
+      result: null,
+      room: mapRoomState(room, this.selfId, this.wallNow(), this.roomRoundNumber),
+      rttMs: this.transport.rttMs !== null ? Math.round(this.transport.rttMs) : this.state.rttMs,
+    };
+    this.emit();
+  }
+
+  /**
+   * Decides whether an incoming full snapshot is valid for this connection and
+   * the current state. Returns how it must be applied, or null when the snapshot
+   * is stale / unrelated and must be ignored:
+   *  - 'new':       first full snapshot of the upcoming round (from countdown), or restore;
+   *  - 'reconnect': full replacement for the seat + matchId stored in the credential;
+   *  - 'recover':   same-connection, same-round recovery (requestFull after BASE_MISMATCH);
+   *                 only strictly newer than the current view so a round can never regress.
+   * Lobby (after a round) and fresh entry never accept a full snapshot.
+   */
+  private classifyFull(
+    full: FullSnapshot,
+    phase: OnlinePhase,
+    view: MatchView | null,
+    room: RoomState | null,
+    cred: ReconnectCredential | null,
+    wasReconnecting: boolean,
+  ): 'new' | 'reconnect' | 'recover' | null {
+    // 1) Room binding.
+    const knownRoom = room?.roomId ?? cred?.roomId ?? view?.roomId ?? this.lastRoomId;
+    if (knownRoom !== null && full.roomId !== knownRoom) return null;
+
+    // 2) Local seat binding: the snapshot must belong to this connection's seat.
+    const expectedSelf = view && view.roomId === full.roomId ? view.you.playerId : cred?.playerId ?? this.selfId;
+    if (expectedSelf !== null && full.you.playerId !== expectedSelf) return null;
+
+    if (wasReconnecting) {
+      if (!cred) return null;
+      if (full.roomId !== cred.roomId || full.matchId !== cred.matchId) return null;
+      // A reconnect/restore snapshot must never move the same round backwards either.
+      if (view && view.roomId === full.roomId && view.matchId === full.matchId && full.tick < view.tick) return null;
+      return 'reconnect';
+    }
+
+    if (phase === 'playing' || phase === 'result') {
+      // A live round only accepts a replacement of the SAME match on the SAME connection.
+      if (!view) return null;
+      if (full.roomId !== view.roomId || full.matchId !== view.matchId) return null;
+      if (full.you.playerId !== view.you.playerId) return null;
+      if (full.tick <= view.tick) return null; // never regress to an older/duplicate full of this round
+      return 'recover';
+    }
+
+    if (phase === 'countdown') {
+      // Waiting for the upcoming round: a snapshot of the previous round is stale, and once the
+      // server announced the new matchId through roomState(playing) the snapshot must match it.
+      if (this.lastFullMatchId !== null && full.matchId === this.lastFullMatchId) return null;
+      // roomState(playing) announces the upcoming matchId before the full snapshot; roomState(countdown)
+      // carries no reliable matchId (the server sends null), so only enforce it once phase is playing.
+      if (room && room.phase === 'playing' && room.matchId && full.matchId !== room.matchId) return null;
+      if (this.selfId !== null && full.you.playerId !== this.selfId) return null;
+      return 'new';
+    }
+
+    // lobby / entry: no running round exists; only an explicit reconnect/restore may install a full,
+    // and that case was handled above. Everything else is an old snapshot (e.g. from the last round).
+    return null;
+  }
+
+  private handleFull(full: FullSnapshot, now: number): void {
+    if (!full || typeof full !== 'object') return;
+    if (full.protocolVersion !== PROTOCOL_VERSION) {
+      this.fatalProtocol();
+      return;
+    }
+    // Structural sanity: a malformed snapshot must never replace the authoritative view.
+    if (
+      typeof full.roomId !== 'string' ||
+      full.roomId.length === 0 ||
+      typeof full.matchId !== 'string' ||
+      full.matchId.length === 0 ||
+      typeof full.tick !== 'number' ||
+      !Number.isFinite(full.tick) ||
+      full.tick < -1 ||
+      !full.you ||
+      typeof full.you.playerId !== 'string' ||
+      full.you.playerId.length === 0 ||
+      typeof full.you.reconnectToken !== 'string' ||
+      !Array.isArray(full.seats) ||
+      !Array.isArray(full.holes) ||
+      !Array.isArray(full.entities) ||
+      !Array.isArray(full.pickups) ||
+      !full.layout ||
+      !Array.isArray(full.layout.entities)
+    ) {
+      return;
+    }
+
+    const wasReconnecting = this.reconnectActive;
+    const category = this.classifyFull(full, this.state.phase, this.view, this.room, this.credential, wasReconnecting);
+    if (category === null) return;
+
+    const isNewMatch = category === 'new' || (category === 'reconnect' && full.matchId !== this.lastFullMatchId);
+    const sameSeatRecovery = category === 'recover';
+    if (this.roomRoundNumber < 1) this.roomRoundNumber = Math.max(1, this.credential?.roundNumber ?? 1);
+    if (isNewMatch) this.roomRoundNumber = Math.max(1, this.roomRoundNumber);
+    this.lastFullMatchId = full.matchId;
+
+    this.holeTracks.clear();
+    this.entityTracks.clear();
+    this.pedTracks.clear();
+    this.routeEntityIds.clear();
+    for (const def of full.layout.entities) {
+      if (def && typeof def.id === 'string' && def.routeId) this.routeEntityIds.add(def.id);
+    }
+    if (isNewMatch || wasReconnecting) {
+      // Reconnect / new round: do not replay past particles or sounds.
+      this.pendingSimEvents = [];
+      this.pendingRawEvents = [];
+    }
+    // A successful full snapshot (new round / reconnect / recovery) supersedes any lobby start failure.
+    this.lobbyFailure = null;
+    this.pendingEnded = false;
+    this.fullRequestAt = -Infinity;
+    this.view = createViewFromFull(full);
+    this.lastWorldAt = now;
+    this.selfId = full.you.playerId;
+    this.spectator = full.you.spectator;
+    this.credential = {
+      v: 1,
+      roomId: full.roomId,
+      matchId: full.matchId,
+      playerId: full.you.playerId,
+      reconnectToken: full.you.reconnectToken,
+      roundNumber: this.roomRoundNumber,
+    };
+    this.store.save(this.credential);
+    if (!this.room) this.lastRoomId = full.roomId;
+    this.seedTracksFromView(now);
+
+    if (sameSeatRecovery) {
+      // Mid-round requestFull recovery on the live connection: the server still remembers our
+      // input sequence baseline, so keep the scheduler/pending inputs and only snap prediction
+      // onto the replaced snapshot (replaying still-unacknowledged inputs).
+      this.reconcilePredictor(full.you.lastProcessedSeq, true);
+    } else {
+      // New round / reconnect / restore: new connection baseline → reset seq to 1 and drop pending inputs.
+      this.predictor.clearPending();
+      this.scheduler.deactivate();
+      this.scheduler.resetSequence();
+      this.inputRaw = { x: 0, z: 0 };
+      this.predictor.setCurrentInput(0, 0);
+      this.reconcilePredictor(full.you.lastProcessedSeq, true);
+    }
+
+    this.clearReconnectLoop();
+    this.pendingPurpose = null;
+    this.entryTimeoutAt = null;
+    this.state = {
+      ...this.state,
+      busy: false,
+      error: null,
+      connection: 'connected',
+      reconnectAttempt: 0,
+      reconnectDeadlineAt: null,
+      rttMs: this.transport.rttMs !== null ? Math.round(this.transport.rttMs) : this.state.rttMs,
+      room: this.room ? mapRoomState(this.room, this.selfId, this.wallNow(), this.roomRoundNumber) : this.state.room,
+    };
+
+    if (full.phase === 'ended' || full.result) {
+      if (full.result) {
+        this.endRound(full.result, now);
+      } else {
+        this.pendingEnded = true;
+        this.state = { ...this.state, phase: 'playing', result: null };
+        this.resultView = null;
+        this.stopSampling(now);
+        this.transport.send({ type: 'getResult', roomId: this.view.roomId, matchId: this.view.matchId });
+        this.emit();
+      }
+      this.updateInputActivity(now);
+      return;
+    }
+
+    this.state = { ...this.state, phase: 'playing', result: null };
+    this.resultView = null;
+    this.rematchPending = false;
+    this.emit();
+    if (isNewMatch) this.options.onRoundStart?.(this.roundInfo());
+    this.updateInputActivity(now);
+  }
+
+  private handleDelta(delta: DeltaMessage, now: number): void {
+    if (delta.protocolVersion !== PROTOCOL_VERSION) {
+      this.fatalProtocol();
+      return;
+    }
+    const view = this.view;
+    if (!view) {
+      if (!this.reconnectActive && this.pendingEnded) this.requestFull(now);
+      return;
+    }
+    if (this.reconnectActive) return; // wait for the replacement full snapshot
+    if (delta.roomId !== view.roomId || delta.matchId !== view.matchId) return; // old room / old round
+    if (delta.tick <= view.tick) return; // duplicate / stale delta
+    if (this.state.phase === 'result') return;
+
+    const prevView = view;
+    const res = applyDelta(view, delta);
+    if (!res.ok) {
+      if (res.reason === 'BASE_MISMATCH') {
+        this.requestFull(now);
+      }
+      return;
+    }
+
+    this.view = res.view;
+    this.feedTracksOnDelta(prevView, delta, now);
+
+    if (res.events.length > 0) {
+      const mapped = mapNetEvents(res.events, this.selfId);
+      for (const ev of mapped.simEvents) this.pendingSimEvents.push(ev);
+      for (const ev of mapped.rawEvents) this.pendingRawEvents.push(ev);
+    }
+
+    this.reconcilePredictor(undefined, false);
+
+    if (delta.result) {
+      this.endRound(delta.result, now);
+    } else if (res.view.result) {
+      this.endRound(res.view.result, now);
+    } else if (res.view.phase === 'ended') {
+      if (!this.pendingEnded) {
+        this.pendingEnded = true;
+        this.stopSampling(now);
+        this.transport.send({ type: 'getResult', roomId: res.view.roomId, matchId: res.view.matchId });
+        this.emit();
+      }
+    }
+    this.updateInputActivity(now);
+  }
+
+  private handleResult(msg: ResultMessage, now: number): void {
+    if (msg.protocolVersion !== PROTOCOL_VERSION) {
+      this.fatalProtocol();
+      return;
+    }
+    const result = msg.result;
+    if (!result) return;
+    if (this.view) {
+      if (msg.roomId !== this.view.roomId || result.matchId !== this.view.matchId) return;
+    } else if (this.credential) {
+      if (msg.roomId !== this.credential.roomId || result.matchId !== this.credential.matchId) return;
+    } else if (this.state.phase !== 'result') {
+      return;
+    }
+    this.endRound(result, now);
+  }
+
+  private handleLeft(msg: LeftMessage, _now: number): void {
+    if (msg.protocolVersion !== PROTOCOL_VERSION) {
+      this.fatalProtocol();
+      return;
+    }
+    const current = this.view?.roomId ?? this.credential?.roomId ?? this.room?.roomId ?? this.lastRoomId;
+    if (current && msg.roomId !== current) return;
+    this.resetToEntry(null);
+  }
+
+  private handleError(msg: ErrorMessage, _now: number): void {
+    const text = errorTextFromServer(msg.code, msg.message);
+
+    if (this.reconnectActive) {
+      const looksTerminal =
+        isTerminalReconnectError(msg.code) ||
+        msg.requestType === 'reconnect' ||
+        /结束|失效|过期|不存在|接管|拒绝|关闭/.test(text);
+      if (looksTerminal) {
+        this.failReconnect(text);
+      } else {
+        this.state = { ...this.state, error: text };
+        this.emit();
+      }
+      return;
+    }
+
+    if (this.pendingPurpose === 'entry' || (this.state.busy && this.state.phase === 'entry')) {
+      this.transport.close();
+      this.clearEntryAttempt();
+      this.state = { ...this.state, busy: false, connection: 'idle', error: text, rttMs: null };
+      this.stopTickerIfIdle();
+      this.emit();
+      return;
+    }
+
+    const closedCodes = ['ROOM_CLOSED', 'ROOM_ENDED', 'ROOM_NOT_FOUND', 'KICKED', 'REMOVED', 'LEFT'];
+    if (msg.code && closedCodes.includes(msg.code)) {
+      this.resetToEntry(text);
+      return;
+    }
+
+    if (this.rematchPending) {
+      this.rematchPending = false;
+      if (this.resultView) this.resultView = { ...this.resultView, rematchPending: false };
+      this.state = { ...this.state, result: this.resultView };
+    }
+    // The server reports a failed match setup as error(START_FAILED) followed immediately by
+    // roomState(lobby, nobody ready). The async layout worker can fail AFTER roomState(countdown)
+    // was broadcast, so the error may arrive while the client is in countdown too. Remember the
+    // reason in both phases so the following lobby snapshot (and the countdown→lobby reset) cannot
+    // wipe it; it stays until the local user interacts again, a new start succeeds, or the
+    // room/round changes.
+    const currentRoomId = this.room?.roomId ?? this.credential?.roomId ?? this.lastRoomId;
+    const sameRoom = !msg.roomId || !currentRoomId || msg.roomId === currentRoomId;
+    if (
+      msg.code === 'START_FAILED' &&
+      sameRoom &&
+      (this.state.phase === 'lobby' || this.state.phase === 'countdown')
+    ) {
+      this.lobbyFailure = text;
+    }
+    this.state = { ...this.state, error: text };
+    this.emit();
+  }
+
+  // -------------------------------------------------------------------------
+  // Round lifecycle
+  // -------------------------------------------------------------------------
+
+  private roundInfo(): OnlineRoundInfo {
+    const view = this.view!;
+    return {
+      roomId: view.roomId,
+      matchId: view.matchId,
+      roundNumber: this.roomRoundNumber,
+      selfId: view.you.playerId,
+      selfSeat: view.seats.find((s) => s.playerId === view.you.playerId)?.seat ?? null,
+      map: mapInfoFromLayout(view.layout),
+      seats: seatInfos(view),
+    };
+  }
+
+  private resetRoundState(): void {
+    this.lobbyFailure = null;
+    this.view = null;
+    this.resultView = null;
+    this.rematchPending = false;
+    this.spectator = false;
+    this.pendingEnded = false;
+    this.pendingSimEvents = [];
+    this.pendingRawEvents = [];
+    this.holeTracks.clear();
+    this.entityTracks.clear();
+    this.pedTracks.clear();
+    this.routeEntityIds.clear();
+    this.predictor.reset();
+    this.scheduler.deactivate();
+    this.scheduler.resetSequence();
+    this.inputRaw = { x: 0, z: 0 };
+    this.fullRequestAt = -Infinity;
+  }
+
+  private endRound(result: MatchResult, now: number): void {
+    const view = this.view;
+    if (view && (result.matchId !== view.matchId || result.roomId !== view.roomId)) return;
+    if (!view && this.credential && (result.matchId !== this.credential.matchId || result.roomId !== this.credential.roomId)) return;
+
+    const roomCode = this.room?.roomId ?? view?.roomId ?? this.credential?.roomId ?? result.roomId;
+    const selfPlayerId = view?.you.playerId ?? this.selfId ?? this.credential?.playerId ?? null;
+
+    if (this.state.phase === 'result' && this.resultView?.roundId === result.matchId) {
+      // Duplicate / refreshed result (e.g. ResultMessage after delta.result, or reconnect to an ended match).
+      this.resultView = resultViewFromMatchResult(roomCode, result, selfPlayerId, this.rematchPending);
+      this.state = { ...this.state, result: this.resultView, error: null };
+      this.emit();
+      return;
+    }
+
+    this.pendingEnded = false;
+    this.stopSampling(now);
+    if (view && (view.phase !== 'ended' || view.result === null)) {
+      this.view = { ...view, phase: 'ended', result };
+    }
+    this.rematchPending = false;
+    this.resultView = resultViewFromMatchResult(roomCode, result, selfPlayerId, false);
+    this.state = {
+      ...this.state,
+      phase: 'result',
+      result: this.resultView,
+      error: null,
+    };
+    this.emit();
+    this.options.onRoundEnd?.(this.resultView);
+  }
+
+  // -------------------------------------------------------------------------
+  // Prediction / interpolation plumbing
+  // -------------------------------------------------------------------------
+
+  private reconcilePredictor(ackOverride: number | undefined, snap: boolean): void {
+    const view = this.view;
+    if (!view) return;
+    const h = view.holes[view.you.playerId];
+    if (!h) return;
+    const prev = this.predictor.authoritative;
+    const prevAck = prev && prev.roundId === view.matchId ? prev.ackSeq : 0;
+    const mapAck = view.acks[view.you.playerId];
+    const ackSeq =
+      typeof ackOverride === 'number' && Number.isFinite(ackOverride)
+        ? ackOverride
+        : ackOverride === undefined && typeof mapAck === 'number' && Number.isFinite(mapAck)
+          ? mapAck
+          : prevAck;
+    const auth: AuthoritativeMotion = {
+      roundId: view.matchId,
+      tick: view.tick,
+      ackSeq,
+      x: h.x,
+      z: h.z,
+      vx: h.vx,
+      vz: h.vz,
+      r: h.r,
+      boostActive: view.tick + 1 < h.boostUntil,
+      alive: h.alive,
+      // Spectators have no local control: follow the authoritative AI seat directly.
+      snap: snap || this.spectator,
+    };
+    this.predictor.reconcile(auth);
+  }
+
+  private seedTracksFromView(now: number): void {
+    const view = this.view;
+    if (!view) return;
+    for (const seat of view.seats) {
+      if (seat.playerId === view.you.playerId) continue;
+      const h = view.holes[seat.playerId];
+      if (!h) continue;
+      const track = new PoseTrack();
+      track.push({ at: now, tick: view.tick, x: h.x, z: h.z, present: true });
+      this.holeTracks.set(seat.playerId, track);
+    }
+  }
+
+  private feedTracksOnDelta(prevView: MatchView, delta: DeltaMessage, now: number): void {
+    const newView = this.view;
+    if (!newView) return;
+    const localId = newView.you.playerId;
+    for (const holeDelta of delta.holes) {
+      if (holeDelta.id === localId) continue;
+      // Deltas carry only changed dynamic fields; the merged authoritative hole lives in newView.
+      const merged = newView.holes[holeDelta.id];
+      if (!merged) continue;
+      const prev = prevView.holes[holeDelta.id];
+      if (prev !== undefined && !prev.alive && merged.alive) {
+        // Revived remote hole: never sweep from the old life's position. Start a fresh track
+        // whose first sample is this authoritative frame, so it is visible immediately at the
+        // new coordinates even inside the interpolation delay window; later deltas interpolate.
+        const fresh = new PoseTrack();
+        fresh.push({ at: now, tick: delta.tick, x: merged.x, z: merged.z, present: true });
+        this.holeTracks.set(holeDelta.id, fresh);
+        continue;
+      }
+      let track = this.holeTracks.get(holeDelta.id);
+      if (!track) {
+        track = new PoseTrack();
+        this.holeTracks.set(holeDelta.id, track);
+        if (prev) track.push({ at: this.lastWorldAt, tick: prevView.tick, x: prev.x, z: prev.z, present: true });
+      }
+      track.push({ at: now, tick: delta.tick, x: merged.x, z: merged.z, present: true });
+    }
+    for (const e of delta.entities) {
+      const prev = prevView.entities[e.id];
+      const next = newView.entities[e.id];
+      if (!next) continue;
+      // Entities that (re)appear (gold crates spawning on frame 1800, respawned pedestrians/cars, …)
+      // must show at their authoritative position immediately on that frame; do not hold a previous
+      // "absent" sample for the 100 ms interpolation delay. Later deltas interpolate normally.
+      // Pedestrian state is taken from the RAW delta entry only, never from the merged `next`
+      // entity: shared applyDelta keeps old ped fields on inactive entities, and a respawn delta
+      // must start from its own fresh walk state instead of inheriting the previous life.
+      const samplePed = pedVisualFromNetEntity(e);
+      if (prev !== undefined && !prev.active && next.active) {
+        const fresh = new PoseTrack({ snapDistance: 3.5 });
+        fresh.push({ at: now, tick: delta.tick, x: next.x, z: next.z, rot: next.rotY, dist: next.dist ?? 0, present: true });
+        this.entityTracks.set(e.id, fresh);
+        this.pedTracks.set(e.id, [{ at: now, tick: delta.tick, ped: samplePed }]);
+        continue;
+      }
+      let track = this.entityTracks.get(e.id);
+      if (!track) {
+        track = new PoseTrack({ snapDistance: 3.5 });
+        this.entityTracks.set(e.id, track);
+        const pedSamples: PedTrackSample[] = [];
+        // Seed with the previous pose/state only for entities that were already visible (smooth movement).
+        if (prev && prev.active) {
+          track.push({ at: this.lastWorldAt, tick: prevView.tick, x: prev.x, z: prev.z, rot: prev.rotY, dist: prev.dist ?? 0, present: true });
+          pedSamples.push({ at: this.lastWorldAt, tick: prevView.tick, ped: pedVisualFromNetEntity(prev) });
+        }
+        pedSamples.push({ at: now, tick: delta.tick, ped: samplePed });
+        this.pedTracks.set(e.id, pedSamples.slice(-PED_TRACK_MAX_SAMPLES));
+      } else {
+        const pedSamples = this.pedTracks.get(e.id) ?? [];
+        pedSamples.push({ at: now, tick: delta.tick, ped: samplePed });
+        while (pedSamples.length > PED_TRACK_MAX_SAMPLES) pedSamples.shift();
+        this.pedTracks.set(e.id, pedSamples);
+      }
+      track.push({ at: now, tick: delta.tick, x: next.x, z: next.z, rot: next.rotY, dist: next.dist ?? 0, present: next.active });
+    }
+    this.lastWorldAt = now;
+  }
+
+  private requestFull(now: number): void {
+    const view = this.view;
+    if (!view) return;
+    if (now - this.fullRequestAt < FULL_REQUEST_THROTTLE_MS) return;
+    this.fullRequestAt = now;
+    this.transport.send({ type: 'requestFull', roomId: view.roomId, matchId: view.matchId });
+  }
+
+  // -------------------------------------------------------------------------
+  // Input
+  // -------------------------------------------------------------------------
+
+  private sendInput(input: MoveInput, now: number): boolean {
+    const view = this.view;
+    if (!view) return false;
+    const msg: InputMessage = {
+      type: 'input',
+      roomId: view.roomId,
+      matchId: view.matchId,
+      seq: input.seq,
+      moveX: input.moveX,
+      moveZ: input.moveZ,
+    };
+    if (!this.transport.send(msg)) return false;
+    this.predictor.pushSample(input, now);
+    return true;
+  }
+
+  private stopSampling(now: number): void {
+    if (this.scheduler.isActive) {
+      const msg = this.scheduler.stop(now);
+      if (msg) this.sendInput(msg.input, now);
+    }
+    this.predictor.setCurrentInput(0, 0);
+  }
+
+  private updateInputActivity(now: number): void {
+    const view = this.view;
+    const local = view ? view.holes[view.you.playerId] : null;
+    const desired =
+      this.state.phase === 'playing' &&
+      view !== null &&
+      view.phase === 'playing' &&
+      !this.pendingEnded &&
+      this.state.connection === 'connected' &&
+      !this.reconnectActive &&
+      !this.spectator &&
+      this.inputEnabled &&
+      this.pageActive &&
+      local !== null &&
+      local.alive;
+    if (desired) {
+      if (!this.scheduler.isActive) {
+        this.scheduler.activate(now);
+        const n = normalizeMove(this.inputRaw.x, this.inputRaw.z);
+        this.predictor.setCurrentInput(n.x, n.z);
+      }
+    } else if (this.scheduler.isActive) {
+      this.stopSampling(now);
+    } else {
+      this.predictor.setCurrentInput(0, 0);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Reconnect loop
+  // -------------------------------------------------------------------------
+
+  private beginReconnect(now: number): void {
+    if (this.reconnectActive) return;
+    this.reconnectActive = true;
+    this.reconnectDeadlineMono = now + RECONNECT_GRACE_MS;
+    this.reconnectNextAttemptAt = now;
+    this.reconnectAttempt = 0;
+    this.awaitingReconnectFullSince = -1;
+    this.pendingCommand = null;
+    this.pendingPurpose = null;
+    this.pendingEnded = false;
+    this.stopSampling(now);
+    this.scheduler.deactivate();
+    this.inputRaw = { x: 0, z: 0 };
+    this.state = {
+      ...this.state,
+      connection: 'reconnecting',
+      busy: false,
+      error: null,
+      reconnectAttempt: 0,
+      reconnectDeadlineAt: this.wallNow() + RECONNECT_GRACE_MS,
+    };
+    this.startTicker();
+    this.emit();
+  }
+
+  private attemptReconnect(now: number): void {
+    if (!this.reconnectActive || !this.credential) return;
+    if (now >= this.reconnectDeadlineMono) {
+      this.failReconnect('重连超时，已退出对局');
+      return;
+    }
+    this.reconnectAttempt += 1;
+    this.awaitingReconnectFullSince = -1;
+    this.pendingCommand = null;
+    this.pendingPurpose = 'reconnect';
+    this.state = {
+      ...this.state,
+      connection: 'reconnecting',
+      reconnectAttempt: this.reconnectAttempt,
+      reconnectDeadlineAt: this.wallNow() + Math.max(0, this.reconnectDeadlineMono - now),
+    };
+    this.startTicker();
+    this.emit();
+    this.transport.connect();
+  }
+
+  private scheduleNextReconnect(now: number): void {
+    this.awaitingReconnectFullSince = -1;
+    const base = Math.min(2000, 250 * Math.pow(2, Math.max(0, this.reconnectAttempt - 1)));
+    this.reconnectCounter += 1;
+    const jitter = (this.reconnectCounter * 37) % 120;
+    this.reconnectNextAttemptAt = now + base + jitter;
+  }
+
+  private clearReconnectLoop(): void {
+    this.reconnectActive = false;
+    this.awaitingReconnectFullSince = -1;
+    this.pendingPurpose = null;
+    this.reconnectAttempt = 0;
+    this.state = { ...this.state, reconnectAttempt: 0, reconnectDeadlineAt: null };
+  }
+
+  private failReconnect(message: string): void {
+    this.resetToEntry(message);
+  }
+
+  private clearCredential(): void {
+    this.credential = null;
+    this.store.clear();
+  }
+
+  private resetToEntry(error: string | null): void {
+    this.transport.close();
+    this.clearReconnectLoop();
+    this.clearEntryAttempt();
+    this.clearCredential();
+    this.lobbyFailure = null;
+    this.room = null;
+    this.lastRoomId = null;
+    this.selfId = null;
+    this.roomRoundNumber = 0;
+    this.lastFullMatchId = null;
+    this.resetRoundState();
+    this.scheduler.deactivate();
+    this.inputRaw = { x: 0, z: 0 };
+    this.state = {
+      ...createInitialLobbyState(this.state.profile),
+      error,
+      connection: 'idle',
+    };
+    this.stopTickerIfIdle();
+    this.emit();
+  }
+
+  // -------------------------------------------------------------------------
+  // Page lifecycle: stop local input immediately on blur / hidden tab
+  // -------------------------------------------------------------------------
+
+  private bindPageEvents(): void {
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('blur', this.handlePageBlur);
+      window.addEventListener('focus', this.handlePageFocus);
+    }
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', this.handleVisibilityChange);
+      if (typeof document.hidden === 'boolean') this.pageActive = !document.hidden;
+    }
+  }
+
+  private unbindPageEvents(): void {
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('blur', this.handlePageBlur);
+      window.removeEventListener('focus', this.handlePageFocus);
+    }
+    if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+      document.removeEventListener('visibilitychange', this.handleVisibilityChange);
+    }
+  }
+
+  private handlePageBlur = (): void => {
+    this.pageActive = false;
+    this.inputRaw = { x: 0, z: 0 };
+    if (this.state.phase === 'playing' || this.state.phase === 'result') this.stopSampling(this.now());
+  };
+
+  private handlePageFocus = (): void => {
+    const hidden = typeof document !== 'undefined' && document.hidden === true;
+    if (hidden) return;
+    this.pageActive = true;
+    const now = this.now();
+    if (this.transport.isOpen) this.transport.resumeHeartbeat(now);
+    this.updateInputActivity(now);
+  };
+
+  private handleVisibilityChange = (): void => {
+    const hidden = typeof document !== 'undefined' && document.hidden === true;
+    const now = this.now();
+    if (hidden) {
+      this.pageActive = false;
+      this.inputRaw = { x: 0, z: 0 };
+      if (this.state.phase === 'playing' || this.state.phase === 'result') this.stopSampling(now);
+    } else {
+      this.pageActive = true;
+      if (this.transport.isOpen) this.transport.resumeHeartbeat(now);
+      this.updateInputActivity(now);
+    }
+  };
+
+  // -------------------------------------------------------------------------
+  // Timer & state emission
+  // -------------------------------------------------------------------------
+
+  private emit(): void {
+    if (this.destroyed) return;
+    this.state = { ...this.state };
+    for (const listener of [...this.listeners]) listener(this.state);
+    if (this.state.phase !== this.lastNotifiedPhase) {
+      this.lastNotifiedPhase = this.state.phase;
+      this.options.onPhaseChange?.(this.state.phase, this.resultView);
+    }
+  }
+
+  private hasActivity(): boolean {
+    if (this.reconnectActive || this.state.busy) return true;
+    if (this.transport.isOpen || this.transport.isConnecting) return true;
+    return this.state.phase === 'lobby' || this.state.phase === 'countdown' || this.state.phase === 'playing' || this.state.phase === 'result';
+  }
+
+  private startTicker(): void {
+    if (this.ticker !== null || this.options.autoTick === false) return;
+    if (typeof setInterval !== 'function') return;
+    const interval = Math.max(10, this.options.tickIntervalMs ?? 25);
+    this.ticker = setInterval(() => {
+      if (this.destroyed) return;
+      this.tick(this.now());
+    }, interval);
+  }
+
+  private stopTicker(): void {
+    if (this.ticker !== null) {
+      clearInterval(this.ticker);
+      this.ticker = null;
+    }
+  }
+
+  private stopTickerIfIdle(): void {
+    if (!this.hasActivity()) this.stopTicker();
+  }
+}
+
+// Re-export a few constants/types for main-flow convenience.
+export { FRAME_COUNT, MAX_MATCH_SEATS, TICK_MS, buildResultView };
+export type { ConnectionState, OnlineResultView, RoomView, SimState };

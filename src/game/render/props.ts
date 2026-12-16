@@ -1,6 +1,6 @@
 import * as THREE from 'three';
-import type { EntityDef } from '../sim/types';
-import { GeoBag, makeSprite } from './geom';
+import type { EntityDef, EntityState, SimState } from '../sim/types';
+import { GeoBag, makeSprite, VERTEX_MAT } from './geom';
 import { signTexture } from './textures';
 import {
   SIGN_BG,
@@ -351,8 +351,10 @@ export function createPropView(def: EntityDef): EntityView {
 
 export function createPedView(def: EntityDef): EntityView {
   const group = new THREE.Group();
-  const bag = new GeoBag();
+  const rig = new THREE.Group();
+  group.add(rig);
   const idx = indexOfId(def.id);
+  const variant = def.variant;
   const shirt = def.color;
   const accent = def.color2 ?? '#fff1c1';
   const skins = ['#ffd8b8', '#f7c59f', '#dfa47a', '#c18763', '#8f5e44'];
@@ -361,56 +363,245 @@ export function createPedView(def: EntityDef): EntityView {
   const hair = hairs[(idx * 3 + 1) % hairs.length];
   const pants = darkenHex(accent, 0.35);
 
-  // shoes
-  for (const x of [-0.13, 0.13]) {
-    bag.rbox(0.19, 0.12, 0.3, 0.05, '#303b5c', x, 0.07, 0.04);
-  }
-  if (def.variant === 'ped_b') {
-    // skirt / dress
-    for (const x of [-0.12, 0.12]) bag.cyl(0.07, 0.08, 0.34, skin, x, 0.28, 0, { seg: 8 });
-    bag.cyl(0.24, 0.4, 0.58, shirt, 0, 0.66, 0, { seg: 12 });
-    bag.torus(0.27, 0.05, accent, 0, 0.42, 0, { rx: Math.PI / 2, tubular: 18, radial: 6 });
-    for (const x of [-0.3, 0.3]) {
-      bag.rbox(0.11, 0.36, 0.14, 0.05, lighten(shirt, 0.18), x, 0.74, 0, { rz: x < 0 ? 0.24 : -0.24 });
-      bag.sphere(0.075, skin, x * 1.12, 0.53, 0.02, { detail: 1 });
-    }
+  // ---- legs: one shared geometry, each mesh pivots at its hip -----------------
+  const legBag = new GeoBag();
+  if (variant === 'ped_b') {
+    legBag.cyl(0.065, 0.075, 0.34, skin, 0, -0.19, 0, { seg: 8 });
   } else {
-    for (const x of [-0.13, 0.13]) bag.rbox(0.19, 0.36, 0.22, 0.07, pants, x, 0.29, 0);
-    bag.rbox(0.5, 0.52, 0.36, 0.16, shirt, 0, 0.7, 0);
-    if (def.variant === 'ped_c') {
-      bag.rbox(0.42, 0.48, 0.22, 0.1, accent, 0, 0.72, -0.26);
-    }
-    for (const x of [-0.31, 0.31]) {
-      bag.rbox(0.14, 0.4, 0.17, 0.065, lighten(shirt, 0.16), x, 0.72, 0, { rz: x < 0 ? 0.26 : -0.26 });
-      bag.sphere(0.078, skin, x * 1.13, 0.51, 0.03, { detail: 1 });
-    }
+    legBag.rbox(0.18, 0.35, 0.21, 0.07, pants, 0, -0.18, 0);
   }
-  // head + hair
-  bag.sphere(0.235, hair, 0, 1.24, -0.045, { detail: 2 });
-  bag.sphere(0.225, skin, 0, 1.16, 0.035, { detail: 2 });
-  bag.sphere(0.05, skin, 0.22, 1.15, 0.02, { detail: 1 });
-  bag.sphere(0.05, skin, -0.22, 1.15, 0.02, { detail: 1 });
-  // eyes
-  bag.sphere(0.028, '#242a47', -0.08, 1.2, 0.235, { detail: 0 });
-  bag.sphere(0.028, '#242a47', 0.08, 1.2, 0.235, { detail: 0 });
-  if (def.variant === 'ped_c') {
-    // cap
-    bag.cyl(0.25, 0.25, 0.12, accent, 0, 1.37, -0.01, { seg: 14 });
-    bag.rbox(0.32, 0.055, 0.26, 0.05, accent, 0, 1.33, 0.25);
-  } else if (def.variant === 'ped_b') {
-    // hair bun + bow
-    bag.sphere(0.11, hair, 0, 1.45, -0.1, { detail: 1 });
-    bag.sphere(0.1, accent, -0.22, 1.35, 0.0, { detail: 1 });
-    bag.sphere(0.1, accent, 0.22, 1.35, 0.0, { detail: 1 });
+  legBag.rbox(0.19, 0.12, 0.3, 0.055, '#303b5c', 0, -0.42, 0.045);
+  const legMeshForGeo = legBag.build(VERTEX_MAT);
+  const legGeo = legMeshForGeo.geometry;
+  const legL = new THREE.Mesh(legGeo, VERTEX_MAT);
+  const legR = new THREE.Mesh(legGeo, VERTEX_MAT);
+  legL.position.set(-0.125, 0.48, 0);
+  legR.position.set(0.125, 0.48, 0);
+  rig.add(legL, legR);
+
+  // ---- arms: shared geometry, each mesh pivots at its shoulder ----------------
+  const armBag = new GeoBag();
+  armBag.rbox(0.14, 0.36, 0.16, 0.065, lighten(shirt, 0.17), 0, -0.17, 0);
+  armBag.sphere(0.075, skin, 0, -0.375, 0.025, { detail: 1 });
+  const armMeshForGeo = armBag.build(VERTEX_MAT);
+  const armGeo = armMeshForGeo.geometry;
+  const armL = new THREE.Mesh(armGeo, VERTEX_MAT);
+  const armR = new THREE.Mesh(armGeo, VERTEX_MAT);
+
+  // ---- upper body pivots at the hips so leaning keeps the legs planted --------
+  const upper = new THREE.Group();
+  upper.position.set(0, 0.48, 0);
+  rig.add(upper);
+
+  const torsoBag = new GeoBag();
+  if (variant === 'ped_b') {
+    torsoBag.cyl(0.24, 0.4, 0.58, shirt, 0, 0.22, 0, { seg: 12 });
+    torsoBag.torus(0.27, 0.05, accent, 0, -0.04, 0, { rx: Math.PI / 2, tubular: 18, radial: 6 });
+    torsoBag.sphere(0.1, lighten(shirt, 0.18), -0.24, 0.36, 0, { detail: 1 });
+    torsoBag.sphere(0.1, lighten(shirt, 0.18), 0.24, 0.36, 0, { detail: 1 });
   } else {
-    // sun hat
-    bag.cyl(0.38, 0.4, 0.05, accent, 0, 1.35, 0.0, { seg: 16 });
-    bag.cyl(0.2, 0.25, 0.18, accent, 0, 1.45, 0.0, { seg: 14 });
+    torsoBag.rbox(0.5, 0.52, 0.36, 0.16, shirt, 0, 0.23, 0);
+    if (variant === 'ped_c') torsoBag.rbox(0.42, 0.48, 0.22, 0.1, accent, 0, 0.25, -0.26);
+    torsoBag.torus(0.2, 0.045, lighten(shirt, 0.28), 0, 0.495, 0, { rx: Math.PI / 2, tubular: 18, radial: 6 });
   }
-  const mesh = bag.build();
-  mesh.castShadow = true;
-  group.add(mesh);
-  return baseView(def, group);
+  const torsoMesh = torsoBag.build(VERTEX_MAT);
+  torsoMesh.castShadow = true;
+  torsoMesh.receiveShadow = false;
+  upper.add(torsoMesh);
+
+  const armPivotL = new THREE.Group();
+  armPivotL.position.set(-0.31, 0.39, 0);
+  armPivotL.add(armL);
+  upper.add(armPivotL);
+  const armPivotR = new THREE.Group();
+  armPivotR.position.set(0.31, 0.39, 0);
+  armPivotR.add(armR);
+  upper.add(armPivotR);
+
+  // ---- head pivots at the neck so it can whip toward a nearby threat ----------
+  const headPivot = new THREE.Group();
+  headPivot.position.set(0, 0.52, 0);
+  upper.add(headPivot);
+  const headBag = new GeoBag();
+  headBag.sphere(0.235, hair, 0, 0.24, -0.045, { detail: 2 });
+  headBag.sphere(0.225, skin, 0, 0.16, 0.035, { detail: 2 });
+  headBag.sphere(0.05, skin, 0.22, 0.15, 0.02, { detail: 1 });
+  headBag.sphere(0.05, skin, -0.22, 0.15, 0.02, { detail: 1 });
+  headBag.sphere(0.028, '#242a47', -0.08, 0.2, 0.235, { detail: 0 });
+  headBag.sphere(0.028, '#242a47', 0.08, 0.2, 0.235, { detail: 0 });
+  if (variant === 'ped_c') {
+    headBag.cyl(0.25, 0.25, 0.12, accent, 0, 0.37, -0.01, { seg: 14 });
+    headBag.rbox(0.32, 0.055, 0.26, 0.05, accent, 0, 0.33, 0.25);
+  } else if (variant === 'ped_b') {
+    headBag.sphere(0.11, hair, 0, 0.45, -0.1, { detail: 1 });
+    headBag.sphere(0.1, accent, -0.22, 0.35, 0.0, { detail: 1 });
+    headBag.sphere(0.1, accent, 0.22, 0.35, 0.0, { detail: 1 });
+  } else {
+    headBag.cyl(0.38, 0.4, 0.05, accent, 0, 0.35, 0.0, { seg: 16 });
+    headBag.cyl(0.2, 0.25, 0.18, accent, 0, 0.45, 0.0, { seg: 14 });
+  }
+  const headMesh = headBag.build(VERTEX_MAT);
+  headMesh.receiveShadow = false;
+  headPivot.add(headMesh);
+
+  // ---- procedural animation state (purely visual, driven by simulation data) --
+  const basePhase = (idx * 2.17) % (Math.PI * 2);
+  let phase = basePhase;
+  let runBlend = 0;
+  let reactBlend = 0;
+  let grabBlend = 0;
+  let alertBlend = 0;
+  let lookYaw = 0;
+  let bobY = 0;
+  let lean = 0.035;
+  let prevMode = 'walk';
+  let modeTime = 10;
+  let lastSpeed = 0;
+
+  const resetVisual = (): void => {
+    phase = basePhase;
+    runBlend = 0;
+    reactBlend = 0;
+    grabBlend = 0;
+    alertBlend = 0;
+    lookYaw = 0;
+    bobY = 0;
+    lean = 0.035;
+    prevMode = 'walk';
+    modeTime = 10;
+    lastSpeed = 0;
+    rig.position.set(0, 0, 0);
+    rig.rotation.set(0, 0, 0);
+    upper.rotation.set(0, 0, 0);
+    headPivot.rotation.set(0, 0, 0);
+    legL.rotation.x = 0;
+    legR.rotation.x = 0;
+    armPivotL.rotation.set(0, 0, 0);
+    armPivotR.rotation.set(0, 0, 0);
+  };
+
+  const updatePed = (ambientTime: number, dt: number, st?: EntityState, _simState?: SimState): void => {
+    if (!st) return;
+    const stepDt = dt > 0 ? Math.min(0.05, dt) : 0;
+    const mode = st.pedMode ?? 'walk';
+    if (mode !== prevMode) {
+      prevMode = mode;
+      modeTime = 0;
+    } else {
+      modeTime += stepDt;
+    }
+    const grabbed = Boolean(st.grabbed);
+    const speed = grabbed ? 0 : Math.hypot(st.vx ?? 0, st.vz ?? 0);
+    lastSpeed = speed;
+    const walkRef = def.speed ?? 1.3;
+    const blend = (cur: number, target: number, rate: number): number =>
+      cur + (target - cur) * (1 - Math.exp(-rate * stepDt));
+
+    runBlend = blend(runBlend, mode === 'flee' && !grabbed ? 1 : 0, 10);
+    reactBlend = blend(reactBlend, mode === 'react' && !grabbed ? 1 : 0, 16);
+    grabBlend = blend(grabBlend, grabbed ? 1 : 0, 14);
+    const lookTarget =
+      mode === 'react' && !grabbed
+        ? 1
+        : mode === 'flee' && !grabbed && modeTime < 0.5
+          ? 0.75 * Math.max(0, 1 - modeTime / 0.5)
+          : 0;
+    alertBlend = blend(alertBlend, lookTarget, mode === 'react' ? 22 : 10);
+
+    // Cadence: strolling ~1 cycle/s; sprinting ~2.4 cycles/s (clearly faster than a stroll).
+    const rate = speed <= 1.8 ? speed * 6.25 : 10.1 + (speed - 1.8) * 4.6;
+    if (grabbed) phase += stepDt * (6 + 16 * grabBlend);
+    else phase += stepDt * rate;
+    if (phase > Math.PI * 2) phase -= Math.PI * 2 * Math.floor(phase / (Math.PI * 2));
+
+    const gait = Math.min(2.7, Math.max(0, speed / walkRef));
+    const strideAmp = (0.5 + 0.42 * runBlend) * Math.min(1.25, gait) * (1 - 0.92 * reactBlend);
+    const swing = Math.sin(phase);
+    let legLx = swing * strideAmp;
+    let legRx = -legLx;
+    let armLx = -swing * (0.42 + 0.48 * runBlend) * Math.min(1.2, gait) * (1 - 0.55 * reactBlend);
+    let armRx = -armLx;
+    let armLz = -0.1;
+    let armRz = 0.1;
+
+    // Startled: arms fly up, knees straighten, torso rocks back.
+    if (reactBlend > 0.001) {
+      armLx = armLx * (1 - 0.5 * reactBlend) - 1.68 * reactBlend;
+      armRx = armRx * (1 - 0.5 * reactBlend) - 1.56 * reactBlend;
+      armLz -= 0.46 * reactBlend;
+      armRz += 0.46 * reactBlend;
+    }
+
+    // Magnet capture: limbs and coat flail while the pedestrian is dragged off its feet.
+    if (grabBlend > 0.001) {
+      const flailA = Math.sin(ambientTime * 17 + idx * 1.3);
+      const flailB = Math.cos(ambientTime * 14 + idx * 0.7);
+      legLx = legLx * (1 - grabBlend) + (flailA * 0.85 + 0.25) * grabBlend;
+      legRx = legRx * (1 - grabBlend) + (-flailA * 0.85 - 0.2) * grabBlend;
+      armLx = armLx * (1 - grabBlend) + (-2.25 + flailB * 0.65) * grabBlend;
+      armRx = armRx * (1 - grabBlend) + (-2.25 - flailB * 0.65) * grabBlend;
+      armLz -= 0.65 * grabBlend;
+      armRz += 0.65 * grabBlend;
+    }
+
+    const stepLift = Math.abs(Math.cos(phase));
+    const bobTarget =
+      speed > 0.08
+        ? (0.028 * Math.min(1.1, gait) * (1 - runBlend * 0.2) + 0.036 * runBlend) * stepLift
+        : 0;
+    const leanTarget = 0.035 + 0.16 * runBlend * Math.min(1, gait / 2) - 0.11 * reactBlend;
+    bobY = blend(bobY, bobTarget, 18);
+    lean = blend(lean, leanTarget, 12);
+
+    const sway =
+      Math.sin(phase) * 0.034 * (1 - runBlend * 0.45) * (speed > 0.2 ? 1 : 0) +
+      Math.sin(ambientTime * 11 + idx) * 0.014 * reactBlend * (1 - grabBlend);
+
+    rig.position.y = bobY - 0.03 * reactBlend + grabBlend * (0.34 + 0.06 * Math.sin(ambientTime * 15 + idx));
+    rig.rotation.x = grabBlend * (0.28 + 0.12 * Math.sin(ambientTime * 13 + idx));
+    rig.rotation.z = grabBlend * 0.3 * Math.sin(ambientTime * 12 + idx * 0.8);
+    upper.rotation.x = lean * (1 - grabBlend);
+    upper.rotation.z = sway;
+
+    let targetLook = 0;
+    if (alertBlend > 0.01 && st.alertX !== undefined && st.alertZ !== undefined) {
+      const yawToAlert = Math.atan2(st.alertX - st.x, st.alertZ - st.z);
+      targetLook = Math.max(-1.35, Math.min(1.35, Math.atan2(Math.sin(yawToAlert - st.rotY), Math.cos(yawToAlert - st.rotY))));
+    }
+    lookYaw = blend(lookYaw, targetLook * alertBlend, 24);
+    headPivot.rotation.y =
+      lookYaw +
+      Math.sin(phase * 2 + idx) * 0.025 * (1 - reactBlend) * (1 - grabBlend) +
+      grabBlend * 0.25 * Math.sin(ambientTime * 10 + idx);
+    headPivot.rotation.x = 0.03 * runBlend - 0.04 * reactBlend;
+
+    legL.rotation.x = legLx;
+    legR.rotation.x = legRx;
+    armPivotL.rotation.x = armLx;
+    armPivotR.rotation.x = armRx;
+    armPivotL.rotation.z = armLz;
+    armPivotR.rotation.z = armRz;
+  };
+
+  const view = baseView(def, group);
+  view.update = updatePed;
+  view.resetVisual = resetVisual;
+  view.pedDebug = () => ({
+    mode: prevMode,
+    phase,
+    speed: lastSpeed,
+    legL: legL.rotation.x,
+    legR: legR.rotation.x,
+    armL: armPivotL.rotation.x,
+    armR: armPivotR.rotation.x,
+    headYaw: headPivot.rotation.y,
+    rigY: rig.position.y,
+    upperLean: upper.rotation.x,
+    runBlend,
+    reactBlend,
+    grabBlend,
+  });
+  return view;
 }
 
 // ---------------------------------------------------------------------------
@@ -549,8 +740,8 @@ export function createCarView(def: EntityDef): EntityView {
   const group = new THREE.Group();
   const bag = new GeoBag();
   const extras: THREE.Object3D[] = [];
-  if (def.variant === 'taxi') buildTaxi(bag, def);
-  else if (def.variant === 'van') buildVan(bag, def);
+  if (def.variant === 'taxi' || def.variant === 'parked_taxi') buildTaxi(bag, def);
+  else if (def.variant === 'van' || def.variant === 'parked_van') buildVan(bag, def);
   else if (def.variant === 'truck') buildTruck(bag, def, extras);
   else buildCompact(bag, def);
   const mesh = bag.build();
@@ -650,6 +841,120 @@ export function createGoldView(def: EntityDef): EntityView {
     star.position.y = 2.15 + Math.sin(t * 3.4) * 0.12;
     star.material.rotation = t * 0.8;
     (glow.material as THREE.MeshBasicMaterial).opacity = 0.22 + 0.12 * (0.5 + 0.5 * Math.sin(t * 3.2));
+  };
+  return view;
+}
+
+// ---------------------------------------------------------------------------
+// Late-game public objective: freight container ("cargo") and supply pods ("drop")
+// ---------------------------------------------------------------------------
+export function createLateView(def: EntityDef): EntityView {
+  const group = new THREE.Group();
+  group.name = `entity:${def.id}`;
+  const bag = new GeoBag();
+  const extras: THREE.Object3D[] = [];
+  const c1 = def.color;
+  const c2 = def.color2 ?? '#fff1c1';
+  const accent = def.accent ?? '#ffe066';
+  const isCargo = def.kind === 'cargo';
+
+  let ring: THREE.Mesh;
+  let glow: THREE.Mesh;
+  let beacon: THREE.Mesh | null = null;
+  let glowMat: THREE.MeshBasicMaterial;
+  let ringMat: THREE.MeshBasicMaterial;
+
+  if (isCargo) {
+    // Heavy pallet + corrugated freight container with rounded corners, roof trim and twin doors.
+    bag.rbox(3.0, 0.2, 5.25, 0.08, '#6b4a3a', 0, 0.11, 0);
+    bag.rbox(2.6, 2.2, 4.8, 0.14, c1, 0, 1.3, 0);
+    bag.rbox(2.74, 0.18, 4.94, 0.1, c2, 0, 2.42, 0);
+    for (const sz of [-1.85, -1.45, -1.05, -0.65, 0.65, 1.05, 1.45, 1.85]) {
+      bag.box(0.07, 1.86, 0.16, c2, -1.32, 1.3, sz);
+      bag.box(0.07, 1.86, 0.16, c2, 1.32, 1.3, sz);
+    }
+    for (const sx of [-0.78, 0.78]) {
+      bag.rbox(0.52, 1.7, 0.07, 0.05, accent, sx, 1.3, 2.43);
+      bag.box(0.08, 0.42, 0.09, '#33415f', sx + (sx < 0 ? 0.34 : -0.34), 1.25, 2.48);
+    }
+    // corner posts + hazard stripes
+    for (const sx of [-1.3, 1.3]) for (const sz of [-2.4, 2.4]) bag.rbox(0.16, 2.3, 0.16, 0.05, '#33415f', sx, 1.3, sz);
+    bag.box(2.62, 0.16, 5.0, '#ffd166', 0, 0.5, 0);
+    // roof beacon + crown so it reads from far away
+    bag.cyl(0.22, 0.28, 0.3, '#33415f', 0, 2.66, 0, { seg: 10 });
+    bag.sphere(0.2, accent, 0, 2.92, 0, { detail: 1 });
+    const signTex = signTexture(def.label ?? '空投', SIGN_BG, SIGN_FG, accent);
+    const front = signPlane(def.label ?? '空投', SIGN_BG, SIGN_FG, accent, 2.3, signTex);
+    front.position.set(0, 2.08, 2.51);
+    extras.push(front);
+    ring = new THREE.Mesh(
+      new THREE.TorusGeometry(2.95, 0.11, 8, 48),
+      new THREE.MeshBasicMaterial({ color: new THREE.Color('#ffb347'), transparent: true, opacity: 0.85, toneMapped: false }),
+    );
+    ring.rotation.x = Math.PI / 2;
+    ring.position.y = 0.11;
+    group.add(ring);
+    ringMat = ring.material as THREE.MeshBasicMaterial;
+    glow = new THREE.Mesh(
+      new THREE.CircleGeometry(2.95, 40),
+      new THREE.MeshBasicMaterial({ color: new THREE.Color('#ffb347'), transparent: true, opacity: 0.16, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false }),
+    );
+    glow.rotation.x = -Math.PI / 2;
+    glow.position.y = 0.07;
+    group.add(glow);
+    glowMat = glow.material as THREE.MeshBasicMaterial;
+  } else {
+    // Small supply pod with striped hull and a bright parachute canopy: edible by a fresh respawn.
+    bag.rbox(0.82, 0.7, 0.82, 0.14, c1, 0, 0.48, 0);
+    bag.rbox(0.88, 0.16, 0.88, 0.07, c2, 0, 0.86, 0);
+    bag.rbox(0.88, 0.14, 0.88, 0.06, '#33415f', 0, 0.16, 0);
+    bag.box(0.18, 0.74, 0.9, c2, 0, 0.48, 0);
+    bag.box(0.9, 0.74, 0.18, c2, 0, 0.48, 0);
+    // parachute canopy + suspension struts
+    bag.sphere(0.72, '#fff6e8', 0, 2.15, 0, { detail: 2, sy: 0.5 });
+    bag.sphere(0.44, c2, 0, 2.36, 0, { detail: 1, sy: 0.5 });
+    for (const [sx, sz] of [[-1, -1], [1, -1], [-1, 1], [1, 1]] as Array<[number, number]>) {
+      bag.beam([sx * 0.34, 0.9, sz * 0.34], [sx * 0.5, 1.95, sz * 0.5], 0.022, '#fff1d6', 6);
+    }
+    bag.sphere(0.13, accent, 0, 1.02, 0, { detail: 1 });
+    ring = new THREE.Mesh(
+      new THREE.TorusGeometry(0.86, 0.055, 8, 32),
+      new THREE.MeshBasicMaterial({ color: new THREE.Color(c1), transparent: true, opacity: 0.9, toneMapped: false }),
+    );
+    ring.rotation.x = Math.PI / 2;
+    ring.position.y = 0.09;
+    group.add(ring);
+    ringMat = ring.material as THREE.MeshBasicMaterial;
+    glow = new THREE.Mesh(
+      new THREE.CircleGeometry(0.86, 28),
+      new THREE.MeshBasicMaterial({ color: new THREE.Color(c2), transparent: true, opacity: 0.2, depthWrite: false, blending: THREE.AdditiveBlending, toneMapped: false }),
+    );
+    glow.rotation.x = -Math.PI / 2;
+    glow.position.y = 0.06;
+    group.add(glow);
+    glowMat = glow.material as THREE.MeshBasicMaterial;
+    beacon = new THREE.Mesh(
+      new THREE.SphereGeometry(0.12, 10, 8),
+      new THREE.MeshBasicMaterial({ color: new THREE.Color('#fff3b0'), toneMapped: false }),
+    );
+    beacon.position.set(0, 2.62, 0);
+    group.add(beacon);
+  }
+
+  const mesh = bag.build();
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  group.add(mesh);
+  for (const e of extras) group.add(e);
+
+  const view = baseView(def, group);
+  void beacon;
+  view.update = (t: number) => {
+    const pulse = 0.92 + Math.sin(t * 3.6 + def.x) * 0.08;
+    ring.scale.setScalar(pulse);
+    ringMat.opacity = 0.68 + 0.24 * (0.5 + 0.5 * Math.sin(t * 3.6 + def.x));
+    glowMat.opacity = 0.14 + 0.1 * (0.5 + 0.5 * Math.sin(t * 3.1 + def.z));
+    if (beacon) beacon.position.y = 2.62 + Math.sin(t * 4.2) * 0.08;
   };
   return view;
 }

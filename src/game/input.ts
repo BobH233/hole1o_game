@@ -60,6 +60,10 @@ export class InputController {
     if (!enabled) this.clear();
   }
 
+  isEnabled(): boolean {
+    return this.enabled;
+  }
+
   clear(): void {
     this.keys.clear();
     if (this.pointerId !== null) {
